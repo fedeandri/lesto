@@ -685,6 +685,11 @@ fn run(key: KernelKey, rows: c_int, x: mlx.mlx_array, xs: []const c_int, weights
     return y;
 }
 
+/// True for a weight `tileInPlace` re-ordered (its packed layout is the lane kernel's, not MLX's).
+pub fn isTiled(w: mlx.mlx_array) bool {
+    return (tiledEntry(w) catch return true) != null;
+}
+
 /// `x [..., K] @ w.T` for a weight `tileInPlace` re-ordered, at any row count;
 /// null for every other weight. Up to MAX_ROWS rows a tile-aligned view takes
 /// the lane kernel's bits, past it (or unaligned) MLX's prompt-width qmm.

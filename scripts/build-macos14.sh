@@ -33,15 +33,33 @@ if [ -e "$OUT" ] && [ -n "$(ls -A "$OUT" 2>/dev/null)" ]; then fail "$OUT alread
 [ -f build.zig ] || fail "not a Lesto worktree (run from its root)"
 ROOT="$(pwd -P)"
 export PATH="$HOME/homebrew/bin:$ROOT/.zig-toolchain:$PATH"
+# the binary names the commit it is built from (version "<VERSION>-<first 8 hex of HEAD>"), so a bench can name the release
+# it compares with; a tree with uncommitted changes, untracked files included (MLX's CMake globs pick up a new source
+# file), is refused, since the sha would not describe its source. Build output is gitignored, so a built tree passes
+SHA8=$(git rev-parse --short=8 HEAD 2>/dev/null) || fail "not a git tree (no HEAD)"
+case "$SHA8" in *[!0-9a-f]*|'') fail "HEAD's short sha '$SHA8' is not hex" ;; esac
+[ ${#SHA8} -eq 8 ] || fail "HEAD's short sha '$SHA8' is not 8 characters"
+DIRTY=$(git status --porcelain --untracked-files=all 2>/dev/null) || fail "git status failed"
+[ -z "$DIRTY" ] || fail "the tree has uncommitted changes or untracked files: commit, stash or remove them first"
 
 # 1. MLX and mlx-c at 14.0
 MLX_DEPLOYMENT_TARGET=14.0 scripts/build-mlx.sh || fail "scripts/build-mlx.sh at target 14.0"
 
 # 2. build, then lower the binary's minimum OS
 rm -rf zig-out
-zig build -Doptimize=ReleaseFast -Dgit-sha=046b647 || fail "zig build"
+# the version is passed explicitly: zig's cache kept a binary built from an older VERSION file (0.29.0 build reported 0.28.0)
+V=$(tr -d " \t\r\n" < VERSION)
+[ -n "$V" ] || fail "VERSION is empty"
+VW="$V-$SHA8"
+zig build -Doptimize=ReleaseFast -Dgit-sha=046b647 -Dversion="$VW" || fail "zig build"
 B=zig-out/bin/lesto
 [ -x "$B" ] || fail "no binary at $B"
+# --version can print log lines first; exactly one line starts "lesto ", and its version word is "$VW"
+VOUT=$("$B" --version 2>/dev/null) || fail "$B --version exited non-zero"
+VLINE=$(printf '%s\n' "$VOUT" | grep -a '^lesto ') || fail "$B --version printed no line starting 'lesto '"
+[ "$(printf '%s\n' "$VLINE" | grep -c .)" = 1 ] || fail "$B --version printed more than one line starting 'lesto '"
+VWORD=${VLINE#lesto }; VWORD=${VWORD%% *}
+[ "$VWORD" = "$VW" ] || fail "the binary reports version '$VWORD', not $VW"
 xcrun vtool -set-build-version macos 14.0 26.5 -replace -output "$B.m14" "$B" || fail "vtool"
 mv "$B.m14" "$B" || fail "mv of the vtool output"
 codesign -f -s - "$B" || fail "codesign"

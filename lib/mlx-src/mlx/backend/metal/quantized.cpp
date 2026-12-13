@@ -1,5 +1,13 @@
 // Copyright © 2023-2026 Apple Inc.
 
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_set>
+
 #include "mlx/backend/common/quantized.h"
 #include "mlx/backend/common/broadcasting.h"
 #include "mlx/backend/common/compiled.h"
@@ -7,6 +15,7 @@
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/kernels.h"
 #include "mlx/backend/metal/matmul.h"
+#include "mlx/backend/metal/metal.h"
 #include "mlx/backend/metal/reduce.h"
 #include "mlx/backend/metal/unary.h"
 #include "mlx/backend/metal/utils.h"
@@ -462,6 +471,266 @@ void qmv_quad(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
+// Lesto row-exact: 2 to 8 vectors through one qmv_fast threadgroup grid that
+// loads each weight block once; every vector's output is bit-identical to its
+// one-vector qmv_fast product (kernels/quantized.h qmv_fast_rows_impl).
+// Off by default: the lab microbench diag175dr3vmb found one qmv threadgroup per vector faster on most verify
+// shapes (2.7 against 4.7 ms a verify). MLX_LESTO_QMV_FAST_ROWS=1 serves the multi-row kernels.
+// Lab row lrx1: MLX_LESTO_QMV_ROWS_RPS=1 or 2 (results per simdgroup, 4 by default) gives the multi-row kernel
+// 4 / rps times the threadgroups for a bf16 4-bit weight at 2 or 3 vectors; each output keeps its reduction.
+// set_qmv_rows_override (mlx-c mlx_lesto_qmv_rows_override) replaces both environment values in a test or a
+// microbench: enabled -1 reads MLX_LESTO_QMV_FAST_ROWS, 0 off, 1 on; rps 0 reads MLX_LESTO_QMV_ROWS_RPS.
+static std::atomic<int> qmv_rows_enabled_override{-1};
+static std::atomic<int> qmv_rows_rps_override{0};
+// Multi-row dispatches by results per simdgroup (index 0: rps 1, 1: rps 2, 2: rps 4), for a test to prove its arm ran.
+static std::atomic<uint64_t> qmv_rows_dispatched[3] = {0, 0, 0};
+// Stock qmv / qmv_fast dispatches (one-row decode, or one grid row of threadgroups per input row), rps 0 below.
+static std::atomic<uint64_t> qmv_stock_dispatched{0};
+// Lab row lrx2: of those, the qmv_fast ones, so a test can check which stock kernel its one-row reference took.
+static std::atomic<uint64_t> qmv_stock_fast_dispatched{0};
+// Lab row lrx2: MLX_LESTO_QMV_ROWS_LOAD_ONCE=1 (exactly "1") serves the rps 2 multi-row kernel's load-once variant
+// (each weight halfword loaded and unpacked once for all vectors, the same values). set_qmv_rows_load_once_override:
+// -1 reads the environment, 0 off, 1 on. It applies only where rps 2 is served at group size 64; its dispatches are
+// counted apart, by path (index 0 the plain qmv_rows kernel, 1 the qmv_fast_rows kernel).
+static std::atomic<int> qmv_rows_load_once_override{-1};
+static std::atomic<uint64_t> qmv_rows_load_once_dispatched[2] = {0, 0};
+// Lab row lrx2k: the cause-check arms of the load-once kernel, by kind (0 the lrx2 kernel at rps 2, 1 its helper forced
+// inline, 2 the plain path's whole last block through the load-once body, 3 the lrx2 kernel at rps 4) and path (0 plain,
+// 1 fast). Override 1 serves kind 0 (as MLX_LESTO_QMV_ROWS_LOAD_ONCE=1), 2 kind 1, 3 kind 2, 4 kind 3 (with rps 4).
+// Lab row lrx2r: override 5 serves kind 4, the lrx2 kernel at rps 4 with kind 2's whole last plain block (test only).
+static constexpr int QMV_ROWS_LO_KINDS = 5;
+static std::atomic<uint64_t> qmv_rows_lo_kind_dispatched[QMV_ROWS_LO_KINDS][2] = {};
+// Configuration C14: dispatches of the served multi-row choice by path (0 plain, 1 fast); each also counts in its kind.
+static std::atomic<uint64_t> qmv_rows_served_dispatched[2] = {0, 0};
+// Lab row lrx2k: MLX_LESTO_QMV_PIPELINE_LOG=1 prints each quantized qmv pipeline's maxTotalThreadsPerThreadgroup (it
+// falls when a kernel needs more registers) once per kernel name.
+static void log_qmv_pipeline(const std::string& name, MTL::ComputePipelineState* k) {
+  static const bool on = [] {
+    const char* v = std::getenv("MLX_LESTO_QMV_PIPELINE_LOG");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+  }();
+  if (!on) {
+    return;
+  }
+  static std::mutex mu;
+  static std::unordered_set<std::string> seen;
+  std::lock_guard<std::mutex> lock(mu);
+  if (!seen.insert(name).second) {
+    return;
+  }
+  std::fprintf(
+      stderr,
+      "[qmv-pipeline] name=%s max_threads=%lu exec_width=%lu tg_mem=%lu\n",
+      name.c_str(),
+      static_cast<unsigned long>(k->maxTotalThreadsPerThreadgroup()),
+      static_cast<unsigned long>(k->threadExecutionWidth()),
+      static_cast<unsigned long>(k->staticThreadgroupMemoryLength()));
+}
+
+namespace metal {
+uint64_t qmv_stock_fast_dispatches() {
+  return qmv_stock_fast_dispatched.load();
+}
+uint64_t qmv_rows_load_once_dispatches(int fast) {
+  return qmv_rows_load_once_dispatched[fast != 0 ? 1 : 0].load();
+}
+uint64_t qmv_rows_lo_kind_dispatches(int kind, int fast) {
+  return (kind >= 0 && kind < QMV_ROWS_LO_KINDS) ? qmv_rows_lo_kind_dispatched[kind][fast != 0 ? 1 : 0].load() : 0;
+}
+void set_qmv_rows_load_once_override(int on) {
+  qmv_rows_load_once_override.store(on);
+}
+uint64_t qmv_rows_served_dispatches(int fast) {
+  return qmv_rows_served_dispatched[fast != 0 ? 1 : 0].load();
+}
+uint64_t qmv_rows_dispatches(int rps) {
+  return rps == 0 ? qmv_stock_dispatched.load()
+      : rps == 1  ? qmv_rows_dispatched[0].load()
+      : rps == 2  ? qmv_rows_dispatched[1].load()
+      : rps == 4  ? qmv_rows_dispatched[2].load()
+                  : 0;
+}
+void set_qmv_rows_override(int enabled, int rps) {
+  qmv_rows_enabled_override.store(enabled);
+  qmv_rows_rps_override.store(rps);
+}
+} // namespace metal
+
+// 1, 2 or 4: the value given, or 4 for an unset, empty or other value.
+static int qmv_rows_rps_from(int v) {
+  return (v == 1 || v == 2) ? v : 4;
+}
+// MLX_LESTO_QMV_ROWS_RPS read whole: exactly "1" or "2", anything else (unset, empty, "2junk") is 4.
+static int qmv_rows_rps_env() {
+  const char* v = std::getenv("MLX_LESTO_QMV_ROWS_RPS");
+  if (v != nullptr && std::strcmp(v, "1") == 0) {
+    return 1;
+  }
+  if (v != nullptr && std::strcmp(v, "2") == 0) {
+    return 2;
+  }
+  return 4;
+}
+
+bool qmv_fast_rows(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const std::optional<array>& biases,
+    array& out,
+    int group_size,
+    int bits,
+    int M,
+    int N,
+    int K,
+    metal::Device& d,
+    const Stream& s,
+    const std::string& mode,
+    bool served_rows = false) {
+  if (mode != "affine" || !biases || M < 2 || M > 8) {
+    return false;
+  }
+  // The same fast/plain choice qmv() makes for one vector.
+  const bool fast_path = N % 8 == 0 && K % qmv_fast_k_alignment(bits) == 0;
+  // Configuration C15 (the primitive's served_rows_, set by Lesto under MLX_SERVE_VERIFY_QMV_ROWS=1; on row/c14s it was
+  // C14's lrx2t pick): a bf16 4-bit group-64 product of 2 or 3 rows takes the per-path pick lab row lrx2r measured,
+  // fixed here and independent of the environment values and test overrides below: on the fast path the load-once
+  // kernel at rps 2 with the whole last block through the load-once body (kind 2, `_r_2_lo_tail`), on the plain path
+  // the load-once kernel at rps 4 with that whole last block (kind 4, `_r_4_lo_tail`; where the plain path's last block
+  // is partial, K 2112 served, no whole block exists and it runs as kind 3 did). Any other shape falls through to the
+  // lab's switches as before.
+  const bool served = served_rows && x.dtype() == bfloat16 && bits == 4 &&
+      group_size == 64 && (M == 2 || M == 3) && N >= 8 && w.ndim() == 2 &&
+      x.flags().row_contiguous && out.size() == size_t(M) * size_t(N) &&
+      !(fast_path && N % 4 != 0);
+  const bool served_plain = served && !fast_path;
+  static const bool env_enabled =
+      env::get_var("MLX_LESTO_QMV_FAST_ROWS", 0) != 0;
+  static const int env_rps = qmv_rows_rps_env();
+  const int forced = qmv_rows_enabled_override.load();
+  const bool enabled = served || (forced < 0 ? env_enabled : forced != 0);
+  if (!enabled) {
+    return false;
+  }
+  const int forced_rps = qmv_rows_rps_override.load();
+  int rps = served ? (served_plain ? 4 : 2)
+      : forced_rps != 0 ? qmv_rows_rps_from(forced_rps)
+                        : env_rps;
+  // rps 1 and 2 are instantiated for bf16 4-bit at 2 and 3 vectors only.
+  if (rps != 4 &&
+      !(x.dtype() == bfloat16 && bits == 4 && (M == 2 || M == 3) &&
+        (group_size == 32 || group_size == 64 || group_size == 128))) {
+    rps = 4;
+  }
+  int B = out.size() / M / N;
+  bool fast = fast_path;
+  // qmv_rows_impl covers qmv_impl's out_vec_size >= 8 branch only.
+  if (B != 1 || N < 8 || w.ndim() != 2 || !x.flags().row_contiguous) {
+    return false;
+  }
+  // The fast kernel has no last-tile pull-back: N must fill its tiles.
+  if (fast && N % (2 * rps) != 0) {
+    rps = 4;
+  }
+  const int bn = 2 * rps;
+  MTL::Size group_dims(32, 2, 1);
+  MTL::Size grid_dims(1, (N + bn - 1) / bn, 1);
+  std::string kname;
+  kname.reserve(64);
+  std::string type_string = get_type_string(x.dtype());
+  const char* func = fast ? "qmv_fast_rows" : "qmv_rows";
+  concatenate(
+      kname,
+      fast ? "affine_qmv_fast_rows_" : "affine_qmv_rows_",
+      type_string,
+      "_gs_",
+      group_size,
+      "_b_",
+      bits,
+      "_nv_",
+      M);
+  if (rps != 4) {
+    concatenate(kname, "_r_", rps);
+  }
+  // Lab row lrx2: the load-once variant exists at rps 2 only (bf16, 4-bit, 2 or 3 vectors, as rps 2 itself), group
+  // size 64 only (the served one; kernels/quantized.metal instantiates no other).
+  static const bool env_load_once = [] {
+    const char* v = std::getenv("MLX_LESTO_QMV_ROWS_LOAD_ONCE");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+  }();
+  const int forced_lo = qmv_rows_load_once_override.load();
+  // Lab row lrx2k: override 2 and 3 serve the cause-check variants at rps 2; override 4 at rps 4 (test only, never
+  // the env, so the served default rps 4 is unchanged) serves the lrx2 kernel at rps 4. Each exists for bf16, 4-bit,
+  // group size 64, 2 or 3 vectors.
+  // C15's served choice is load-once mode 3 at rps 2 (kind 2, fast path) or mode 5 at rps 4 (kind 4, plain path), as the
+  // overrides name them.
+  const int lo_mode = served ? (served_plain ? 5 : 3)
+      : forced_lo < 0     ? (env_load_once ? 1 : 0)
+                          : forced_lo;
+  const bool lo_types = x.dtype() == bfloat16 && bits == 4 && group_size == 64 && (M == 2 || M == 3);
+  // Lab row lrx2r: mode 5 (test override only) is mode 4's rps 4 kernel with mode 3's whole last plain block (kind 4).
+  const bool load_once = lo_types &&
+      ((rps == 2 && lo_mode >= 1 && lo_mode <= 3) || (rps == 4 && (lo_mode == 4 || lo_mode == 5)));
+  const int lo_variant = !load_once ? 0 : rps == 2 ? lo_mode - 1 : lo_mode == 5 ? 2 : 0;
+  const int lo_kind = rps == 4 ? (lo_mode == 5 ? 4 : 3) : lo_variant;
+  if (load_once) {
+    concatenate(kname, rps == 4 ? "_r_4_lo" : "_lo");
+    if (lo_variant == 1) {
+      concatenate(kname, "_inl");
+    } else if (lo_variant == 2) {
+      concatenate(kname, "_tail");
+    }
+  }
+  auto kernel = load_once && lo_variant != 0
+      ? get_quantized_kernel_wrapped(
+            d, kname, func, mode, type_string, group_size, bits, M, rps, true, lo_variant)
+      : load_once
+      ? get_quantized_kernel_wrapped(
+            d, kname, func, mode, type_string, group_size, bits, M, rps, true)
+      : rps == 4
+      ? get_quantized_kernel_wrapped(
+            d, kname, func, mode, type_string, group_size, bits, M)
+      : get_quantized_kernel_wrapped(
+            d, kname, func, mode, type_string, group_size, bits, M, rps);
+  log_qmv_pipeline(kname, kernel);
+  auto& compute_encoder = metal::get_command_encoder(s);
+  compute_encoder.set_compute_pipeline_state(kernel);
+  compute_encoder.set_input_array(w, 0);
+  compute_encoder.set_input_array(scales, 1);
+  compute_encoder.set_input_array(*biases, 2);
+  compute_encoder.set_input_array(x, 3);
+  compute_encoder.set_output_array(out, 4);
+  compute_encoder.set_bytes(K, 5);
+  compute_encoder.set_bytes(N, 6);
+  compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+  if (load_once) {
+    qmv_rows_lo_kind_dispatched[lo_kind][fast ? 1 : 0].fetch_add(1);
+    if (lo_kind == 0) {
+      qmv_rows_load_once_dispatched[fast ? 1 : 0].fetch_add(1);
+    }
+  } else {
+    qmv_rows_dispatched[rps == 1 ? 0 : rps == 2 ? 1 : 2].fetch_add(1);
+  }
+  if (served) {
+    qmv_rows_served_dispatched[fast ? 1 : 0].fetch_add(1);
+  }
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true)) {
+    std::fprintf(
+        stderr,
+        "[verify-row-qmm] fast-rows kernel engaged: %s rows=%d N=%d K=%d "
+        "rps=%d load_once=%d served=%d (on by Lesto's MLX_SERVE_VERIFY_QMV_ROWS=1 (served=1), MLX_LESTO_QMV_FAST_ROWS=1 or the lrx1 test override; off gives stock qmv, one grid row of threadgroups per input row)\n",
+        fast ? "qmv_fast_rows" : "qmv_rows",
+        M,
+        N,
+        K,
+        rps,
+        load_once ? 1 : 0,
+        served ? 1 : 0);
+  }
+  return true;
+}
+
 void qmv(
     const array& x,
     const array& w,
@@ -517,6 +786,7 @@ void qmv(
       B > 1,
       global_scale.has_value(),
       results_per_simdgroup);
+  log_qmv_pipeline(kname, kernel);
 
   auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
@@ -536,6 +806,10 @@ void qmv(
   add_strides_and_shapes(compute_encoder, B <= 1, x, w, scales, biases, c);
 
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+  qmv_stock_dispatched.fetch_add(1);
+  if (fast) {
+    qmv_stock_fast_dispatched.fetch_add(1);
+  }
 }
 
 // affine qmv_wide only beats qmv on gen-15+; fp benefits on every gen.
@@ -1836,16 +2110,42 @@ void dispatch_qmv(
     int K,
     metal::Device& d,
     const Stream& s,
-    const std::string& mode) {
+    const std::string& mode,
+    bool row_exact = false,
+    bool wide_rows = false,
+    bool served_rows = false) {
   // It is a qmv with a small inner dimension so route to qmv_quad kernel
-  if ((K == 128 || K == 64) && is_power_of_2(bits) && !global_scale) {
+  // (not under Lesto's wide rows, which must take qmv_wide at every M).
+  if (!wide_rows && (K == 128 || K == 64) && is_power_of_2(bits) &&
+      !global_scale) {
     qmv_quad(x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
     return;
   }
 
   // Small batch so route to qmv_wide, which reuses each weight group across the
   // M vectors.
-  if (M >= 2 && use_qmv_wide(mode, d) && !global_scale) {
+  if (row_exact && !global_scale &&
+      qmv_fast_rows(
+          x,
+          w,
+          scales,
+          biases,
+          out,
+          group_size,
+          bits,
+          M,
+          N,
+          K,
+          d,
+          s,
+          mode,
+          served_rows)) {
+    return;
+  }
+  // Lesto wide rows take qmv_wide on every GPU generation: the request is for
+  // its row-count-invariant reduction, not for its speed.
+  if (((M >= 2 && use_qmv_wide(mode, d)) || wide_rows) && !row_exact &&
+      !global_scale) {
     qmv_wide(x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
     return;
   }
@@ -1888,6 +2188,29 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   int N = out.shape(-1);
 
   int vector_limit = transpose_ ? get_qmv_batch_limit(K, N, d) : 4;
+  // Lesto row-exact: up to 8 transposed rows stay on the one-row qmv kernel.
+  const bool row_exact = row_exact_ && transpose_ && M <= 8;
+  if (row_exact) {
+    vector_limit = std::max(vector_limit, 9);
+  }
+  // Lesto wide rows: 1 to 5 transposed affine rows take qmv_wide in one tile
+  // of exactly M vectors (qmv_wide caps its tile at 5), one row included.
+  // The flag declines any shape whose 32-bit kernel arithmetic could pass
+  // 2^31 (bit offsets in a row, output elements, weight bytes), so those
+  // shapes keep stock dispatch.
+  // It also takes only the unbatched case (2-D weights, row-contiguous
+  // activation, one batch), with every total size within int.
+  constexpr size_t kInt32Max = 0x7fffffff;
+  const bool wide_rows_fits = non_batched && N > 0 && K > 0 &&
+      x.size() <= kInt32Max &&
+      out.size() <= kInt32Max && size_t(K) * size_t(bits_) <= kInt32Max &&
+      size_t(N) * size_t(M) <= kInt32Max &&
+      size_t(N) * size_t(K) * size_t(bits_) / 8 <= kInt32Max;
+  const bool wide_rows = wide_rows_ && wide_rows_fits && !row_exact &&
+      transpose_ && M >= 1 && M <= 5 && mode_ == QuantizationMode::Affine;
+  if (wide_rows) {
+    vector_limit = std::max(vector_limit, 6);
+  }
   auto mode = quantization_mode_to_string(mode_);
   // It is a matrix matrix product.
   if (M >= vector_limit) {
@@ -1932,7 +2255,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         K,
         d,
         s,
-        mode);
+        mode,
+        row_exact,
+        wide_rows,
+        row_exact && served_rows_);
     return;
   }
 

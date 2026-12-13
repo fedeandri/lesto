@@ -305,8 +305,8 @@ const spec_gate_threshold: f32 = 0.01;
 // `default_drafter` / `default_enable_drafter` / `default_draft_block_size`
 // / `global_drafter_path` singletons were removed; handlers now read
 // these fields off the request's resolved `*LoadedModel` (`lm.drafter`,
-// etc.). `default_enable_drafter` semantics (`drafter != null and !isMoe()`)
-// is re-computed per-request as `lm.drafter != null and !config.isMoe()`.
+// etc.). The default `enable_drafter` is re-computed per request by `requestEnableDrafter`: on whenever a drafter is
+// loaded, a request opts out with `"enable_drafter": false`.
 
 /// Server-level configuration. Single source of truth for all process-wide
 /// defaults that handlers might consult. Populated once by `serve()` from
@@ -753,6 +753,12 @@ pub const PldDefaults = struct {
     /// Embedded-engine and media-gen serve paths — PLD is unreachable.
     pub const off: PldDefaults = .{ .enable = false, .draft_len = 5, .key_len = 3 };
 
+    /// The CLI's PLD default: off. With no drafter loaded, PLD replies were found
+    /// not identical to plain decoding (cause under investigation), so `--pld`
+    /// opts in and `--no-pld` stays accepted. With a drafter loaded PLD is never
+    /// dispatched, so the default does not change that path.
+    pub const cli_default_enable = false;
+
     /// Text-gen serve paths: the CLI's values verbatim, no reinterpretation.
     /// `--no-pld` arrives as `enable == false` and the lengths ride along
     /// unused, so flipping PLD back on later cannot resurrect stale numbers.
@@ -778,6 +784,15 @@ test "PldDefaults: CLI lengths survive alongside the enable bit" {
     try std.testing.expect(!PldDefaults.off.enable);
     try std.testing.expectEqual(@as(u32, 5), PldDefaults.off.draft_len);
     try std.testing.expectEqual(@as(u32, 3), PldDefaults.off.key_len);
+}
+
+test "PldDefaults: PLD is off unless --pld asks for it" {
+    // Replies with PLD on and no drafter were not identical to plain decoding,
+    // so the release default is off; a request's enable_pld still overrides.
+    try std.testing.expect(!PldDefaults.cli_default_enable);
+    try std.testing.expect(!PldDefaults.fromCli(PldDefaults.cli_default_enable, 5, 3).enable);
+    const cfg = ServerConfig{};
+    try std.testing.expect(!cfg.default_enable_pld);
 }
 
 test "PldDefaults: ServerConfig built from it reports the CLI values" {
@@ -1656,6 +1671,14 @@ pub fn serve(
         log.info("DFlash speculative decoding: ENABLED (block_size={d}; default for new requests)\n", .{scheduler.drafter_block_size});
     } else if (scheduler.drafter != null and scheduler.dflash == null) {
         log.info("Drafter speculative decoding: ENABLED (block_size={d}; default for new requests)\n", .{scheduler.drafter_block_size});
+    }
+    // Mirror scheduler.specInitWiring and generate.lanesRequest: only the Gemma drafter
+    // uses the decode lanes, and only when its verify fits in one to three rows.
+    if (scheduler.drafter != null and scheduler.dflash == null and
+        scheduler.drafter_block_size >= 1 and scheduler.drafter_block_size <= 3 and
+        transformer_mod.decodeLanesSwitch(config.isMoe()))
+    {
+        log.info("[decode-lanes] on: a drafting request's one-row decode takes the verify lanes (MLX_SERVE_DECODE_LANES, with MLX_SERVE_VERIFY_QMV_ROWS=0)\n", .{});
     }
     log.info("\nServer listening on http://{s}:{d}\n", .{ host, port });
     if (g_api_key != null) {
@@ -6319,7 +6342,7 @@ fn handleChatCompletions(
 
     // Tools do not disable the drafter; logprobs require the target's plain path.
     const drafter_explicit_in_json: bool = root.get("enable_drafter") != null;
-    var enable_drafter = requestEnableDrafter(root.get("enable_drafter"), lm.drafter != null, lm.dflash != null, config.isMoe());
+    var enable_drafter = requestEnableDrafter(root.get("enable_drafter"), lm.drafter != null, lm.dflash != null);
     if (enable_drafter and logprobs_n > 0) {
         log.info("  drafter=disabled (logprobs requested)\n", .{});
         enable_drafter = false;
@@ -6456,16 +6479,17 @@ fn handleChatCompletions(
                 log.info("  pld=disabled (ngram-score={d:.3} < gate threshold {d:.3})\n", .{ score, spec_gate_threshold });
                 enable_pld = false;
             }
-            // A DFlash drafter is exempt: its runtime yield gate disables on
-            // REALIZED acceptance after `DFLASH_GATE_WARMUP` rounds (8 wasted
-            // verifies at worst), strictly better evidence than a prompt-time heuristic
-            // that cannot see output echo - and LLM probe and bench bodies cannot
-            // carry enable_drafter:true. The gemma cross-attention drafter
-            // (0.55x measured on novel) keeps the gate.
-            if (enable_drafter and !drafter_explicit_in_json and lm.dflash == null) {
-                log.info("  drafter=disabled (ngram-score={d:.3} < gate threshold {d:.3})\n", .{ score, spec_gate_threshold });
-                enable_drafter = false;
-            }
+        }
+        // A DFlash drafter is exempt: its runtime yield gate disables on
+        // REALIZED acceptance after `DFLASH_GATE_WARMUP` rounds (8 wasted
+        // verifies at worst), strictly better evidence than a prompt-time heuristic
+        // that cannot see output echo - and LLM probe and bench bodies cannot
+        // carry enable_drafter:true. The gemma cross-attention drafter
+        // (0.55x measured on novel) keeps the gate on a dense target; the MoE
+        // target skips it (`specGateApplies`).
+        if (specGateDisablesDrafter(score, enable_drafter, drafter_explicit_in_json, lm.dflash != null, config.isMoe())) {
+            log.info("  drafter=disabled (ngram-score={d:.3} < gate threshold {d:.3})\n", .{ score, spec_gate_threshold });
+            enable_drafter = false;
         }
     }
 
@@ -7457,36 +7481,46 @@ const StreamingTokenStream = struct {
 /// request-entry parse site; `pickStreamMode` re-enforces them defensively
 /// here so a missed gate at the parse site doesn't crash the dispatch.
 /// Resolve sidecar admission before the request's logprobs, grammar and yield gates.
-fn requestEnableDrafter(explicit: ?std.json.Value, gemma_loaded: bool, dflash_loaded: bool, is_moe: bool) bool {
-    const enabled = if (explicit) |v| v == .bool and v.bool else (gemma_loaded and !is_moe) or dflash_loaded;
+fn requestEnableDrafter(explicit: ?std.json.Value, gemma_loaded: bool, dflash_loaded: bool) bool {
+    const enabled = if (explicit) |v| v == .bool and v.bool else gemma_loaded or dflash_loaded;
     if (!enabled or (!gemma_loaded and !dflash_loaded)) return false;
     return true;
 }
 
+/// Whether the n-gram spec gate may switch the drafter off for this request: only a Gemma drafter on a dense target, with
+/// the field not sent. A DFlash drafter has its own runtime gate, and on the MoE target the lab measured drafting with the
+/// gate absent: a novel prompt scores near 0, so the gate would turn drafting off for most real prompts there.
+fn specGateApplies(enable_drafter: bool, explicit: bool, dflash_loaded: bool, target_is_moe: bool) bool {
+    return enable_drafter and !explicit and !dflash_loaded and !target_is_moe;
+}
+
+/// The gate's whole decision for the drafter: a prompt scoring under `spec_gate_threshold` turns drafting off where
+/// `specGateApplies`. The handler calls this with the prompt's 3-gram repeat score.
+fn specGateDisablesDrafter(score: f32, enable_drafter: bool, explicit: bool, dflash_loaded: bool, target_is_moe: bool) bool {
+    return score < spec_gate_threshold and specGateApplies(enable_drafter, explicit, dflash_loaded, target_is_moe);
+}
+
 test "drafter admission: defaults and explicit opt-in cover every sidecar and architecture" {
+    // The target's architecture no longer decides admission: a loaded drafter drafts by default on the MoE target too
+    // (a request opts out with "enable_drafter": false); the spec gate is where the architectures differ (`specGateApplies`).
     const Case = struct {
         gemma: bool,
         dflash: bool,
-        moe: bool,
         default: bool,
         explicit: bool,
     };
     const cases = [_]Case{
-        .{ .gemma = false, .dflash = false, .moe = false, .default = false, .explicit = false },
-        .{ .gemma = false, .dflash = false, .moe = true, .default = false, .explicit = false },
-        .{ .gemma = true, .dflash = false, .moe = false, .default = true, .explicit = true },
-        .{ .gemma = true, .dflash = false, .moe = true, .default = false, .explicit = true },
-        .{ .gemma = false, .dflash = true, .moe = false, .default = true, .explicit = true },
-        .{ .gemma = false, .dflash = true, .moe = true, .default = true, .explicit = true },
-        .{ .gemma = true, .dflash = true, .moe = false, .default = true, .explicit = true },
-        .{ .gemma = true, .dflash = true, .moe = true, .default = true, .explicit = true },
+        .{ .gemma = false, .dflash = false, .default = false, .explicit = false },
+        .{ .gemma = true, .dflash = false, .default = true, .explicit = true },
+        .{ .gemma = false, .dflash = true, .default = true, .explicit = true },
+        .{ .gemma = true, .dflash = true, .default = true, .explicit = true },
     };
     for (cases) |c| {
-        const default = requestEnableDrafter(null, c.gemma, c.dflash, c.moe);
-        const explicit = requestEnableDrafter(.{ .bool = true }, c.gemma, c.dflash, c.moe);
+        const default = requestEnableDrafter(null, c.gemma, c.dflash);
+        const explicit = requestEnableDrafter(.{ .bool = true }, c.gemma, c.dflash);
         try testing.expectEqual(c.default, default);
         try testing.expectEqual(c.explicit, explicit);
-        try testing.expect(!requestEnableDrafter(.{ .bool = false }, c.gemma, c.dflash, c.moe));
+        try testing.expect(!requestEnableDrafter(.{ .bool = false }, c.gemma, c.dflash));
         for ([_]bool{ default, explicit }) |enabled| {
             const spec = requestSpecModes(false, enabled, c.gemma, c.dflash, false, 0);
             try testing.expectEqual(enabled, spec.use_drafter);
@@ -7500,10 +7534,50 @@ test "drafter admission: present non-boolean overrides disable either sidecar" {
     for ([_][]const u8{ "null", "\"true\"", "1", "1.0", "[]", "{}" }) |json| {
         const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
         defer parsed.deinit();
-        try testing.expect(!requestEnableDrafter(parsed.value, true, false, false));
-        try testing.expect(!requestEnableDrafter(parsed.value, false, true, false));
-        try testing.expect(!requestEnableDrafter(parsed.value, false, true, true));
+        try testing.expect(!requestEnableDrafter(parsed.value, true, false));
+        try testing.expect(!requestEnableDrafter(parsed.value, false, true));
     }
+}
+
+test "drafter-defaults: the spec gate skips the MoE target" {
+    try testing.expect(!specGateApplies(true, false, false, true));
+    try testing.expect(specGateApplies(true, false, false, false));
+    try testing.expect(!specGateApplies(true, true, false, false));
+    try testing.expect(!specGateApplies(true, false, true, false));
+    try testing.expect(!specGateApplies(false, false, false, false));
+}
+
+test "drafter-defaults: a novel prompt keeps drafting on the MoE target" {
+    var ids: [40]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i + 1);
+    const score = try pld_index.ngramRepeatScore(testing.allocator, &ids, 3);
+    try testing.expect(score < spec_gate_threshold);
+    // The handler's decision: admission, then the gate where `specGateApplies` says it applies.
+    for ([_]struct { moe: bool, drafts: bool }{ .{ .moe = true, .drafts = true }, .{ .moe = false, .drafts = false } }) |c| {
+        var enable_drafter = requestEnableDrafter(null, true, false);
+        try testing.expect(enable_drafter);
+        if (specGateDisablesDrafter(score, enable_drafter, false, false, c.moe)) enable_drafter = false;
+        try testing.expectEqual(c.drafts, enable_drafter);
+    }
+    // the gate's own comparison: below the threshold disables on a dense target, at or above does not
+    try testing.expect(specGateDisablesDrafter(0.0, true, false, false, false));
+    try testing.expect(!specGateDisablesDrafter(spec_gate_threshold, true, false, false, false));
+    try testing.expect(!specGateDisablesDrafter(0.0, true, false, false, true));
+    // `"enable_drafter": false` opts out on the MoE target
+    try testing.expect(!requestEnableDrafter(.{ .bool = false }, true, false));
+    // the handler gates through `specGateApplies`, with the target's own `isMoe()`
+    const src = @embedFile("server.zig");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n        if (specGateDisablesDrafter(score, enable_drafter, drafter_explicit_in_json, lm.dflash != null, config" ++ ".isMoe())) {\n" ++
+        "            log.info(\"  drafter=disabled (ngram-score={d:.3} < gate threshold {d:.3})\\n\", .{ score, spec_gate_threshold });\n" ++
+        "            enable_drafter = false;\n        }\n"));
+}
+
+test "startup prints the decode-lanes line only where the lanes serve a drafting request" {
+    const src = @embedFile("server.zig");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    if (scheduler.drafter != null and scheduler.dflash == null and\n" ++
+        "        scheduler.drafter_block_size >= 1 and scheduler.drafter_block_size <= 3 and\n" ++
+        "        transformer_mod.decodeLanesSwitch(config.isMoe()))\n    {\n" ++
+        "        log.info(\"[decode-lanes] on: a drafting request's one-row decode takes the verify lanes (MLX_SERVE_DECODE_LANES, with MLX_SERVE_VERIFY_QMV_ROWS=0)\\n\", .{});\n    }\n"));
 }
 
 pub const RequestSpec = struct { use_drafter: bool, use_pld: bool };

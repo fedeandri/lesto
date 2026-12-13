@@ -519,6 +519,14 @@ void set_commit_on_ops_limit_only(bool on) {
 }
 
 namespace {
+thread_local int commit_max_mb_override = 0;
+} // namespace
+
+void set_commit_max_mb(int mb) {
+  commit_max_mb_override = mb > 0 ? mb : 0;
+}
+
+namespace {
 thread_local bool sdpa_d512_multi_query_on = false;
 } // namespace
 
@@ -536,6 +544,9 @@ uint64_t command_buffers_committed() {
 
 bool CommandEncoder::needs_commit() const {
   auto [max_ops, max_mb] = device_.get_max_ops_mb_per_buffer();
+  if (commit_max_mb_override > 0) {
+    max_mb = commit_max_mb_override;
+  }
   return (buffer_ops_ > max_ops) ||
       (!commit_on_ops_limit_only && (buffer_sizes_ >> 20) > max_mb);
 }

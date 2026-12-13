@@ -4744,7 +4744,8 @@ test "dflash: every server-side drafter-loaded gate also consults lm.dflash (per
     // silently dropped the dflash handle and every request decoded serial.
     // A drafter-loaded conjunct written per-site is a list of ONE — pin that
     // any non-comment line reading `lm.drafter != null` (or the entry./
-    // scheduler. spellings) also reads the dflash sibling.
+    // scheduler. spellings) also reads the dflash sibling. Gemma-only
+    // features such as decode lanes must explicitly exclude DFlash.
     const src = @embedFile("server.zig");
     var it = std.mem.splitScalar(u8, src, '\n');
     var lineno: usize = 0;

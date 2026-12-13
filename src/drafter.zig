@@ -49,7 +49,7 @@ pub const DEFAULT_BLOCK_SIZE: u32 = 4;
 ///
 ///   E2B    (dense, ~30 layers):    2
 ///   E4B    (dense, ~42 layers):    4
-///   26B-A4B (MoE,   ~30 layers):   4
+///   26B-A4B (MoE,   ~30 layers):   2   (the drafter's measured best on this target with the default verify)
 ///   31B    (dense, ~60 layers):    8   ← bigger model amortizes verify cost
 ///   default Gemma 4:                4
 ///   non-Gemma 4:                    4   (drafter rejects non-Gemma4 anyway)
@@ -57,8 +57,8 @@ pub const DEFAULT_BLOCK_SIZE: u32 = 4;
 /// Heuristic: dense models with deep stacks benefit from bigger blocks because
 /// the verify forward's cost is dominated by per-token weight reads (~linear in
 /// layer count) and the drafter's per-step cost is fixed; the larger the verify
-/// budget the more we amortize that fixed cost. MoE keeps the conservative
-/// 4 because expert-routing variance lowers per-draft acceptance.
+/// budget the more we amortize that fixed cost. MoE stays small because
+/// expert-routing variance lowers per-draft acceptance.
 ///
 /// We tested block_size=2 on 26B-A4B-MoE to halve the verify-forward expert-
 /// load penalty (S=2 → up to 16 experts vs 32 at S=4). Echo did improve
@@ -70,6 +70,12 @@ pub const DEFAULT_BLOCK_SIZE: u32 = 4;
 /// drafts pulls the per-draft below 0.50 on creative and lets the gate
 /// disable drafter cleanly.
 ///
+/// That measurement predates the row-exact verify that is now the default on
+/// the MoE target. With it, block 2 (one draft a round, a 2-row verify) decodes
+/// faster than block 3 with identical replies: +2.82% per turn on general text
+/// (lab row c17b2, interval +2.14 to +4.35), so the MoE default is 2 (lab row
+/// c20rel). `--draft-block-size` still overrides it.
+///
 /// `target_config.num_hidden_layers` is the actual decoder depth; the
 /// model-size proxy is more reliable than parsing nominal parameter counts
 /// out of the model dir name.
@@ -78,10 +84,10 @@ pub fn recommendedBlockSize(target_config: *const ModelConfig) u32 {
     if (!is_gemma4) return DEFAULT_BLOCK_SIZE;
 
     if (target_config.isMoe()) {
-        // 26B-A4B (the only Gemma 4 MoE today). Conservative 4 — bigger blocks
-        // do not pay off when expert routing fragments the draft path; smaller
-        // blocks defeat the runtime acceptance gate (see doc-comment above).
-        return 4;
+        // 26B-A4B (the only Gemma 4 MoE today). 2 is the drafter's measured best on this target with the
+        // row-exact verify (lab row c17b2, see doc-comment above); bigger blocks do not pay off when expert
+        // routing fragments the draft path.
+        return 2;
     }
 
     // Dense Gemma 4: pick based on depth. E2B has ~30 layers, E4B ~42, 31B ~60.
@@ -90,6 +96,13 @@ pub fn recommendedBlockSize(target_config: *const ModelConfig) u32 {
     if (layers >= 56) return 8;     // 31B class
     if (layers >= 36) return 4;     // E4B class
     return 2;                       // E2B class (and smaller)
+}
+
+/// The block size a Gemma 4 assistant drafter serves: an explicit
+/// `--draft-block-size` wins as given; otherwise the per-target recommendation
+/// (`recommendedBlockSize`). The scheduler sets `drafter_block_size` from this.
+pub fn resolveBlockSize(target_config: *const ModelConfig, cli_block_size: u32, explicit: bool) u32 {
+    return if (explicit) cli_block_size else recommendedBlockSize(target_config);
 }
 
 pub const LayerType = enum {
@@ -362,7 +375,7 @@ pub const DrafterModel = struct {
     fn drafterQuant4BindHead(self: *DrafterModel, target: *Transformer) !void {
         // An explicit keep list never falls back to another head; every skip below is an error with it
         const keep_path = drafterKeepListKeepPath();
-        if (!drafterQuant4Head()) {
+        if (!drafterQuant4Head(target.config.isMoe())) {
             if (keep_path != null) {
                 log.err("[drafter-keep-list] MLX_SERVE_DRAFTER_HEAD_KEEP_LIST needs MLX_SERVE_DRAFTER_HEAD_4BIT=1\n", .{});
                 return error.DrafterKeepListNeedsHead;
@@ -688,9 +701,18 @@ fn stepScalar(val: f32, s: mlx.mlx_stream) !mlx.mlx_array {
     return b;
 }
 
-/// MLX_SERVE_DRAFTER_LAYERS_4BIT=1: every drafter projection (pre and post projection, q, o, gate, up, down) runs 4-bit.
-pub fn drafterQuant4Layers() bool {
-    return envIsOne("MLX_SERVE_DRAFTER_LAYERS_4BIT");
+var drafter_quant4_layers_cached: ?EnvValue = null;
+var drafter_quant4_head_cached: ?EnvValue = null;
+
+/// Every drafter projection (pre and post projection, q, o, gate, up, down) runs 4-bit: on for a drafter on the MoE target
+/// unless MLX_SERVE_DRAFTER_LAYERS_4BIT=0; a dense target keeps it off unless the variable is 1.
+pub fn drafterQuant4Layers(target_is_moe: bool) bool {
+    const env = drafter_quant4_layers_cached orelse blk: {
+        const e = envValue("MLX_SERVE_DRAFTER_LAYERS_4BIT");
+        drafter_quant4_layers_cached = e;
+        break :blk e;
+    };
+    return switchOn(env, target_is_moe);
 }
 
 /// The keep list's path, or null when MLX_SERVE_DRAFTER_HEAD_KEEP_LIST is unset or empty.
@@ -739,9 +761,15 @@ test "drafterKeepListIsSubset walks two ascending lists" {
     try std.testing.expect(!drafterKeepListIsSubset(&.{ 2, 2 }, &.{ 1, 2, 3 }));
 }
 
-/// MLX_SERVE_DRAFTER_HEAD_4BIT=1: the tied head over the target's Latin keep list, 4-bit.
-pub fn drafterQuant4Head() bool {
-    return envIsOne("MLX_SERVE_DRAFTER_HEAD_4BIT");
+/// The tied head over the target's Latin keep list, 4-bit: on for a drafter on the MoE target unless
+/// MLX_SERVE_DRAFTER_HEAD_4BIT=0; a dense target keeps it off unless the variable is 1.
+pub fn drafterQuant4Head(target_is_moe: bool) bool {
+    const env = drafter_quant4_head_cached orelse blk: {
+        const e = envValue("MLX_SERVE_DRAFTER_HEAD_4BIT");
+        drafter_quant4_head_cached = e;
+        break :blk e;
+    };
+    return switchOn(env, target_is_moe);
 }
 
 /// Quantize `[rows, in]` (any layout) to 4-bit affine rows, evaluated now so the source can be freed.
@@ -886,6 +914,8 @@ pub fn loadDrafter(
     allocator: std.mem.Allocator,
     s: mlx.mlx_stream,
     model_dir: []const u8,
+    /// whether the target is the MoE model: the 4-bit layers switch defaults on for it only
+    target_is_moe: bool,
 ) !DrafterModel {
     var cfg = try parseConfig(io, allocator, model_dir);
     errdefer cfg.deinit(allocator);
@@ -1044,7 +1074,7 @@ pub fn loadDrafter(
     errdefer if (pre_q4) |*q| q.deinit();
     var post_q4: ?QLin = null;
     errdefer if (post_q4) |*q| q.deinit();
-    if (drafterQuant4Layers()) {
+    if (drafterQuant4Layers(target_is_moe)) {
         pre_q4 = try quantizeT(pre_proj_w_t, s);
         post_q4 = try quantizeT(post_proj_w_t, s);
         for (layers) |*lw| {
@@ -1331,6 +1361,175 @@ fn geglu(gate: mlx.mlx_array, up: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_arr
     return prod;
 }
 
+// ── Fused draft seams (MLX_SERVE_DRAFTER_FUSED_SEAMS=1) ──
+//
+// A draft runs about 95 small kernels for almost no bytes: per layer five RMS norms, two residual adds, the layer scalar's
+// multiply, the ten-op GeGLU chain and the four scalar casts that chain builds on every call. With the switch on:
+//   - the attention seam (post-attention norm, residual add, pre-MLP norm) and the MLP seam (post-MLP norm, residual add,
+//     layer scalar, then the next layer's input norm or the final norm) each run as one `fusedResidualNorm` dispatch, the
+//     target's seam kernel, which rounds where MLX's separate kernels round and keeps their reduction tree;
+//   - the GeGLU chain runs as one elementwise kernel that applies the same ten operations in the same order to the same
+//     bf16 values, each result held in the activation's type, so every intermediate rounds where the chain's kernels do;
+//   - the GeGLU constants are cast once and kept.
+// So a draft is meant to be bit-identical to the composed path's (the tests below pin each piece); a seam or kernel that
+// declines its inputs (another dtype, a shape it does not take) leaves the composed ops in place. On by default for a drafter on the MoE target (MLX_SERVE_DRAFTER_FUSED_SEAMS=0 turns it off).
+
+var drafter_fused_seams_cached: ?EnvValue = null;
+/// Test seam: forces the switch without touching the process environment.
+pub var drafter_fused_seams_test_force: ?bool = null;
+var drafter_fused_seams_logged = [3]bool{ false, false, false };
+
+/// On for a drafter on the MoE target unless MLX_SERVE_DRAFTER_FUSED_SEAMS=0 (any value other than 1 is off); a dense
+/// target keeps it off unless the variable is 1.
+pub fn drafterFusedSeamsOn(target_is_moe: bool) bool {
+    if (drafter_fused_seams_test_force) |v| return v;
+    const env = drafter_fused_seams_cached orelse blk: {
+        const e = envValue("MLX_SERVE_DRAFTER_FUSED_SEAMS");
+        drafter_fused_seams_cached = e;
+        break :blk e;
+    };
+    return switchOn(env, target_is_moe);
+}
+
+/// The RMS norm eps as the 0-dim float32 array the seam kernel takes, made once per eps value.
+var drafter_eps_arr: mlx.mlx_array = .{ .ctx = null };
+var drafter_eps_val: f32 = 0;
+fn drafterEpsArr(eps: f32) mlx.mlx_array {
+    if (drafter_eps_arr.ctx == null or drafter_eps_val != eps) {
+        if (drafter_eps_arr.ctx != null) _ = mlx.mlx_array_free(drafter_eps_arr);
+        drafter_eps_arr = mlx.mlx_array_new_float(eps);
+        drafter_eps_val = eps;
+    }
+    return drafter_eps_arr;
+}
+
+/// The GeGLU chain's four constants, cast and evaluated once for the dtype `stepScalar` gives (bf16, or float32 under
+/// MLX_SERVE_DRAFTER_BF16_SCALARS_OFF=1). Borrowed: never freed by the caller.
+const GegluConsts = struct { c0: mlx.mlx_array, c1: mlx.mlx_array, half: mlx.mlx_array, one: mlx.mlx_array };
+var geglu_consts: ?GegluConsts = null;
+var geglu_consts_bf16: bool = true;
+fn gegluConsts(s: mlx.mlx_stream) !GegluConsts {
+    // kept per scalar mode: `stepScalar` reads MLX_SERVE_DRAFTER_BF16_SCALARS_OFF on every call (Codex round 1)
+    const bf16 = drafterBf16ScalarsOn();
+    if (geglu_consts) |c| {
+        if (geglu_consts_bf16 == bf16) return c;
+        for ([_]mlx.mlx_array{ c.c0, c.c1, c.half, c.one }) |a| _ = mlx.mlx_array_free(a);
+        geglu_consts = null;
+    }
+    const c0 = try stepScalar(0.7978845608028654, s);
+    errdefer _ = mlx.mlx_array_free(c0);
+    const c1 = try stepScalar(0.044715, s);
+    errdefer _ = mlx.mlx_array_free(c1);
+    const half = try stepScalar(0.5, s);
+    errdefer _ = mlx.mlx_array_free(half);
+    const one = try stepScalar(1.0, s);
+    errdefer _ = mlx.mlx_array_free(one);
+    for ([_]mlx.mlx_array{ c0, c1, half, one }) |a| try mlx.check(mlx.mlx_array_eval(a));
+    geglu_consts = .{ .c0 = c0, .c1 = c1, .half = half, .one = one };
+    geglu_consts_bf16 = bf16;
+    return geglu_consts.?;
+}
+
+/// The chain `geglu` builds, as one kernel: the same operations on the same operands in the same order, each result
+/// stored in T (the activation's type), so each rounds where the separate kernels round. `metal::precise::tanh` as MLX's
+/// Tanh.
+const GEGLU_FUSED_SOURCE =
+    \\    uint i = thread_position_in_grid.x;
+    \\    T g = gate[i];
+    \\    T g_sq = g * g;
+    \\    T g3 = g_sq * g;
+    \\    T c1_g3 = g3 * c1;
+    \\    T inner = g + c1_g3;
+    \\    T inner_scaled = inner * c0;
+    \\    T tanh_out = metal::precise::tanh(inner_scaled);
+    \\    T one_plus = tanh_out + one;
+    \\    T half_g = g * hf;
+    \\    T gelu_out = half_g * one_plus;
+    \\    out[i] = gelu_out * up[i];
+;
+var geglu_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
+// keyed on the whole output shape, which the config holds (Codex round 1: [1, 1, n] and [1, n] share a count)
+const GegluCfgKey = struct { ndim: usize, shape: [8]c_int, dtype: mlx.mlx_dtype };
+var geglu_fused_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
+var geglu_fused_cfg_key: GegluCfgKey = .{ .ndim = 0, .shape = @splat(0), .dtype = .bfloat16 };
+
+/// `geglu(gate, up)` in one dispatch, or null (the caller keeps the chain) when the operands are not one shape and one
+/// float dtype with the constants in that dtype too (the chain would promote).
+fn gegluFused(gate: mlx.mlx_array, up: mlx.mlx_array, k: GegluConsts, s: mlx.mlx_stream) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s)) return null;
+    const dt = mlx.mlx_array_dtype(gate);
+    if (dt != .bfloat16 and dt != .float16 and dt != .float32) return null;
+    if (mlx.mlx_array_dtype(up) != dt) return null;
+    for ([_]mlx.mlx_array{ k.c0, k.c1, k.half, k.one }) |c| {
+        // 0-d: MLX binds a 0-d input as a scalar reference (metal_kernel.cpp:103), which the source reads unsubscripted
+        if (mlx.mlx_array_dtype(c) != dt or mlx.mlx_array_ndim(c) != 0) return null;
+    }
+    const gsh = mlx.getShape(gate);
+    const ush = mlx.getShape(up);
+    if (gsh.len != ush.len or gsh.len == 0 or gsh.len > 8) return null;
+    for (gsh, ush) |a, b| if (a != b) return null; // no broadcasting
+    const n_usize = mlx.mlx_array_size(gate);
+    if (n_usize == 0 or n_usize > std.math.maxInt(i32)) return null;
+    const n: c_int = @intCast(n_usize);
+    const kernel = geglu_fused_kernel orelse blk: {
+        const input_names = [_][*:0]const u8{ "gate", "up", "c0", "c1", "hf", "one" };
+        const output_names = [_][*:0]const u8{"out"};
+        const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+        defer _ = mlx.mlx_vector_string_free(in_vec);
+        const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+        defer _ = mlx.mlx_vector_string_free(out_vec);
+        const kk = mlx.mlx_fast_metal_kernel_new("lesto_drafter_geglu", in_vec, out_vec, GEGLU_FUSED_SOURCE, "", true, false);
+        if (kk.ctx == null) return error.MetalKernelCompileFailed;
+        geglu_fused_kernel = kk;
+        break :blk kk;
+    };
+    var key = GegluCfgKey{ .ndim = gsh.len, .shape = @splat(0), .dtype = dt };
+    for (gsh, 0..) |d, i| key.shape[i] = d;
+    if (geglu_fused_cfg == null or !std.meta.eql(geglu_fused_cfg_key, key)) {
+        if (geglu_fused_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        geglu_fused_cfg = null; // never left pointing at a freed config
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, gsh.ptr, gsh.len, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(n, 256), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+        geglu_fused_cfg = cfg;
+        geglu_fused_cfg_key = key;
+    }
+    const inputs_arr = [_]mlx.mlx_array{ gate, up, k.c0, k.c1, k.half, k.one };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, geglu_fused_cfg.?, s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
+    return out;
+}
+
+/// The GeGLU for a draft: the fused kernel with the switch on, else (or when it declines) the composed chain.
+fn draftGeglu(gate: mlx.mlx_array, up: mlx.mlx_array, fused: bool, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (fused) {
+        const k = try gegluConsts(s);
+        if (try gegluFused(gate, up, k, s)) |y| {
+            logFusedSeamsOnce("GeGLU");
+            return y;
+        }
+    }
+    return geglu(gate, up, s);
+}
+
+/// One line per fused piece the first time it runs (Codex round 2: one line for the first seam alone left the others unproven).
+fn logFusedSeamsOnce(seam: []const u8) void {
+    const i: usize = if (std.mem.eql(u8, seam, "attention")) 0 else if (std.mem.eql(u8, seam, "MLP")) 1 else 2;
+    if (drafter_fused_seams_logged[i]) return;
+    drafter_fused_seams_logged[i] = true;
+    log.info("[drafter-fused-seams] engaged: {s} (MLX_SERVE_DRAFTER_FUSED_SEAMS=1)\n", .{seam});
+}
+
 // ── The drafter's query position and sliding view ──
 //
 // Two port defects against mlx-vlm 0.7.10's gemma4_assistant (`speculative/mtp.py` `_mtp_rounds`,
@@ -1354,6 +1553,161 @@ var drafter_round_log_cached: ?bool = null;
 fn envIsOne(name: [*:0]const u8) bool {
     const raw = std.c.getenv(name) orelse return false;
     return std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1");
+}
+
+/// What a switch's environment variable says: absent, "0", "1", or anything else.
+pub const EnvValue = enum { unset, off, on, other };
+
+pub fn parseEnv(raw: ?[*:0]const u8) EnvValue {
+    const r = raw orelse return .unset;
+    const v = std.mem.sliceTo(r, 0);
+    if (std.mem.eql(u8, v, "0")) return .off;
+    if (std.mem.eql(u8, v, "1")) return .on;
+    return .other;
+}
+
+/// A drafter switch that defaults on with a drafter on the MoE target: unset takes `drafter_default`, "1" is on, "0" and
+/// any other value is off.
+pub fn switchOn(env: EnvValue, drafter_default: bool) bool {
+    return switch (env) {
+        .unset => drafter_default,
+        .on => true,
+        .off, .other => false,
+    };
+}
+
+fn envValue(name: [*:0]const u8) EnvValue {
+    return parseEnv(std.c.getenv(name));
+}
+
+test "drafter-defaults: switchOn" {
+    for ([_]bool{ true, false }) |d| {
+        try std.testing.expectEqual(d, switchOn(.unset, d));
+        try std.testing.expect(!switchOn(.off, d));
+        try std.testing.expect(switchOn(.on, d));
+        try std.testing.expect(!switchOn(.other, d));
+    }
+}
+
+test "drafter-defaults: the drafter readers follow the target" {
+    inline for (.{ "MLX_SERVE_DRAFTER_FUSED_SEAMS", "MLX_SERVE_DRAFTER_LAYERS_4BIT", "MLX_SERVE_DRAFTER_HEAD_4BIT" }) |name| {
+        if (std.c.getenv(name) != null) {
+            std.debug.print("skipped: {s} set\n", .{name});
+            return error.SkipZigTest;
+        }
+    }
+    const saved = drafter_fused_seams_test_force;
+    defer drafter_fused_seams_test_force = saved;
+    drafter_fused_seams_test_force = null;
+    try std.testing.expect(drafterFusedSeamsOn(true));
+    try std.testing.expect(drafterQuant4Layers(true));
+    try std.testing.expect(drafterQuant4Head(true));
+    try std.testing.expect(!drafterFusedSeamsOn(false));
+    try std.testing.expect(!drafterQuant4Layers(false));
+    try std.testing.expect(!drafterQuant4Head(false));
+    // a forced value wins over the default for the opposite case
+    drafter_fused_seams_test_force = false;
+    try std.testing.expect(!drafterFusedSeamsOn(true));
+    drafter_fused_seams_test_force = true;
+    try std.testing.expect(drafterFusedSeamsOn(false));
+}
+
+test "drafter-defaults: the no-snapshot switch follows the target" {
+    const saved_force = drafter_no_snapshot_test_force;
+    defer drafter_no_snapshot_test_force = saved_force;
+    const saved_env = drafter_no_snapshot_cached;
+    defer drafter_no_snapshot_cached = saved_env;
+    // the reads below log the first use; a later round in this process must still see the flag it started with
+    const saved_logged = drafter_no_snapshot_logged;
+    defer drafter_no_snapshot_logged = saved_logged;
+    drafter_no_snapshot_test_force = null;
+    // the cache is seeded directly, so the process environment cannot change the outcome
+    drafter_no_snapshot_cached = .unset;
+    try std.testing.expect(drafterNoSnapshotOn(true));
+    try std.testing.expect(!drafterNoSnapshotOn(false));
+    drafter_no_snapshot_cached = .off;
+    try std.testing.expect(!drafterNoSnapshotOn(true));
+    drafter_no_snapshot_cached = .other;
+    try std.testing.expect(!drafterNoSnapshotOn(true));
+    drafter_no_snapshot_cached = .on;
+    try std.testing.expect(drafterNoSnapshotOn(false));
+}
+
+test "drafter-defaults: the call sites pass the target" {
+    const self_src = @embedFile("drafter.zig");
+    // the guards are pinned whole, so a dropped or added `!` changes the text and fails here
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, self_src, "\n        if (!drafterQuant4Head(target.config" ++ ".isMoe())) {\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, self_src, "\n    if (drafterQuant4Layers(target_is" ++ "_moe)) {\n"));
+    // both stages that read the switch (stepArr and layerForward) pass their target, so the two always agree
+    // (each binds the plain result, so neither can negate or override it)
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, self_src, "\n    const fused = drafterFusedSeams" ++ "On(target.config.isMoe());\n"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, self_src, "drafterFusedSeamsOn(target.config" ++ ".isMoe())"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, @embedFile("scheduler.zig"), "\n        d.* = drafter_mod.loadDrafter(sch.io, sch.allocator, mlx.gpuStream(), drafter_dir, xfm_ptr.config" ++ ".isMoe()) catch |err| {\n"));
+}
+
+test "drafter-defaults: recommendedBlockSize gives 2 on the MoE target" {
+    var moe = ModelConfig{};
+    moe.model_type = "gemma4";
+    moe.num_hidden_layers = 30;
+    moe.num_experts = 128;
+    try std.testing.expectEqual(@as(u32, 2), recommendedBlockSize(&moe));
+    // the MoE branch decides it, not depth: a dense 30-layer target also gets 2, so a deep MoE fixture shows the branch
+    var moe_deep = moe;
+    moe_deep.num_hidden_layers = 60;
+    try std.testing.expectEqual(@as(u32, 2), recommendedBlockSize(&moe_deep));
+    // the dense rows are unchanged
+    var dense = ModelConfig{};
+    dense.model_type = "gemma4";
+    dense.num_hidden_layers = 60;
+    try std.testing.expectEqual(@as(u32, 8), recommendedBlockSize(&dense));
+}
+
+test "drafter-defaults: resolveBlockSize takes block 2 on the MoE target unless the block is explicit" {
+    var moe = ModelConfig{};
+    moe.model_type = "gemma4";
+    moe.num_hidden_layers = 30;
+    moe.num_experts = 128;
+    // unset: main.zig passes DEFAULT_BLOCK_SIZE with explicit = false, and the MoE default is 2
+    try std.testing.expectEqual(@as(u32, 2), resolveBlockSize(&moe, DEFAULT_BLOCK_SIZE, false));
+    var moe_deep = moe;
+    moe_deep.num_hidden_layers = 60; // a dense target this deep gets 8: the MoE branch gives 2
+    try std.testing.expectEqual(@as(u32, 2), resolveBlockSize(&moe_deep, DEFAULT_BLOCK_SIZE, false));
+    // an explicit --draft-block-size wins as given, 3 (the old default) and 2 alike
+    try std.testing.expectEqual(@as(u32, 3), resolveBlockSize(&moe, 3, true));
+    try std.testing.expectEqual(@as(u32, 2), resolveBlockSize(&moe, 2, true));
+    try std.testing.expectEqual(@as(u32, 4), resolveBlockSize(&moe, 4, true));
+    // the dense rows are unchanged
+    var dense = ModelConfig{};
+    dense.model_type = "gemma4";
+    dense.num_hidden_layers = 60;
+    try std.testing.expectEqual(@as(u32, 8), resolveBlockSize(&dense, DEFAULT_BLOCK_SIZE, false));
+    try std.testing.expectEqual(@as(u32, 3), resolveBlockSize(&dense, 3, true));
+    // the scheduler's Gemma drafter load sets the served block from this function, once, as a whole line,
+    // and nothing there reads the recommendation directly
+    const sched_src = @embedFile("scheduler.zig");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sched_src, "\n        sch.drafter_block_size = drafter_mod.resolveBlock" ++ "Size(params.config, params.draft_block_size, params.draft_block_size_explicit);\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sched_src, "drafter_mod.resolveBlock" ++ "Size("));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, sched_src, "drafter_mod.recommendedBlock" ++ "Size("));
+    // from that line to the end of the Gemma drafter's load nothing assigns the block again, and the load publishes it
+    const at = std.mem.indexOf(u8, sched_src, "\n        sch.drafter_block_size = drafter_mod.resolveBlock" ++ "Size(").?;
+    const end = at + std.mem.indexOf(u8, sched_src[at..], "\n    params.config.row_exact_" ++ "covered = xfm_ptr.config.row_exact_covered;\n").?;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sched_src[at..end], "drafter_block_size " ++ "="));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sched_src, "\n    entry.drafter_block_size = " ++ "sch.drafter_block_size;\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sched_src, "entry.drafter_block_" ++ "size ="));
+    // main.zig starts the block unset and marks it explicit only in the branch that parses --draft-block-size
+    const main_src = @embedFile("main.zig");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, main_src, "\n        } else if (std.mem.eql(u8, args[i], \"--draft-block-" ++ "size\") and i + 1 < args.len) {\n" ++
+        "            i += 1;\n            draft_block_size = try std.fmt.parseInt(u32, args[i], 10);\n            draft_block_size_explicit = " ++ "true;\n        } else if ("));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, main_src, "draft_block_size_explicit = " ++ "true"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, main_src, "\n    var draft_block_size_explicit: bool = " ++ "false; // user passed --draft-block-size?\n"));
+}
+
+test "drafter-defaults: parseEnv" {
+    try std.testing.expectEqual(EnvValue.unset, parseEnv(null));
+    try std.testing.expectEqual(EnvValue.off, parseEnv("0"));
+    try std.testing.expectEqual(EnvValue.on, parseEnv("1"));
+    try std.testing.expectEqual(EnvValue.other, parseEnv("yes"));
+    try std.testing.expectEqual(EnvValue.other, parseEnv(""));
 }
 
 /// True when MLX_SERVE_DRAFTER_CACHE_VIEW_OFF=1 keeps the pre-row-153d drafter path. Logs one `[drafter-cache-view]` line the
@@ -1389,23 +1743,38 @@ pub fn drafterNoGate() bool {
 var drafter_round_trace_cached: ?bool = null;
 var drafter_rollback_off_cached: ?bool = null;
 
-/// A diagnostic arm: MLX_SERVE_DRAFTER_NO_SNAPSHOT=1 skips a drafter round's cache snapshot when the rollback can
-/// serve every outcome of the round (`KVCache.truncateServesAfterWrite` for the shortest kept length), so no second
-/// reference to the K/V buffers exists during the verify's write. A round the prediction misjudged fails the request
-/// (`error.DrafterNoSnapshotMisjudged`) instead of restoring. Logs one `[drafter-no-snapshot]` line the first time it is read with the arm on.
-var drafter_no_snapshot_cached: ?bool = null;
-pub fn drafterNoSnapshotOn() bool {
-    if (drafter_no_snapshot_cached) |v| return v;
-    const on = envIsOne("MLX_SERVE_DRAFTER_NO_SNAPSHOT");
-    drafter_no_snapshot_cached = on;
-    if (on) log.info("[drafter-no-snapshot] a round the rollback can serve takes no cache snapshot (diagnostic arm)\n", .{});
+/// A drafter round skips its cache snapshot when the rollback can serve the round (`KVCache.truncateServesAfterWrite` at
+/// the anchor), so no second reference to the K/V buffers exists during the verify's write. On by default for a drafter
+/// on the MoE target (MLX_SERVE_DRAFTER_NO_SNAPSHOT=0, or any value other than 1, turns it off; 1 turns it on for any
+/// target). A round the rollback cannot serve takes a snapshot, so the switch never fails a request. Logs one
+/// `[drafter-no-snapshot]` line the first time it returns true.
+var drafter_no_snapshot_cached: ?EnvValue = null;
+/// Test seam: forces the switch without touching the process environment.
+pub var drafter_no_snapshot_test_force: ?bool = null;
+var drafter_no_snapshot_logged: bool = false;
+pub fn drafterNoSnapshotOn(drafter_round_on_moe: bool) bool {
+    if (drafter_no_snapshot_test_force) |v| return v;
+    const env = drafter_no_snapshot_cached orelse blk: {
+        const e = envValue("MLX_SERVE_DRAFTER_NO_SNAPSHOT");
+        drafter_no_snapshot_cached = e;
+        break :blk e;
+    };
+    const on = switchOn(env, drafter_round_on_moe);
+    if (on and !drafter_no_snapshot_logged) {
+        drafter_no_snapshot_logged = true;
+        log.info("[drafter-no-snapshot] a round the rollback can serve takes no cache snapshot\n", .{});
+    }
     return on;
 }
+
+/// Test seam: forces `drafterRollbackOff` without touching the process environment (the accept fault sweep runs both arms).
+pub var drafter_rollback_off_test_force: ?bool = null;
 
 /// A partial accept keeps the verify's own K/V (an offset rollback) and takes the next round's
 /// hidden from the verify's capture at the accepted row, so no restore and no re-forward run. MLX_SERVE_DRAFTER_ROLLBACK_OFF=1 keeps
 /// the restore and the re-forward. Logs one `[drafter-rollback]` line the first time it is read with the change on.
 pub fn drafterRollbackOff() bool {
+    if (drafter_rollback_off_test_force) |v| return v;
     if (drafter_rollback_off_cached) |v| return v;
     const off = envIsOne("MLX_SERVE_DRAFTER_ROLLBACK_OFF");
     drafter_rollback_off_cached = off;
@@ -1424,10 +1793,42 @@ pub fn drafterRoundTraceOn() bool {
     return on;
 }
 
+var drafter_ids_log_cached: ?bool = null;
+/// Measurement aid: MLX_SERVE_DRAFTER_IDS_LOG=1 logs each round's proposed draft token ids, so two runs' drafts
+/// can be compared id for id. The ids are generated text: the log stays where the server runs.
+pub fn drafterIdsLog() bool {
+    if (drafter_ids_log_cached) |v| return v;
+    const on = envIsOne("MLX_SERVE_DRAFTER_IDS_LOG");
+    drafter_ids_log_cached = on;
+    return on;
+}
+
 pub fn drafterRoundLog() bool {
     if (drafter_round_log_cached) |v| return v;
     const on = envIsOne("MLX_SERVE_DRAFTER_ROUND_LOG");
     drafter_round_log_cached = on;
+    return on;
+}
+
+var drafter_loop_guard_per_token_cached: ?EnvValue = null;
+var drafter_loop_guard_per_token_logged: bool = false;
+/// MLX_SERVE_DRAFTER_LOOP_GUARD_PER_TOKEN: a drafter round runs the repetition-loop guard on each kept token
+/// and ends at the first length the guard convicts (`generate.roundStopCut`), so a drafting request stops
+/// a loop at the token one-row decode stops it at. The same scan covers the tick's thinking budget and forced
+/// tool call and `checkStop`'s three-pad stop. On by default for a drafter on the MoE target since lab row c19rel
+/// (`switchOn`: "0" or any value other than "1" is off, "1" turns it on for any target); off elsewhere, where rounds
+/// keep the once-a-round cadence.
+pub fn drafterLoopGuardPerToken(target_is_moe: bool) bool {
+    const env = drafter_loop_guard_per_token_cached orelse blk: {
+        const e = envValue("MLX_SERVE_DRAFTER_LOOP_GUARD_PER_TOKEN");
+        drafter_loop_guard_per_token_cached = e;
+        break :blk e;
+    };
+    const on = switchOn(env, target_is_moe);
+    if (on and !drafter_loop_guard_per_token_logged) {
+        drafter_loop_guard_per_token_logged = true;
+        log.info("[drafter-loop-guard] on: a drafter round ends at the first kept token the loop guard convicts\n", .{});
+    }
     return on;
 }
 
@@ -1571,6 +1972,10 @@ fn buildFullMask(
 
 /// Cross-attention forward through one drafter layer. Reads K/V from
 /// `target.cache.entries[kv_layer_idx]` (refcount-shared via key_view/value_view).
+/// A drafter layer's output: the hidden state, and with the fused seams the next stage's normed input (the next layer's
+/// input norm or the final norm of `h`), null-ctx when that norm was not fused. Both owned by the caller.
+const LayerOut = struct { h: mlx.mlx_array, next_normed: mlx.mlx_array = .{ .ctx = null } };
+
 fn layerForward(
     self: *const DrafterModel,
     layer: *const DrafterLayer,
@@ -1578,17 +1983,23 @@ fn layerForward(
     target: *Transformer,
     cache: *const KVCache,
     rope_offset: c_int,
-) !mlx.mlx_array {
-    _ = target; // KV reads moved to `cache`; target retained for future per-target tweaks
+    /// `rms_norm(h, layer.input_norm)` already made by the previous layer's seam (borrowed), or null-ctx
+    pre_normed: mlx.mlx_array,
+    /// the norm the MLP seam applies to this layer's output for the next stage (borrowed), or null-ctx
+    next_norm_w: mlx.mlx_array,
+) !LayerOut {
     const eps = self.config.rms_norm_eps;
     const s = self.s;
     const n_heads: c_int = @intCast(layer.n_heads);
     const head_dim: c_int = @intCast(layer.head_dim);
+    const fused = drafterFusedSeamsOn(target.config.isMoe());
 
     // ── Pre-attn norm ──
     const residual = h; // borrowed; caller must NOT free until we return
-    const x_normed = try rmsNormFn(h, layer.input_norm, eps, s);
-    defer _ = mlx.mlx_array_free(x_normed);
+    const x_normed = if (pre_normed.ctx != null) pre_normed else try rmsNormFn(h, layer.input_norm, eps, s);
+    defer if (pre_normed.ctx == null) {
+        _ = mlx.mlx_array_free(x_normed);
+    };
 
     // ── Q projection + Q norm + RoPE ──
     const q_proj = try linFn(x_normed, layer.q_w_t, layer.q_q4, s);
@@ -1697,31 +2108,62 @@ fn layerForward(
     const o_proj = try linFn(attn_flat, layer.o_w_t, layer.o_q4, s);
     defer _ = mlx.mlx_array_free(o_proj);
 
-    // post_attn_norm + residual add
-    const o_normed = try rmsNormFn(o_proj, layer.post_attn_norm, eps, s);
-    defer _ = mlx.mlx_array_free(o_normed);
+    // post_attn_norm + residual add, then the pre-MLP norm: one seam dispatch with the switch on
+    const seam_a: ?transformer_mod.AddNormResult = if (!fused) null else try transformer_mod.fusedResidualNorm(s, residual, o_proj, .{
+        .w1 = layer.post_attn_norm,
+        .eps1 = drafterEpsArr(eps),
+        .w_post = layer.pre_ff_norm,
+        .eps = drafterEpsArr(eps),
+    });
     var h_attn = mlx.mlx_array_new();
     // H_attn is freed below once the MLP's residual add has read it; until then a failing op frees it.
     var h_attn_live = true;
     errdefer if (h_attn_live) {
         _ = mlx.mlx_array_free(h_attn);
     };
-    try mlx.check(mlx.mlx_add(&h_attn, residual, o_normed, s));
+    var ff_in: mlx.mlx_array = .{ .ctx = null };
+    defer if (ff_in.ctx != null) {
+        _ = mlx.mlx_array_free(ff_in);
+    };
+    if (seam_a) |r| {
+        _ = mlx.mlx_array_free(h_attn);
+        h_attn = r.sum;
+        ff_in = r.normed;
+        logFusedSeamsOnce("attention");
+    } else {
+        const o_normed = try rmsNormFn(o_proj, layer.post_attn_norm, eps, s);
+        defer _ = mlx.mlx_array_free(o_normed);
+        try mlx.check(mlx.mlx_add(&h_attn, residual, o_normed, s));
+    }
 
     // ── MLP ──
     const ff_residual = h_attn;
-    const ff_in = try rmsNormFn(h_attn, layer.pre_ff_norm, eps, s);
-    defer _ = mlx.mlx_array_free(ff_in);
+    if (ff_in.ctx == null) ff_in = try rmsNormFn(h_attn, layer.pre_ff_norm, eps, s);
 
     const gate = try linFn(ff_in, layer.gate_w_t, layer.gate_q4, s);
     defer _ = mlx.mlx_array_free(gate);
     const up = try linFn(ff_in, layer.up_w_t, layer.up_q4, s);
     defer _ = mlx.mlx_array_free(up);
 
-    const act = try geglu(gate, up, s);
+    const act = try draftGeglu(gate, up, fused, s);
     defer _ = mlx.mlx_array_free(act);
     const down = try linFn(act, layer.down_w_t, layer.down_q4, s);
     defer _ = mlx.mlx_array_free(down);
+
+    // post_ff_norm, residual add, layer scalar and the next stage's norm: one seam dispatch with the switch on
+    const seam_b: ?transformer_mod.AddNormResult = if (!fused) null else try transformer_mod.fusedResidualNorm(s, ff_residual, down, .{
+        .w1 = layer.post_ff_norm,
+        .eps1 = drafterEpsArr(eps),
+        .scale = layer.layer_scalar,
+        .w_post = next_norm_w,
+        .eps = drafterEpsArr(eps),
+    });
+    if (seam_b) |r| {
+        _ = mlx.mlx_array_free(ff_residual);
+        h_attn_live = false;
+        logFusedSeamsOnce("MLP");
+        return .{ .h = r.sum, .next_normed = r.normed };
+    }
 
     const ff_normed = try rmsNormFn(down, layer.post_ff_norm, eps, s);
     defer _ = mlx.mlx_array_free(ff_normed);
@@ -1742,7 +2184,7 @@ fn layerForward(
     _ = mlx.mlx_array_free(h_ff);
     h_ff_live = false;
 
-    return h_scaled;
+    return .{ .h = h_scaled };
 }
 
 /// Compute logits via the masked LM head.
@@ -1938,14 +2380,24 @@ pub fn stepArr(
     };
 
     // ── Forward through drafter layers (cross-attn into target's KV) ──
-    for (self.layers) |*lw| {
-        const new_h = try layerForward(self, lw, h, target, cache, rope_offset);
+    // With the fused seams each layer's MLP seam also makes the next layer's normed input, the last one the final norm.
+    const fused = drafterFusedSeamsOn(target.config.isMoe());
+    var pre: mlx.mlx_array = .{ .ctx = null };
+    errdefer if (pre.ctx != null) {
+        _ = mlx.mlx_array_free(pre);
+    };
+    for (self.layers, 0..) |*lw, li| {
+        const next_w: mlx.mlx_array = if (!fused) .{ .ctx = null } else if (li + 1 < self.layers.len) self.layers[li + 1].input_norm else self.norm_w;
+        const out = try layerForward(self, lw, h, target, cache, rope_offset, pre, next_w);
         _ = mlx.mlx_array_free(h);
-        h = new_h;
+        h = out.h;
+        if (pre.ctx != null) _ = mlx.mlx_array_free(pre);
+        pre = out.next_normed;
     }
 
     // ── Final norm + post_projection (next-step h_prev) ──
-    const h_normed = try rmsNormFn(h, self.norm_w, self.config.rms_norm_eps, s);
+    const h_normed = if (pre.ctx != null) pre else try rmsNormFn(h, self.norm_w, self.config.rms_norm_eps, s);
+    pre = .{ .ctx = null }; // owned as h_normed now
     _ = mlx.mlx_array_free(h);
     h_owned = false;
     // Also freed explicitly below on the success path, right before the return, which nothing fallible precedes.
@@ -2168,7 +2620,7 @@ test "drafter: loadDrafter dequantizes a QAT-quantized checkpoint to dense bf16 
         try mlx.check(mlx.mlx_save_safetensors(st_path.ptr, map, meta));
     }
 
-    var d = try loadDrafter(io, allocator, s, dir_path);
+    var d = try loadDrafter(io, allocator, s, dir_path, false);
     defer d.deinit();
 
     // Every weight must be dense bf16 at its LOGICAL shape, not packed u32.
@@ -2458,13 +2910,16 @@ test "recommendedBlockSize per-target table (Gemma 4 family)" {
     c_31b.num_experts = 0;
     try testing.expectEqual(@as(u32, 8), recommendedBlockSize(&c_31b));
 
-    // 26B-A4B MoE — depth would map to "8" by layer count alone, but MoE
-    // pins to 4 (expert routing fragments draft acceptance).
+    // 26B-A4B MoE pins to 2 (its measured best with the row-exact verify, lab row c17b2); its 30 layers would
+    // also give 2 by depth, so a 60-layer MoE fixture (8 by depth) shows the MoE branch decides.
     var c_26b_moe = ModelConfig{};
     c_26b_moe.model_type = "gemma4";
     c_26b_moe.num_hidden_layers = 30;
     c_26b_moe.num_experts = 128;
-    try testing.expectEqual(@as(u32, 4), recommendedBlockSize(&c_26b_moe));
+    try testing.expectEqual(@as(u32, 2), recommendedBlockSize(&c_26b_moe));
+    var c_deep_moe = c_26b_moe;
+    c_deep_moe.num_hidden_layers = 60;
+    try testing.expectEqual(@as(u32, 2), recommendedBlockSize(&c_deep_moe));
 
     // Edge: cutoff boundaries.
     var c_55 = ModelConfig{};
@@ -2602,4 +3057,124 @@ test "drafter-bf16-scalars: a float32 scalar array promotes a bf16 activation, t
     const out = try geglu(g, g, s);
     defer _ = mlx.mlx_array_free(out);
     try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(out));
+}
+
+fn fusedSeamsTestBitsEqual(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !bool {
+    if (mlx.mlx_array_dtype(a) != mlx.mlx_array_dtype(b)) return false;
+    var va = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(va);
+    var vb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(vb);
+    try mlx.check(mlx.mlx_view(&va, a, .uint16, s));
+    try mlx.check(mlx.mlx_view(&vb, b, .uint16, s));
+    var eq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, va, vb, false, s));
+    try mlx.check(mlx.mlx_array_eval(eq));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    return same;
+}
+
+fn fusedSeamsTestBf16(rnd: std.Random, n: usize, scale: f32, s: mlx.mlx_stream) !mlx.mlx_array {
+    const buf = try testing.allocator.alloc(f32, n);
+    defer testing.allocator.free(buf);
+    for (buf) |*v| v.* = (rnd.float(f32) * 2.0 - 1.0) * scale;
+    const sh = [_]c_int{ 1, 1, @intCast(n) };
+    const raw = mlx.mlx_array_new_data(buf.ptr, &sh, 3, .float32);
+    defer _ = mlx.mlx_array_free(raw);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_astype(&out, raw, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+test "drafter-fused-seams: the GeGLU kernel equals the composed chain bit for bit" {
+    if (mlx.noGpuBackend() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!drafterBf16ScalarsOn()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x173F);
+    const rnd = prng.random();
+    // the drafter's MLP width, and gate ranges from the small values to the tanh's saturation
+    for ([_]f32{ 0.05, 1.0, 4.0, 12.0 }) |scale| {
+        const gate = try fusedSeamsTestBf16(rnd, 2112 * 3, scale, s);
+        defer _ = mlx.mlx_array_free(gate);
+        const up = try fusedSeamsTestBf16(rnd, 2112 * 3, 3.0, s);
+        defer _ = mlx.mlx_array_free(up);
+        const ref = try geglu(gate, up, s);
+        defer _ = mlx.mlx_array_free(ref);
+        const k = try gegluConsts(s);
+        const got = (try gegluFused(gate, up, k, s)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got);
+        try testing.expect(try fusedSeamsTestBitsEqual(got, ref, s));
+    }
+    // a float32 operand declines (the chain would run in another type)
+    const g32 = mlx.mlx_array_new_float(1.0);
+    defer _ = mlx.mlx_array_free(g32);
+    const gate = try fusedSeamsTestBf16(rnd, 16, 1.0, s);
+    defer _ = mlx.mlx_array_free(gate);
+    try testing.expect((try gegluFused(gate, g32, try gegluConsts(s), s)) == null);
+}
+
+test "drafter-fused-seams: both residual-norm seams equal the composed norms, adds and layer scalar bit for bit" {
+    if (mlx.noGpuBackend() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x173F5);
+    const rnd = prng.random();
+    const D: usize = 2816;
+    const eps: f32 = 1e-6;
+    const residual = try fusedSeamsTestBf16(rnd, D, 4.0, s);
+    defer _ = mlx.mlx_array_free(residual);
+    const branch = try fusedSeamsTestBf16(rnd, D, 2.0, s);
+    defer _ = mlx.mlx_array_free(branch);
+    // norm weights are [D]
+    var w1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w1);
+    var w2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w2);
+    {
+        const a = try fusedSeamsTestBf16(rnd, D, 1.5, s);
+        defer _ = mlx.mlx_array_free(a);
+        const b = try fusedSeamsTestBf16(rnd, D, 1.5, s);
+        defer _ = mlx.mlx_array_free(b);
+        const flat = [_]c_int{@intCast(D)};
+        try mlx.check(mlx.mlx_reshape(&w1, a, &flat, 1, s));
+        try mlx.check(mlx.mlx_reshape(&w2, b, &flat, 1, s));
+    }
+    var scalar = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scalar);
+    {
+        const f = mlx.mlx_array_new_float(0.6171875);
+        defer _ = mlx.mlx_array_free(f);
+        const one = [_]c_int{1};
+        var f1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f1);
+        try mlx.check(mlx.mlx_reshape(&f1, f, &one, 1, s));
+        try mlx.check(mlx.mlx_astype(&scalar, f1, .bfloat16, s));
+    }
+    for ([_]bool{ false, true }) |scaled| {
+        // composed: h = residual + rms_norm(branch, w1) [* scalar]; normed = rms_norm(h, w2)
+        const bn = try rmsNormFn(branch, w1, eps, s);
+        defer _ = mlx.mlx_array_free(bn);
+        var sum = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sum);
+        try mlx.check(mlx.mlx_add(&sum, residual, bn, s));
+        var h = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(h);
+        if (scaled) try mlx.check(mlx.mlx_multiply(&h, sum, scalar, s)) else try mlx.check(mlx.mlx_array_set(&h, sum));
+        const normed = try rmsNormFn(h, w2, eps, s);
+        defer _ = mlx.mlx_array_free(normed);
+        const r = (try transformer_mod.fusedResidualNorm(s, residual, branch, .{
+            .w1 = w1,
+            .eps1 = drafterEpsArr(eps),
+            .scale = if (scaled) scalar else .{ .ctx = null },
+            .w_post = w2,
+            .eps = drafterEpsArr(eps),
+        })) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(r.sum);
+        defer _ = mlx.mlx_array_free(r.normed);
+        try testing.expect(try fusedSeamsTestBitsEqual(r.sum, h, s));
+        try testing.expect(try fusedSeamsTestBitsEqual(r.normed, normed, s));
+    }
 }

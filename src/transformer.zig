@@ -10,6 +10,7 @@ const lane_attn = @import("lane_attn.zig");
 const simd_qmm = @import("simd_qmm.zig");
 const topk_select = @import("topk_select.zig");
 const row_attn = @import("row_attn.zig");
+const verify_attn_rows = @import("verify_attn_rows.zig");
 const modelopt_pack = @import("modelopt_pack.zig");
 const qmv_nax2 = @import("qmv_nax2.zig");
 const gather_qmm_nax = @import("gather_qmm_nax.zig");
@@ -18,6 +19,7 @@ const add_norm = @import("add_norm.zig");
 const kv_quant = @import("kv_quant.zig");
 const os_mutex = @import("os_mutex.zig");
 const kernel_table = @import("kernel_table.zig");
+const row_probe = @import("row_probe.zig"); // MLX_SERVE_ROW_PROBE=1 diagnostic; `keep` returns at once while it is off
 
 pub const KVQuantConfig = kv_quant.KVQuantConfig;
 pub const KVQuantScheme = kv_quant.Scheme;
@@ -610,7 +612,10 @@ pub const VQMM_MAX_ACC: c_int = 40;
 /// 2, 42.5 at 1, 44.5 at 4, 49.0 at 8. `MLX_SERVE_VQMM_KPARTS` (1..8) forces
 /// a value for that sweep.
 var vqmm_kparts_override_cache: ?c_int = null;
+/// Lab row lrx2r: a test's K-part count for the split-K tile (1..8), ahead of the env; 0 leaves the choice as served.
+pub var vqmm_kparts_test_override: c_int = 0;
 fn vqmmKParts(N: c_int) c_int {
+    if (vqmm_kparts_test_override >= 1 and vqmm_kparts_test_override <= 8) return vqmm_kparts_test_override;
     const forced = vqmm_kparts_override_cache orelse blk: {
         var v: c_int = 0;
         if (std.c.getenv("MLX_SERVE_VQMM_KPARTS")) |p| {
@@ -667,18 +672,35 @@ const VQMM_NAMES = blk: {
 
 var vqmm_kernels: [VQMM_N_KERNELS]?mlx.mlx_fast_metal_kernel = @splat(null);
 
+// The one-row tiles (MLX_SERVE_DECODE_LANES): verifyQmmSource at m 1, one per column tile.
+const VQMM1_SOURCES = blk: {
+    @setEvalBranchQuota(20_000_000);
+    var out: [VQMM_BN_CHOICES.len][:0]const u8 = undefined;
+    for (VQMM_BN_CHOICES, 0..) |bn, bi| out[bi] = verifyQmmSource(1, @intCast(bn));
+    break :blk out;
+};
+const VQMM1_NAMES = blk: {
+    var out: [VQMM_BN_CHOICES.len][*:0]const u8 = undefined;
+    for (VQMM_BN_CHOICES, 0..) |bn, bi| out[bi] = std.fmt.comptimePrint("mlxserve_vqmm_ks_m1_n{d}", .{bn});
+    break :blk out;
+};
+var vqmm1_kernels: [VQMM_BN_CHOICES.len]?mlx.mlx_fast_metal_kernel = @splat(null);
+
 fn getVerifyQmmKernel(m: c_int, bn: c_int) !mlx.mlx_fast_metal_kernel {
-    if (m < 2 or m > 7) return error.UnsupportedShape;
-    const idx = vqmmSourceIdx(m, bn);
-    if (vqmm_kernels[idx]) |k| return k;
+    if (m < 1 or m > 7) return error.UnsupportedShape;
+    const one_row = m == 1;
+    const idx = if (one_row) vqmmSourceIdx(2, bn) - vqmmSourceIdx(2, VQMM_BN_CHOICES[0]) else vqmmSourceIdx(m, bn);
+    if (one_row) {
+        if (vqmm1_kernels[idx]) |k| return k;
+    } else if (vqmm_kernels[idx]) |k| return k;
     const input_names = [_][*:0]const u8{ "x", "w_q", "scales", "biases", "K_size", "N_size" };
     const output_names = [_][*:0]const u8{"y"};
     const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const source: [*:0]const u8 = VQMM_SOURCES[idx];
-    const name: [*:0]const u8 = VQMM_NAMES[idx];
+    const source: [*:0]const u8 = if (one_row) VQMM1_SOURCES[idx] else VQMM_SOURCES[idx];
+    const name: [*:0]const u8 = if (one_row) VQMM1_NAMES[idx] else VQMM_NAMES[idx];
     const kernel = mlx.mlx_fast_metal_kernel_new(
         name,
         in_vec,
@@ -689,7 +711,7 @@ fn getVerifyQmmKernel(m: c_int, bn: c_int) !mlx.mlx_fast_metal_kernel {
         false,
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    vqmm_kernels[idx] = kernel;
+    if (one_row) vqmm1_kernels[idx] = kernel else vqmm_kernels[idx] = kernel;
     return kernel;
 }
 
@@ -1035,6 +1057,47 @@ pub fn vqmmLaneForTile(m: c_int, K: c_int, N: c_int, tile: VqmmTile, nax_min_m: 
     return if (N >= 100000) .msg else .splitk;
 }
 
+/// The narrow 8-bit router matvec of a verify (N under 512, which `vqmmLaneForTile` leaves on stock MLX, whose
+/// `qmv_wide` serves it): with `MLX_SERVE_VERIFY_ROUTER_SPLITK=1` it runs on the split-K tile at 2 columns a
+/// threadgroup and 4 K parts. On Gemma 4 26B-A4B's router (K 2816, N 128, 8-bit g64) at 3 rows a microbench measured
+/// that launch bit-identical to stock and 6.5 us a call faster on an M4 Pro (16.6 against 10.1 us). Off by default.
+pub const VQMM_ROUTER_BN: c_int = 2;
+pub const VQMM_ROUTER_K_PARTS: c_int = 4;
+
+/// The shapes the router launch takes: M 2..7 rows (the split-K tiles' range), N under 512 and divisible by the 2-column
+/// tile, 8-bit g64 affine weights, K a multiple of 64 with at least one pack of 8 inputs in each of the 4 K parts.
+pub fn vqmmRouterSplitkFits(m: c_int, K: c_int, N: c_int, bits: u32, group_size: u32) bool {
+    if (m < 2 or m > 7) return false;
+    if (bits != 8 or group_size != 64) return false;
+    if (N <= 0 or N >= 512 or @mod(N, VQMM_ROUTER_BN) != 0) return false;
+    if (K <= 0 or @mod(K, 64) != 0 or @divTrunc(K, 8) < VQMM_ROUTER_K_PARTS) return false;
+    // the tile indexes weights, scales, x and y with Metal ints (`(n0 + j) * K_bytes`, `row * N + n0 + j`, and
+    // `K_bytes = (K * BITS) / 8` itself): every extent it reaches stays below 2^31
+    const lim: i64 = std.math.maxInt(i32);
+    const k_bytes: i64 = @divTrunc(@as(i64, K) * @as(i64, bits), 8);
+    if (@as(i64, K) * @as(i64, bits) > lim or @as(i64, N) * k_bytes > lim or
+        @as(i64, N) * @divTrunc(@as(i64, K), @as(i64, group_size)) > lim or
+        @as(i64, m) * @as(i64, K) > lim or @as(i64, m) * @as(i64, N) > lim) return false;
+    return VQMM_ROUTER_BN * m <= VQMM_MAX_ACC;
+}
+
+var vqmm_router_splitk_env_cache: ?bool = null;
+/// Test seam: forces the switch without touching the process environment.
+pub var vqmm_router_splitk_test_force: ?bool = null;
+var vqmm_router_splitk_engaged: bool = false;
+
+/// `MLX_SERVE_VERIFY_ROUTER_SPLITK=1` turns the router launch on; unset or any other value leaves the router on stock.
+/// Under the row-exact verify (`verifyRowQmmFor`) the router takes one-row qmv per row and never reaches this launch, so
+/// a drafter's verify routes each row as one decode row does whatever this switch says.
+pub fn verifyRouterSplitkEnabled() bool {
+    if (vqmm_router_splitk_test_force) |v| return v;
+    if (vqmm_router_splitk_env_cache) |v| return v;
+    var on = false;
+    if (std.c.getenv("MLX_SERVE_VERIFY_ROUTER_SPLITK")) |v| on = std.mem.eql(u8, std.mem.span(v), "1");
+    vqmm_router_splitk_env_cache = on;
+    return on;
+}
+
 /// Verify-width qmm dispatch (three lanes; see vqmmLaneFor). Returns the
 /// [.., M, N] product when the shape is eligible — split-K (M 2..7),
 /// msg wide tile (M 2..7 at huge N), or the NAX m16 tile (M 8..16,
@@ -1070,6 +1133,13 @@ pub fn verifyQmm(
     // Affine packed geometry sanity: one uint32 column carries 32/bits source
     // values (5/6-bit rows are byte-packed but still exposed as uint32 arrays).
     if (@as(i64, wsh[1]) * 32 != @as(i64, K) * @as(i64, bits)) return null;
+    if (xsh.len <= 8 and vqmmRouterSplitkFits(m, K, N, bits, group_size) and verifyRouterSplitkEnabled()) {
+        if (!vqmm_router_splitk_engaged) {
+            vqmm_router_splitk_engaged = true;
+            log.info("[verify-router-splitk] router launch engaged: M={d} K={d} N={d} bits={d} gs={d} bn={d} k_parts={d} (MLX_SERVE_VERIFY_ROUTER_SPLITK=1)\n", .{ m, K, N, bits, group_size, VQMM_ROUTER_BN, VQMM_ROUTER_K_PARTS });
+        }
+        return try runVerifyQmmSplitk(s, x, w, sc, bi, bits, group_size, m, K, N, xd, xsh, VQMM_ROUTER_BN, VQMM_ROUTER_K_PARTS);
+    }
     const tile = verifyQmmTile();
     const lane = vqmmLaneForTile(m, K, N, tile, naxMinMForBits(bits), crossrowEnvEnabled());
     // The shader tile is measured at 4-bit only; other widths stay on stock.
@@ -1121,6 +1191,32 @@ pub fn verifyQmm(
     const k_parts: c_int = vqmmKParts(N);
     const bn = vqmmBnFor(m, N);
     if (bn == 0) return null;
+    return try runVerifyQmmSplitk(s, x, w, sc, bi, bits, group_size, m, K, N, xd, xsh, bn, k_parts);
+}
+
+/// Split-K tile launches built so far (each becomes one dispatch when evaluated), for a microbench to prove its arm ran
+/// (lab row lrx1, src/qmv_rows_rps.zig).
+pub var vqmm_splitk_launches: u64 = 0;
+/// Lab row lrx2r: of those, the launches at one K part, so the K-parts-1 arm can prove it ran.
+pub var vqmm_splitk_kp1_launches: u64 = 0;
+
+/// The split-K tile `mlxserve_vqmm_ks_m<m>_n<bn>` with `k_parts` simdgroups a threadgroup; the caller checked the shape.
+fn runVerifyQmmSplitk(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    w: mlx.mlx_array,
+    sc: mlx.mlx_array,
+    bi: mlx.mlx_array,
+    bits: u32,
+    group_size: u32,
+    m: c_int,
+    K: c_int,
+    N: c_int,
+    xd: mlx.mlx_dtype,
+    xsh: []const c_int,
+    bn: c_int,
+    k_parts: c_int,
+) !mlx.mlx_array {
     const K_arr = cachedScalarInt(K);
     const N_arr = cachedScalarInt(N);
 
@@ -1162,6 +1258,8 @@ pub fn verifyQmm(
     var y = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_reshape(&y, y2, out_shape_buf[0..ndim].ptr, @intCast(ndim), s));
+    vqmm_splitk_launches += 1; // counted once the launch's output node exists
+    if (k_parts == 1) vqmm_splitk_kp1_launches += 1;
     return y;
 }
 
@@ -2896,6 +2994,7 @@ const model_mod = @import("model.zig");
 const log = @import("log.zig");
 const io_util_mod = @import("io_util.zig");
 const round_cost_mod = @import("round_cost.zig");
+const drafter_env = @import("drafter.zig"); // the drafter switches' parse (`parseEnv`, `switchOn`)
 
 const ModelConfig = model_mod.ModelConfig;
 const QuantMode = model_mod.QuantMode;
@@ -4083,7 +4182,7 @@ pub const KVCache = struct {
         }
     }
 
-    /// For `MLX_SERVE_DRAFTER_NO_SNAPSHOT=1`: whether `truncate(len)` would succeed after a write of `new_rows` rows on
+    /// For the drafter's snapshot skip (`MLX_SERVE_DRAFTER_NO_SNAPSHOT`): whether `truncate(len)` would succeed after a write of `new_rows` rows on
     /// every entry, read before that write. Mirrors the write's own grow plan (`planGrow`, whose drop moves a sliding ring's
     /// base) and `truncate`'s refusal, so a round that skips its snapshot is one the rollback can always serve.
     pub fn truncateServesAfterWrite(self: *const KVCache, len: usize, new_rows: usize) bool {
@@ -4717,6 +4816,7 @@ const HeadShortlistBank = struct { w: mlx.mlx_array, s: mlx.mlx_array, b: mlx.ml
 /// copy of every scales/biases pair it sees until unload (a fresh pair each step would grow without bound); simd_qmm
 /// and rowqmv key their caches by shape only. Their sums may round apart from lane_qmm's: the check mode measures it.
 fn headShortlistQmm(x: mlx.mlx_array, bank: HeadShortlistBank, row_exact: bool, gathered: bool, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (!row_exact and !gathered) if (try headWideRowsQmm(x, bank, s)) |y| return y;
     if (row_exact) {
         if (!gathered) {
             if (try rowExactQmm(x, bank.w, bank.s, bank.b, bank.bits, bank.gs, s)) |y| return y;
@@ -4728,12 +4828,46 @@ fn headShortlistQmm(x: mlx.mlx_array, bank: HeadShortlistBank, row_exact: bool, 
     return qmatmulBits(x, bank.w, bank.s, bank.b, bank.bits, bank.gs, .affine, s);
 }
 
+/// The 2-bit shortlist scan on MLX's qmv_wide (MLX_SERVE_HEAD_WIDE_ROWS, on by default, `headWideRows`) for 1 to 3 rows: one decode
+/// row (headShortlistScores) and the 2- or 3-row verify's shared scan (shortlistRowsAsDecode) take the same kernel, each
+/// row's output equal to its one-row product (wide_rows_ubench), so the verify reads the 2-bit copy once instead of once
+/// per row. Null for any other bank or shape: not 2-bit, bias-less, a tiled weight, a CPU stream, or more than 3 rows.
+/// Callers reach it only past keptScoresFor's rht and ternary checks.
+fn headWideRowsQmm(x: mlx.mlx_array, bank: HeadShortlistBank, s: mlx.mlx_stream) !?mlx.mlx_array {
+    if (!headWideRows()) return null;
+    if (bank.bits != 2 or bank.s.ctx == null or bank.b.ctx == null or !mlx.streamIsGpu(s)) return null;
+    if (lane_qmm.isTiled(bank.w)) return null;
+    const xs = mlx.getShape(x);
+    if (xs.len < 2) return null;
+    const rows = leadingRows(xs);
+    if (rows < 1 or rows > 3) return null;
+    if (!head_wide_rows_logged) {
+        head_wide_rows_logged = true;
+        log.info("[head-wide-rows] the 2-bit shortlist scan's 1 to 3 rows take MLX's qmv_wide, decode and verify alike (MLX_SERVE_HEAD_WIDE_ROWS=0 restores qmv)\n", .{});
+    }
+    // The flag is read when the op is built; the row-exact flag is off here (qmatmulBits sets it only around its own call).
+    _ = mlx.mlx_lesto_quantized_matmul_wide_rows(true);
+    defer _ = mlx.mlx_lesto_quantized_matmul_wide_rows(false);
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_quantized_matmul(&y, x, bank.w, bank.s, bank.b, true, mlx.mlx_optional_int.some(@intCast(bank.gs)), mlx.mlx_optional_int.some(@intCast(bank.bits)), "affine", s));
+    return y;
+}
+
 /// The shortlist's scores for one decode row `x`: every row of `narrow` (the 2-bit copy of `head`) scores `x`; its top
 /// `topk` rows are rescored through `head`'s own rows; the result is `head`-row-sized, holding those scores at their
 /// positions and -1e30 elsewhere. `idx` (the rescored positions, last axis `k`) is returned for the check mode.
-fn headShortlistScores(s: mlx.mlx_stream, x: mlx.mlx_array, head: HeadShortlistBank, narrow: HeadShortlistBank, topk: c_int, row_exact: bool) !struct { out: mlx.mlx_array, idx: mlx.mlx_array, k: c_int, ye: mlx.mlx_array } {
+const HeadShortlistResult = struct { out: mlx.mlx_array, idx: mlx.mlx_array, k: c_int, ye: mlx.mlx_array };
+
+fn headShortlistScores(s: mlx.mlx_stream, x: mlx.mlx_array, head: HeadShortlistBank, narrow: HeadShortlistBank, topk: c_int, row_exact: bool) !HeadShortlistResult {
     const y2 = try headShortlistQmm(x, narrow, row_exact, false, s);
     defer _ = mlx.mlx_array_free(y2);
+    return headShortlistScoresFrom(s, x, y2, head, topk, row_exact);
+}
+
+/// `headShortlistScores` from the 2-bit scores `y2` of `x` already in hand (the row-exact verify scores every row in one
+/// multi-row projection and hands each row's slice here).
+fn headShortlistScoresFrom(s: mlx.mlx_stream, x: mlx.mlx_array, y2: mlx.mlx_array, head: HeadShortlistBank, topk: c_int, row_exact: bool) !HeadShortlistResult {
     var shape: [8]c_int = undefined;
     const ys = mlx.getShape(y2);
     const n = ys.len;
@@ -4904,6 +5038,10 @@ pub const CaptureLayers = struct {
 
 pub const ForwardCtx = struct {
     cache: *KVCache,
+    /// One-row decode takes the verify lanes in this context's forwards (transformer.decodeLanes): set once per request
+    /// (Generator.initWithOptions, the row probe), and installed by forwardWith at every forward, so no other request's
+    /// choice can leak into this one's.
+    decode_lanes: bool = false,
     /// A later pipeline rank's input: the previous rank's hyper-connection stream, in place of tokens.
     stream_in: ?mlx.mlx_array = null,
     moe_seq_offset: *usize,
@@ -4944,6 +5082,9 @@ pub const ForwardCtx = struct {
     tree: ?*const SpecTree = null,
     /// A speculative VERIFY forward (drafts behind one committed token), never a prompt chunk.
     spec_verify: bool = false,
+    /// True only on a Gemma drafter round's verify (and its re-forward) when the target is the MoE model: the verify seams
+    /// default on there (`verifySeamsOn`). A PLD verify, a prefill and every other forward leave it false.
+    drafter_verify_on_moe: bool = false,
     /// Hand the graph built so far to the GPU every this many layers (0 =
     /// build it whole): a spec round's verify waits on the host otherwise.
     pipeline_build: u32 = 0,
@@ -6759,6 +6900,9 @@ pub const Transformer = struct {
         var latin_head_s: mlx.mlx_array = .{};
         var latin_head_b: mlx.mlx_array = .{};
         var latin_head_idx: mlx.mlx_array = .{};
+        if (std.c.getenv("MLX_SERVE_LATIN_HEAD_OFF") != null) {
+            log.info("[latin-head] Latin-script head off: MLX_SERVE_LATIN_HEAD_OFF is set, the full head serves\n", .{});
+        }
         if (std.c.getenv("MLX_SERVE_LATIN_HEAD_OFF") == null and lm_head_s.ctx != null and lm_head_b.ctx != null) {
             const keep_ok: ?mlx.mlx_array = if (weights.get("lm_head_keep_idx")) |k| blk: {
                 validateKeepList(k, config.vocab_size) catch |err| {
@@ -7414,6 +7558,8 @@ pub const Transformer = struct {
     fn keptScoresFor(self: *const Transformer, x: mlx.mlx_array, head_tail: bool) !mlx.mlx_array {
         if (self.head_shortlist_w.ctx != null and self.rht == null and !self.ternary_2bit and oneRow(x))
             return self.headShortlistShortlistScores(x, head_tail);
+        if (self.head_shortlist_w.ctx != null and self.rht == null and !self.ternary_2bit and verifyRowHeadFor(x))
+            return self.shortlistRowsAsDecode(x);
         return self.qmatmul(x, self.latin_head_w, self.latin_head_s, self.latin_head_b);
     }
 
@@ -7441,6 +7587,70 @@ pub const Transformer = struct {
         errdefer _ = mlx.mlx_array_free(yf);
         self.headShortlistCheckStep(yf, r.out, r.idx) catch |err| log.warn("[head-shortlist-check] step not counted ({s})\n", .{@errorName(err)});
         return yf;
+    }
+
+    /// Row-exact verify (MLX_SERVE_VERIFY_ROW_HEAD=1): a [1, rows, d] block scores each row through the shortlist as
+    /// one decode row does (2-bit pick, rescore, -1e30 elsewhere), so each verify row picks decode's token. No head tail
+    /// side result is left: the head tail serves one decode row only.
+    fn shortlistRowsAsDecode(self: *const Transformer, x: mlx.mlx_array) !mlx.mlx_array {
+        const xs = mlx.getShape(x);
+        if (xs.len != 3 or xs[0] != 1) return error.VerifyRowHeadShape;
+        const rows = xs[1];
+        const d = xs[2];
+        const parts = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(parts);
+        // One multi-row 2-bit projection for every row (row-exact qmv, each row's slice equal to its one-row product)
+        // in place of one full 2-bit head read per row; the pick and the rescore stay per row. Served when one decode
+        // row's narrow scores come from qmatmulBits (no row-exact decode kernels, no check mode) and the row-exact
+        // projections are on; otherwise each row runs the whole one-row shortlist.
+        const shared_narrow = verifyRowQmm() and !self.config.rowExactDecode() and !headShortlistCheck();
+        const narrow: HeadShortlistBank = .{ .w = self.head_shortlist_w, .s = self.head_shortlist_s, .b = self.head_shortlist_b, .bits = 2, .gs = HEAD_SHORTLIST_GS };
+        const head: HeadShortlistBank = .{ .w = self.latin_head_w, .s = self.latin_head_s, .b = self.latin_head_b, .bits = self.head_shortlist_bits, .gs = self.head_shortlist_gs };
+        var y2all = mlx.mlx_array{ .ctx = null };
+        defer if (y2all.ctx != null) {
+            _ = mlx.mlx_array_free(y2all);
+        };
+        if (shared_narrow) y2all = try headShortlistQmm(x, narrow, false, false, self.s);
+        const v = if (shared_narrow) mlx.getShape(y2all)[2] else 0;
+        var r: c_int = 0;
+        while (r < rows) : (r += 1) {
+            var sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sl);
+            try mlx.check(mlx.mlx_slice(&sl, x, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, d }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            var xc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xc);
+            try mlx.check(mlx.mlx_contiguous(&xc, sl, false, self.s));
+            if (!shared_narrow) {
+                const y = try self.headShortlistShortlistScores(xc, false);
+                defer _ = mlx.mlx_array_free(y);
+                try mlx.check(mlx.mlx_vector_array_append_value(parts, y));
+                continue;
+            }
+            var ys = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ys);
+            try mlx.check(mlx.mlx_slice(&ys, y2all, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, v }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            var yc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(yc);
+            try mlx.check(mlx.mlx_contiguous(&yc, ys, false, self.s));
+            const res = try headShortlistScoresFrom(self.s, xc, yc, head, self.head_shortlist_topk, false);
+            _ = mlx.mlx_array_free(res.idx);
+            _ = mlx.mlx_array_free(res.ye);
+            defer _ = mlx.mlx_array_free(res.out);
+            shortlistSelectSideClear();
+            try mlx.check(mlx.mlx_vector_array_append_value(parts, res.out));
+        }
+        if (shared_narrow and !head_shortlist_logged) {
+            head_shortlist_logged = true;
+            log.info("[head-shortlist] shortlist engaged at a decode row: 2-bit scores over the kept rows, top {d} rescored at {d} bits (unset MLX_SERVE_HEAD_SHORTLIST to turn it off)\n", .{ self.head_shortlist_topk, self.head_shortlist_bits });
+        }
+        if (shared_narrow and !verify_row_head_shared_logged) {
+            verify_row_head_shared_logged = true;
+            log.info("[verify-row-head] the {d} rows share one 2-bit shortlist projection; pick and rescore stay per row\n", .{rows});
+        }
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_concatenate_axis(&out, parts, 1, self.s));
+        return out;
     }
 
     /// One check step: argmax agreement between the head's own kept scores `yf` and the shortlist's `ys`, and
@@ -8920,6 +9130,7 @@ pub const Transformer = struct {
     }
 
     pub fn forwardWith(self: *Transformer, ctx: *ForwardCtx, token_ids: mlx.mlx_array) !mlx.mlx_array {
+        decode_lanes_request = ctx.decode_lanes;
         if (self.moe_layers != null) {
             self.applyTopKSchedule(token_ids);
             return self.forwardMoeWith(ctx, token_ids);
@@ -9508,7 +9719,9 @@ pub const Transformer = struct {
                 @intCast(cur_hd);
 
             // Projections: one row-fused matmul at decode width, else separate.
-            const fused_rows = lw.qkv.w.ctx != null and batch * seq_len <= FUSED_ROWS_MAX_M;
+            const fused_rows = lw.qkv.w.ctx != null and self.joinedServes(batch * seq_len, normed, lw.qkv.w, lw.qkv.s);
+            // The MLP's gate|up group decides on its own shape (standardMlp), given that joined groups are loaded.
+            const joined_loaded = lw.qkv.w.ctx != null and (decodeLanes() or batch * seq_len <= FUSED_ROWS_MAX_M or verifyQmvRowsServes(batch * seq_len));
             var qkv_all = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(qkv_all);
             if (fused_rows) qkv_all = try self.qmatmul(normed, lw.qkv.w, lw.qkv.s, lw.qkv.b);
@@ -9808,7 +10021,7 @@ pub const Transformer = struct {
                 const ff_normed = try self.residualTail(&h, o_out, lw.post_attn_norm, true, none, lw.pre_ff_norm.?, fuse_add_norm);
                 defer _ = mlx.mlx_array_free(ff_normed);
 
-                const down = try self.standardMlp(ff_normed, lw, fused_rows);
+                const down = try self.standardMlp(ff_normed, lw, joined_loaded);
                 defer _ = mlx.mlx_array_free(down);
 
                 if (has_ple) {
@@ -9820,7 +10033,7 @@ pub const Transformer = struct {
                 const ff_normed = try self.residualTail(&h, o_out, none, false, none, lw.post_attn_norm, fuse_add_norm);
                 defer _ = mlx.mlx_array_free(ff_normed);
 
-                const down = try self.standardMlp(ff_normed, lw, fused_rows);
+                const down = try self.standardMlp(ff_normed, lw, joined_loaded);
                 defer _ = mlx.mlx_array_free(down);
 
                 next_normed = try self.residualTail(&h, down, none, false, if (has_ple) none else layer_scale, if (has_ple) none else next_input_norm, fuse_add_norm);
@@ -10527,6 +10740,9 @@ pub const Transformer = struct {
         const batch: c_int = x_shape[0];
         const seq_len: c_int = x_shape[1];
         const is_prefill = seq_len > 1;
+        // The layer tail's residual seams: always at one row; on a short k-row forward (a drafter verify) too with
+        // MLX_SERVE_VERIFY_SEAMS=1. The seam kernel is bit-identical to the composed norms and adds at any row count.
+        const tail_seams = !is_prefill or (batch == 1 and seq_len <= VERIFY_SEAMS_MAX_ROWS and verifySeamsOn(ctx.drafter_verify_on_moe));
         const prof = prof_on and (seq_len == 1 or std.c.getenv("MLX_SERVE_DECODE_FWD_UBENCH") != null);
         if (prof) {
             try mlx.check(mlx.mlx_array_eval(h));
@@ -10610,12 +10826,15 @@ pub const Transformer = struct {
             const normed = if (carried_normed) |c| c else try self.rmsNorm(h, lw.input_norm);
             carried_normed = null;
             defer _ = mlx.mlx_array_free(normed);
+            if (row_probe.on) row_probe.layer = li;
+            row_probe.keep(.attn_in, 1, normed);
 
             // Attention
             const attn_out = switch (lw.attn) {
                 .full => |fa| try self.gemma4MoeAttnWith(ctx, normed, &fa, li, @intCast(offset), batch, seq_len, is_prefill, &local_prefill_mask, local_decode_mask),
             };
             defer _ = mlx.mlx_array_free(attn_out);
+            row_probe.keep(.o_proj, 1, attn_out);
             if (prof) {
                 try mlx.check(mlx.mlx_array_eval(attn_out));
                 decode_prof.attn_ns += pclk.lap();
@@ -10627,7 +10846,8 @@ pub const Transformer = struct {
                 .full => |*nfa| nfa.qkv.w,
             } else .{ .ctx = null };
             defer self.prefetch_next_qkv = .{ .ctx = null };
-            h = try self.gemma4MoeLayerTail(h, attn_out, lw, next_norm, &carried_normed, !is_prefill);
+            h = try self.gemma4MoeLayerTail(h, attn_out, lw, next_norm, &carried_normed, tail_seams);
+            row_probe.keep(.out, 1, h);
 
             if (prof) {
                 try mlx.check(mlx.mlx_array_eval(h));
@@ -10660,6 +10880,8 @@ pub const Transformer = struct {
         const final_normed = if (carried_normed) |c| c else try self.rmsNorm(h, self.final_norm);
         carried_normed = null;
         _ = mlx.mlx_array_free(h);
+        if (row_probe.on) row_probe.layer = row_probe.FINAL_LAYER;
+        row_probe.keep(.final_norm, 1, final_normed);
 
         // Speculative-decoding capture: slice the post-final-norm hidden
         // at the LAST position only. Used by PLD verify-fusion and the
@@ -10715,6 +10937,7 @@ pub const Transformer = struct {
             logits = capped;
         }
         if (head_tail_yk.ctx != null and self.softcap_scalar != null) self.headTailArm(head_tail_yk, logits);
+        row_probe.keep(.logits, 1, logits);
 
         if (prof) {
             try mlx.check(mlx.mlx_array_eval(logits));
@@ -10740,6 +10963,331 @@ pub const Transformer = struct {
     /// input norms, and the feed-forward seam folds the two post-norms, the
     /// combine norm, the scalar and `next_norm` - handed back through
     /// `carried` so the next layer skips its input norm.
+    /// Row-exact verify MoE (MLX_SERVE_VERIFY_ROW_MOE, on by default in a drafter verify on the MoE target): a 2-to-8-row block at batch 1 runs the
+    /// routed experts one row at a time through the one-row decode path (its router kernel, its expert kernels, the
+    /// seam's router norm sliced to the row), so every row computes the bits one-row decode computes. Null when off
+    /// or outside that shape; the caller keeps the block path.
+    /// The per-row MoE of `moeRowsAsDecode` with the dispatches shared: the router logits and the shared expert as
+    /// 2..8-row projections (row-exact qmv, so each row equals its one-row product), each row's routing kernel at its own
+    /// top-k with the shared gate folded in (one decode row's arm), then one multi-token affine-4 dispatch pair
+    /// (moe_affine4.decodeRowsAct) for the routed experts and the gated shared sum. Null (the caller keeps one moeMLP2 per
+    /// row) outside the one-row decode arm it mirrors, or without MLX_SERVE_VERIFY_ROW_QMM=1.
+    fn moeRowsBatched(self: *Transformer, expert_x: mlx.mlx_array, router_normed: mlx.mlx_array, mw: *const MoeMlpWeights, rows: c_int, sch_opt: ?TopKSchedule) !?mlx.mlx_array {
+        if (verifyRowMoeFusedOff() or !verifyRowQmm()) return null;
+        const cfg = &self.config;
+        if (router_normed.ctx == null or mw.router_scale == null) return null;
+        // Folded: the shared expert's gate logit rides the routing kernel (one decode row's gate_fold arm). Otherwise one
+        // decode row routes through routerQmv8Routing (or computeMoeRouting) and adds no gated shared expert here.
+        const folded = mw.shared_gate_vec.ctx != null;
+        if (!folded and mw.shared_expert_gate_w != null) return null;
+        if ((swigluClampLimit(cfg) orelse 1) != 0) return null;
+        if (!(cfg.hidden_act == .silu or (cfg.hidden_act == .gelu_approx and mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null))) return null;
+        if (mw.per_expert_scale != null and kvProjectionReuseOff()) return null;
+        if (dispatchProbeCount() != 0) return null;
+        // The multi-row router and shared projections equal one row's product only on the qmatmulBits path: no pack
+        // kernel ahead of it (Hadamard, ternary, int8), and no simd_qmm on the one-row side (MLX_SERVE_SIMD_QMM_DECODE=1).
+        if (self.rht != null or self.ternary_2bit or self.int8_cache != null) return null;
+        if (simdQmmDecodeMinRows(std.c.getenv("MLX_SERVE_SIMD_QMM_DECODE"), verifyQmmTile()) == 1) return null;
+        const dt = mlx.mlx_array_dtype(expert_x);
+        if (dt != .bfloat16 and dt != .float16) return null;
+        const xs = mlx.getShape(expert_x);
+        const hidden = xs[2];
+        if (folded and mlx.mlx_array_size(mw.shared_gate_vec) != @as(usize, @intCast(hidden))) return null;
+        const gate_qp = self.quantParamsHinted(mw.switch_gate_w, mw.switch_gate_s, lastDim(expert_x));
+        const up_qp = self.quantParamsHinted(mw.switch_up_w, mw.switch_up_s, lastDim(expert_x));
+        const down_qp = self.quantParamsHinted(mw.switch_down_w, mw.switch_down_s, if (cfg.moe_intermediate_size > 0) cfg.moe_intermediate_size else null);
+        if (moeFp4DecodeEligible(1, false, swigluClampLimit(cfg), cfg.hidden_act, dt, gate_qp.mode, up_qp.mode, down_qp.mode)) return null;
+        if (gate_qp.mode != .affine or up_qp.mode != .affine or down_qp.mode != .affine) return null;
+        if (gate_qp.bits != 4 or up_qp.bits != 4 or down_qp.bits != 4) return null;
+        if (gate_qp.group_size != up_qp.group_size or gate_qp.group_size != down_qp.group_size) return null;
+        const use_gelu = cfg.hidden_act == .gelu_approx;
+        const table = if (use_gelu) (try self.geluTanhTable(dt)) orelse return null else try swigluSigTable(self.s, dt, std.heap.c_allocator);
+        const n: usize = @intCast(rows);
+
+        // Router logits for every row: the seam's normed rows through the router (row-exact qmv at 2..8 rows).
+        const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_normed));
+        const logits = try qmatmulBits(router_normed, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, self.s);
+        defer _ = mlx.mlx_array_free(logits);
+        const n_exp = mlx.getShape(logits)[2];
+
+        // Per-row routing, as one decode row routes: its own count, the shared gate's logit folded in.
+        var keep_l: [VERIFY_BLOCK_MAX_ROWS]mlx.mlx_array = undefined;
+        var keep_i: [VERIFY_BLOCK_MAX_ROWS]mlx.mlx_array = undefined;
+        var keep_s: [VERIFY_BLOCK_MAX_ROWS]mlx.mlx_array = undefined;
+        var gl: [VERIFY_BLOCK_MAX_ROWS]mlx.mlx_array = undefined;
+        var ks: [VERIFY_BLOCK_MAX_ROWS]u32 = undefined;
+        var made: usize = 0;
+        defer for (0..made) |i| {
+            _ = mlx.mlx_array_free(keep_l[i]);
+            _ = mlx.mlx_array_free(keep_i[i]);
+            _ = mlx.mlx_array_free(keep_s[i]);
+            if (gl[i].ctx != null) _ = mlx.mlx_array_free(gl[i]);
+        };
+        const strides = [_]c_int{ 1, 1, 1 };
+        // Lab row 175dr3vrt (MLX_SERVE_VERIFY_ROUTER_ROWS, on by default in a drafter's verify on the MoE target): every row's router matmul and top-k in one dispatch of
+        // the one-row router kernel's arithmetic, one threadgroup a row (routerQmv8TopKRows), when the rows share one count,
+        // no gate logit is folded and no row probe captures; the per-row loop below otherwise.
+        if (!folded and verifyRouterRows() and !row_probe.on and !routerQmv8Off() and qp.mode == .affine and qp.bits == 8) batched: {
+            var k0: c_int = 0;
+            var rr: c_int = 0;
+            while (rr < rows) : (rr += 1) {
+                if (sch_opt) |sch| self.topk_active = scheduleK(sch, self.decode_forwards +| @as(u32, @intCast(rr)));
+                const kr = self.topK();
+                if (rr == 0) k0 = kr else if (kr != k0) break :batched;
+            }
+            var rn = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rn);
+            try mlx.check(mlx.mlx_contiguous(&rn, router_normed, false, self.s));
+            const got = (try routerQmv8TopKRows(self.s, rn, mw.router_w, mw.router_s, mw.router_b, qp.group_size, k0, rows)) orelse break :batched;
+            defer _ = mlx.mlx_array_free(got.logits);
+            defer _ = mlx.mlx_array_free(got.inds);
+            defer _ = mlx.mlx_array_free(got.scores);
+            if (mlx.mlx_array_dtype(got.scores) != dt) break :batched;
+            if (!verify_router_rows_logged) {
+                verify_router_rows_logged = true;
+                log.info("[verify-router-rows] a {d}-row block routes every row in one router dispatch, one threadgroup a row (MLX_SERVE_VERIFY_ROUTER_ROWS=1)\n", .{rows});
+            }
+            var inds2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(inds2);
+            try mlx.check(mlx.mlx_reshape(&inds2, got.inds, &.{ rows, k0 }, 2, self.s));
+            var scores2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(scores2);
+            try mlx.check(mlx.mlx_reshape(&scores2, got.scores, &.{ rows, k0 }, 2, self.s));
+            var bks: [VERIFY_BLOCK_MAX_ROWS]u32 = undefined;
+            for (bks[0..n]) |*k| k.* = @intCast(k0);
+            var x2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x2);
+            try mlx.check(mlx.mlx_reshape(&x2, expert_x, &.{ rows, hidden }, 2, self.s));
+            const Bank = moe_affine4.Bank;
+            const y2 = (try moe_affine4.decodeRowsAct(self.s, x2, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, mw.bank_views, null, inds2, scores2, bks[0..n], table, gate_qp.group_size, use_gelu, mw.per_expert_scale)) orelse return null;
+            defer _ = mlx.mlx_array_free(y2);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_reshape(&out, y2, &.{ 1, rows, hidden }, 3, self.s));
+            return out;
+        }
+        var r: c_int = 0;
+        while (r < rows) : (r += 1) {
+            if (sch_opt) |sch| self.topk_active = scheduleK(sch, self.decode_forwards +| @as(u32, @intCast(r)));
+            var ls = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ls);
+            try mlx.check(mlx.mlx_slice(&ls, logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, n_exp }, 3, &strides, 3, self.s));
+            var lr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(lr);
+            try mlx.check(mlx.mlx_contiguous(&lr, ls, false, self.s));
+            var es = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(es);
+            try mlx.check(mlx.mlx_slice(&es, expert_x, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, hidden }, 3, &strides, 3, self.s));
+            var er = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(er);
+            try mlx.check(mlx.mlx_contiguous(&er, es, false, self.s));
+            const routed = if (folded) try self.computeMoeRouting(lr, .{ .x = er, .w = mw.shared_gate_vec }) else blk: {
+                // One decode row's arm: the router matmul inside the top-k kernel from the seam's normed row.
+                var ns_ = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ns_);
+                try mlx.check(mlx.mlx_slice(&ns_, router_normed, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, hidden }, 3, &strides, 3, self.s));
+                var rnc = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(rnc);
+                try mlx.check(mlx.mlx_contiguous(&rnc, ns_, false, self.s));
+                self.seam_router_normed = rnc;
+                defer self.seam_router_normed = .{ .ctx = null };
+                break :blk (try self.routerQmv8Routing(rnc, mw, lr)) orelse try self.computeMoeRouting(lr, null);
+            };
+            var ns = routed.norm_scores;
+            errdefer {
+                _ = mlx.mlx_array_free(routed.inds);
+                _ = mlx.mlx_array_free(ns);
+                if (routed.gate_logit.ctx != null) _ = mlx.mlx_array_free(routed.gate_logit);
+            }
+            // No folded gate logit (fused routing off, or a count the fused router declines): one decode row would take
+            // another arm, so the caller keeps one moeMLP2 per row.
+            if (folded and routed.gate_logit.ctx == null) {
+                _ = mlx.mlx_array_free(lr);
+                _ = mlx.mlx_array_free(routed.inds);
+                _ = mlx.mlx_array_free(ns);
+                return null;
+            }
+            if (mlx.mlx_array_dtype(ns) != dt) {
+                var cast = mlx.mlx_array_new();
+                mlx.check(mlx.mlx_astype(&cast, ns, dt, self.s)) catch |e| {
+                    _ = mlx.mlx_array_free(cast); // a failed op frees its own output
+                    return e;
+                };
+                _ = mlx.mlx_array_free(ns);
+                ns = cast;
+            }
+            const ish = mlx.getShape(routed.inds);
+            ks[made] = @intCast(ish[ish.len - 1]);
+            keep_l[made] = lr;
+            keep_i[made] = routed.inds;
+            keep_s[made] = ns;
+            gl[made] = routed.gate_logit;
+            made += 1;
+        }
+        var kmax: u32 = 0;
+        for (ks[0..n]) |k| kmax = @max(kmax, k);
+        const km: c_int = @intCast(kmax);
+
+        // [rows, KMAX] indices (u32) and scores, each row padded past its own count (never read) to the widest.
+        const ind_rows = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ind_rows);
+        const sc_rows = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(sc_rows);
+        const gl_rows = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(gl_rows);
+        const zero_u = mlx.mlx_array_new_int(0);
+        defer _ = mlx.mlx_array_free(zero_u);
+        for (0..n) |i| {
+            const k: c_int = @intCast(ks[i]);
+            var iu = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(iu);
+            {
+                var flat = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(flat);
+                try mlx.check(mlx.mlx_reshape(&flat, keep_i[i], &.{ 1, k }, 2, self.s));
+                try mlx.check(mlx.mlx_astype(&iu, flat, .uint32, self.s));
+            }
+            var sf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sf);
+            try mlx.check(mlx.mlx_reshape(&sf, keep_s[i], &.{ 1, k }, 2, self.s));
+            var ip = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ip);
+            var sp = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sp);
+            if (k < km) {
+                var zu = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(zu);
+                try mlx.check(mlx.mlx_astype(&zu, zero_u, .uint32, self.s));
+                try mlx.check(mlx.mlx_pad(&ip, iu, &.{1}, 1, &.{0}, 1, &.{km - k}, 1, zu, "constant", self.s));
+                var zs = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(zs);
+                try mlx.check(mlx.mlx_astype(&zs, zero_u, dt, self.s));
+                try mlx.check(mlx.mlx_pad(&sp, sf, &.{1}, 1, &.{0}, 1, &.{km - k}, 1, zs, "constant", self.s));
+            } else {
+                try mlx.check(mlx.mlx_array_set(&ip, iu));
+                try mlx.check(mlx.mlx_array_set(&sp, sf));
+            }
+            try mlx.check(mlx.mlx_vector_array_append_value(ind_rows, ip));
+            try mlx.check(mlx.mlx_vector_array_append_value(sc_rows, sp));
+            if (folded) {
+                var g1 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(g1);
+                try mlx.check(mlx.mlx_reshape(&g1, gl[i], &.{1}, 1, self.s));
+                try mlx.check(mlx.mlx_vector_array_append_value(gl_rows, g1));
+            }
+        }
+        var inds2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(inds2);
+        try mlx.check(mlx.mlx_concatenate_axis(&inds2, ind_rows, 0, self.s));
+        var scores2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(scores2);
+        try mlx.check(mlx.mlx_concatenate_axis(&scores2, sc_rows, 0, self.s));
+        var glog = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(glog);
+        if (folded) try mlx.check(mlx.mlx_concatenate_axis(&glog, gl_rows, 0, self.s));
+
+        // The shared expert's down output for every row (row-exact qmv projections), [rows, hidden].
+        var sd2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sd2);
+        if (folded) {
+            const sd3 = (try self.moeSharedDown(.qmatmul, expert_x, mw, &.{})) orelse return null;
+            defer _ = mlx.mlx_array_free(sd3);
+            try mlx.check(mlx.mlx_reshape(&sd2, sd3, &.{ rows, hidden }, 2, self.s));
+        }
+        var x2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x2);
+        try mlx.check(mlx.mlx_reshape(&x2, expert_x, &.{ rows, hidden }, 2, self.s));
+
+        const Bank = moe_affine4.Bank;
+        const y2 = (try moe_affine4.decodeRowsAct(self.s, x2, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, mw.bank_views, if (folded) .{ .down = sd2, .logit = glog } else null, inds2, scores2, ks[0..n], table, gate_qp.group_size, use_gelu, mw.per_expert_scale)) orelse return null;
+        defer _ = mlx.mlx_array_free(y2);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_reshape(&out, y2, &.{ 1, rows, hidden }, 3, self.s));
+        // The probe's per-row records, in one decode row's order, only once the batched path has served.
+        const probe_start = row_probe.mark();
+        for (0..n) |i| {
+            row_probe.keep(.router_logits, 1, keep_l[i]);
+            row_probe.keep(.expert_ids, 1, keep_i[i]);
+            row_probe.keep(.expert_weights, 1, keep_s[i]);
+        }
+        row_probe.mergeRows(probe_start, @intCast(rows));
+        return out;
+    }
+
+    fn moeRowsAsDecode(self: *Transformer, router_x: mlx.mlx_array, expert_x: mlx.mlx_array, router_normed: mlx.mlx_array, mw: *const MoeMlpWeights) !?mlx.mlx_array {
+        if (!verifyRowMoe() or !row_exact_verify) return null;
+        const xs = mlx.getShape(expert_x);
+        if (xs.len != 3 or xs[0] != 1 or xs[1] < 2 or xs[1] > VERIFY_BLOCK_MAX_ROWS) return null;
+        const rows = xs[1];
+        if (!std.mem.eql(c_int, mlx.getShape(router_x), xs)) return null;
+        if (router_normed.ctx != null and !std.mem.eql(c_int, mlx.getShape(router_normed), xs)) return null;
+        const strides = [_]c_int{ 1, 1, 1 };
+        var parts = std.ArrayList(mlx.mlx_array).empty;
+        defer {
+            for (parts.items) |a| _ = mlx.mlx_array_free(a);
+            parts.deinit(std.heap.c_allocator);
+        }
+        // Under the top-k schedule a one-row decode routes at its own reply position's count: row r of a verify sits
+        // r tokens after the block's first, which routes at `decode_forwards` (applyTopKSchedule's verify arm).
+        const sch_opt: ?TopKSchedule = if (topKSchedule()) |sch| (if (!self.topk_prefilling and scheduleFits(sch, &self.config)) sch else null) else null;
+        const saved_k = self.topk_active;
+        defer self.topk_active = saved_k;
+        if (try self.moeRowsBatched(expert_x, router_normed, mw, rows, sch_opt)) |y| {
+            if (!verify_row_moe_logged) {
+                verify_row_moe_logged = true;
+                log.info("[verify-row-moe] a {d}-row block runs the routed experts as one decode row each, in one multi-token dispatch (MLX_SERVE_VERIFY_ROW_MOE_FUSED=0 restores one moeMLP2 per row; MLX_SERVE_VERIFY_ROW_MOE=0 restores the block path)\n", .{rows});
+            }
+            return y;
+        }
+        const probe_start = row_probe.mark();
+        var r: c_int = 0;
+        while (r < rows) : (r += 1) {
+            if (sch_opt) |sch| self.topk_active = scheduleK(sch, self.decode_forwards +| @as(u32, @intCast(r)));
+            const lo = [_]c_int{ 0, r, 0 };
+            const hi = [_]c_int{ 1, r + 1, xs[2] };
+            var rx = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rx);
+            var ex = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ex);
+            var rn = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rn);
+            // Decode hands these over as their own buffers, not as views into a wider block.
+            try mlx.check(mlx.mlx_slice(&rx, router_x, &lo, 3, &hi, 3, &strides, 3, self.s));
+            try mlx.check(mlx.mlx_slice(&ex, expert_x, &lo, 3, &hi, 3, &strides, 3, self.s));
+            var rxc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rxc);
+            var exc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(exc);
+            try mlx.check(mlx.mlx_contiguous(&rxc, rx, false, self.s));
+            try mlx.check(mlx.mlx_contiguous(&exc, ex, false, self.s));
+            var rnc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rnc);
+            if (router_normed.ctx != null) {
+                try mlx.check(mlx.mlx_slice(&rn, router_normed, &lo, 3, &hi, 3, &strides, 3, self.s));
+                try mlx.check(mlx.mlx_contiguous(&rnc, rn, false, self.s));
+            }
+            self.seam_router_normed = if (router_normed.ctx != null) rnc else .{ .ctx = null };
+            defer self.seam_router_normed = .{ .ctx = null };
+            const y = try self.moeMLP2(rxc, exc, mw);
+            parts.append(std.heap.c_allocator, y) catch |e| {
+                _ = mlx.mlx_array_free(y);
+                return e;
+            };
+        }
+        row_probe.mergeRows(probe_start, @intCast(rows));
+        const vec = mlx.mlx_vector_array_new_data(parts.items.ptr, parts.items.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 1, self.s));
+        if (!verify_row_moe_logged) {
+            verify_row_moe_logged = true;
+            log.info("[verify-row-moe] a {d}-row block runs the routed experts one decode row at a time (MLX_SERVE_VERIFY_ROW_MOE=0 restores the block path)\n", .{rows});
+        }
+        return out;
+    }
+
     fn gemma4MoeLayerTail(self: *Transformer, h_in: mlx.mlx_array, attn_out: mlx.mlx_array, lw: *const MoeLayerWeights, next_norm: mlx.mlx_array, carried: *?mlx.mlx_array, fused: bool) !mlx.mlx_array {
         var h = h_in;
         const none = mlx.mlx_array{ .ctx = null };
@@ -10764,6 +11312,7 @@ pub const Transformer = struct {
         const seam1_opts: ResidualNormOpts = .{ .w1 = lw.post_attn_norm, .eps1 = eps, .w_post = lw.pre_ff_norm.?, .w_post2 = lw.pre_ff_norm_2.?, .w_post3 = router_w3, .eps = eps, .pf = prefetch_gu, .pf_seam = 1 };
         const seam1 = if (!fused) null else try fusedResidualNorm(self.s, h, attn_out, seam1_opts);
         if (seam1) |r| {
+            logVerifySeamOnce(1, h);
             _ = mlx.mlx_array_free(h);
             h = r.sum;
             shared_in = r.normed;
@@ -10782,6 +11331,7 @@ pub const Transformer = struct {
             shared_in = try self.rmsNorm(h, lw.pre_ff_norm.?);
             expert_in = try self.rmsNorm(h, lw.pre_ff_norm_2.?);
         }
+        row_probe.keep(.mid, 1, h);
 
         // Shared expert: pre_ff_norm → mlp → post_ff_norm_1
         const shared_out = if (lw.shared_mlp) |smlp|
@@ -10792,10 +11342,12 @@ pub const Transformer = struct {
                 .moe => unreachable,
             }));
         defer _ = mlx.mlx_array_free(shared_out);
+        row_probe.keep(.shared, 1, shared_out);
 
         // Routed experts: router gets raw residual, experts get pre_ff_norm_2(residual)
         const expert_out = switch (lw.mlp) {
             .moe => |*mw| blk: {
+                if (try self.moeRowsAsDecode(h, expert_in, router_normed, mw)) |per_row| break :blk per_row;
                 self.seam_router_normed = router_normed;
                 defer self.seam_router_normed = .{ .ctx = null };
                 break :blk try self.moeMLP2(h, expert_in, mw);
@@ -10803,6 +11355,7 @@ pub const Transformer = struct {
             .dense => |*dw| try self.denseMLP(expert_in, dw),
         };
         defer _ = mlx.mlx_array_free(expert_out);
+        row_probe.keep(.experts, 1, expert_out);
 
         const scalar = lw.layer_scalar;
 
@@ -10821,6 +11374,7 @@ pub const Transformer = struct {
             .pf_seam = 2,
         }) else null;
         if (seam2) |r| {
+            logVerifySeamOnce(2, h);
             _ = mlx.mlx_array_free(h);
             if (r.normed.ctx != null) carried.* = r.normed;
             return r.sum;
@@ -11065,7 +11619,7 @@ pub const Transformer = struct {
         defer _ = mlx.mlx_array_free(none_mask);
 
         // Q/K/V projections: one row-fused matmul at decode width.
-        const fused_rows = fa.qkv.w.ctx != null and batch * seq_len <= FUSED_ROWS_MAX_M;
+        const fused_rows = fa.qkv.w.ctx != null and self.joinedServes(batch * seq_len, x, fa.qkv.w, fa.qkv.s);
         var qkv_all = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(qkv_all);
         if (fused_rows) qkv_all = try self.qmatmul(x, fa.qkv.w, fa.qkv.s, fa.qkv.b);
@@ -11095,6 +11649,9 @@ pub const Transformer = struct {
                 v_proj = try self.qmatmul(x, fa.v_w, fa.v_s, fa.v_b);
             }
         }
+        row_probe.keep(.q_proj, 1, q_proj);
+        row_probe.keep(.k_proj, 1, k_proj);
+        row_probe.keep(.v_proj, 1, v_proj);
         var q_r = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(q_r);
         try mlx.check(mlx.mlx_reshape(&q_r, q_proj, &q_shape, 4, self.s));
@@ -11135,6 +11692,7 @@ pub const Transformer = struct {
             qkv_fused = (fusedQkNormRope256(self.s, q_r, k_r, v_r, fa.q_norm, fa.k_norm, vnw_opt.?, angles, self.rms_eps_arr, h_count, @intCast(cur_kv_h), seq_len, rope_dims) catch null) orelse break :blk;
         }
         if (qkv_fused != null and seq_len > 1) verifyBlockLogOnce(.qk, seq_len);
+        if (row_probe.on) row_probe.notePaths(qkv_fused != null, kv_in_place_written);
 
         var q_rope = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(q_rope);
@@ -11176,6 +11734,9 @@ pub const Transformer = struct {
             // RoPE on K
             try mlx.check(mlx.mlx_fast_rope(&k_rope, k_t, rope_dims, false, rope_base, rope_scale, offset, rope_freqs, self.s));
         }
+        row_probe.keep(.q_rope, 2, q_rope);
+        row_probe.keep(.k_rope, 2, k_rope);
+        row_probe.keep(.v_rope, 2, v_t);
 
         // Update KV cache: local layers read only the tail their queries
         // reach (`window + q_len - 1`), so a spec-verify block stops paying
@@ -11210,7 +11771,34 @@ pub const Transformer = struct {
         } else {
             const sw: c_int = @intCast(cfg.sliding_window);
             const total_kv: c_int = offset + seq_len;
-            if (is_prefill and is_global and verifyBlockSdpaVector(batch, seq_len, @intCast(cur_hd), h_count, @intCast(cur_kv_h))) {
+            var row_sdpa: ?mlx.mlx_array = null;
+            if (is_prefill and batch == 1 and seq_len >= 2 and seq_len <= VERIFY_BLOCK_MAX_ROWS and verifyRowAttn() and row_exact_verify) {
+                // Row-exact verify: each row runs the one-row decode step's own attention call.
+                const abs_last: c_int = @intCast(ctx.cache.seqLen(layer));
+                var zero_mask = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(zero_mask);
+                if (!is_global and abs_last > sw) zero_mask = try self.createSlidingWindowDecodeMask(sw, sw);
+                if (verifyAttnRows()) {
+                    var route: verify_attn_rows.Route = undefined;
+                    // a fused-call error propagates like any Lesto custom kernel's (a Metal compile error surfaces only at
+                    // evaluation, where no fallback could catch it); a null is a decline and the per-row path serves the block
+                    const paired_taken_before = verify_attn_rows.race_taken;
+                    verify_attn_rows.served_pass1_paired = verifyAttnPass1Paired();
+                    row_sdpa = verify_attn_rows.sdpa(self.s, q_rope, full_k, full_v, attn_scale, abs_last, if (is_global) 0 else sw, zero_mask, &gpuArchitecture, &route) catch |e| {
+                        verify_attn_rows.served_pass1_paired = false;
+                        return e;
+                    };
+                    verify_attn_rows.served_pass1_paired = false;
+                    if (row_sdpa != null) verifyAttnRowsLogOnce(seq_len, route);
+                    if (row_sdpa != null and verify_attn_rows.race_taken > paired_taken_before) verifyAttnPass1PairedLogOnce(seq_len);
+                }
+                if (row_sdpa == null) row_sdpa = try sdpaRowsAsDecode(self.s, q_rope, full_k, full_v, attn_scale, abs_last, if (is_global) 0 else sw, zero_mask);
+            }
+            if (row_sdpa) |ra| {
+                _ = mlx.mlx_array_free(attn_out);
+                attn_out = ra;
+                if (row_probe.on) row_probe.paths.sdpa_rows += 1;
+            } else if (is_prefill and is_global and verifyBlockSdpaVector(batch, seq_len, @intCast(cur_hd), h_count, @intCast(cur_kv_h))) {
                 // A 2-to-8-row block on a head-dim-512 global layer: MLX's vector kernel with its in-kernel causal
                 // test (bottom-right, so the block's row i reads keys up to offset + i), as the one-row decode
                 // step uses, instead of the composed fallback MLX picks for d512 at more than one query.
@@ -11220,6 +11808,7 @@ pub const Transformer = struct {
                 _ = mlx.mlx_lesto_sdpa_d512_multi_query(false);
                 try mlx.check(rc);
                 verifyBlockLogOnce(.sdpa, seq_len);
+                if (row_probe.on) row_probe.paths.sdpa_block += 1;
             } else if (is_prefill and (is_global or total_kv <= sw)) {
                 // Global layers, or everything fits in the window (the sliding
                 // mask degenerates to plain causal - same kernel and reduction
@@ -11262,6 +11851,7 @@ pub const Transformer = struct {
         var attn_flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(attn_flat);
         try mlx.check(mlx.mlx_reshape(&attn_flat, attn_t, &flat_shape, 3, self.s));
+        row_probe.keep(.sdpa, 1, attn_flat);
 
         return self.qmatmul(attn_flat, fa.o_w, fa.o_s, fa.o_b);
     }
@@ -11339,7 +11929,9 @@ pub const Transformer = struct {
         defer _ = mlx.mlx_array_free(gate_raw);
         var up = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(up);
-        if (fused_rows and lw.gu.w.ctx != null) {
+        // fused_rows says joined groups may run at this width; gate|up then decides on its own joined shape.
+        const gu_serves = self.joinedServes(leadingRows(mlx.getShape(x)), x, lw.gu.w, lw.gu.s);
+        if (fused_rows and gu_serves and lw.gu.w.ctx != null) {
             const both = try self.qmatmul(x, lw.gu.w, lw.gu.s, lw.gu.b);
             defer _ = mlx.mlx_array_free(both);
             try lw.gu.part(&gate_raw, both, 0, self.s);
@@ -11355,9 +11947,29 @@ pub const Transformer = struct {
 
     /// A joined row group serves one-row steps, and every width while the
     /// exact path runs: serial steps and verify rows then share its shapes.
-    fn rowGroupServes(self: *const Transformer, rows: c_int) bool {
+    fn rowGroupServes(self: *const Transformer, rows: c_int, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) bool {
         const exact_max: c_int = if (naxAvailable()) lane_qmm.MAX_ROWS else simd_qmm.MAX_ROWS;
-        return rows <= FUSED_ROWS_MAX_M or (self.config.rowExactDecode() and rows <= exact_max);
+        if (self.config.rowExactDecode() and rows <= exact_max) return true;
+        return self.joinedServes(rows, x, w, sc);
+    }
+
+    /// Whether a joined row group (Q|K|V, Q|K, gate|up) runs as one matmul at this width. Off the decode-lanes switch:
+    /// one row only. Under MLX_SERVE_DECODE_LANES: 1 to 3 rows when the verify lanes take the joined shape, and never
+    /// otherwise, so every weight makes the same choice at one row and at the verify's widths: the lanes' K parts
+    /// follow N, so a joined matmul and its separate parts reduce in different orders.
+    /// Under MLX_SERVE_VERIFY_QMV_ROWS (C14, lanes off), also 2 and 3 rows of a row-exact verify when the joined shape is
+    /// one C9's lanes serve, so the verify runs the joined shapes C9 runs; its kernel keeps each output's one-row qmv
+    /// reduction, which does not depend on N, so the joined verify still matches one-row decode.
+    fn joinedServes(self: *const Transformer, rows: c_int, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) bool {
+        if (!decodeLanes()) {
+            if (rows <= FUSED_ROWS_MAX_M) return true;
+            if (!verifyQmvRowsServes(rows) or w.ctx == null or sc.ctx == null) return false;
+            const qp = self.quantParamsHinted(w, sc, lastDim(x));
+            return qp.mode == .affine and verifyQmvRowsFor(x, w, qp.bits, qp.group_size);
+        }
+        if (rows < 1 or rows > 3 or w.ctx == null or sc.ctx == null) return false;
+        const qp = self.quantParamsHinted(w, sc, lastDim(x));
+        return qp.mode == .affine and decodeLanesPlanFor(x, w, qp.bits, qp.group_size) != null;
     }
 
     fn denseMLP(self: *Transformer, x: mlx.mlx_array, dw: *const DenseMlpWeights) !mlx.mlx_array {
@@ -11368,7 +11980,7 @@ pub const Transformer = struct {
         defer _ = mlx.mlx_array_free(gate);
         var up = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(up);
-        if (dw.gu.w.ctx != null and self.rowGroupServes(rows)) {
+        if (dw.gu.w.ctx != null and self.rowGroupServes(rows, x, dw.gu.w, dw.gu.s)) {
             const both = try self.qmatmul(x, dw.gu.w, dw.gu.s, dw.gu.b);
             defer _ = mlx.mlx_array_free(both);
             if (self.config.hidden_act == .silu and dw.gu.widths[0] == dw.gu.widths[1]) {
@@ -11707,6 +12319,21 @@ pub const Transformer = struct {
     }
 
     /// MLX_SERVE_SEAM_ROUTER_NORM_OFF=1 turns off the router RMSNorm taken from the layer-tail seam (and the 512-wide fused QK-norm+RoPE).
+    /// One line per seam (1: attention residual, 2: feed-forward residual) and row count (2 to VERIFY_SEAMS_MAX_ROWS), the first
+    /// time the seam runs at that row count, so a served log shows the verify's own row count (3 at k=3) apart from a short
+    /// prefill's.
+    fn logVerifySeamOnce(seam: usize, h: mlx.mlx_array) void {
+        const sh = mlx.getShape(h);
+        if (sh.len < 2) return;
+        var rows: c_int = 1;
+        for (sh[0 .. sh.len - 1]) |d| rows *= d;
+        if (rows <= 1 or rows > VERIFY_SEAMS_MAX_ROWS or seam < 1 or seam > 2) return;
+        const bit = @as(u16, 1) << @intCast(rows - 2);
+        if (verify_seams_logged[seam - 1] & bit != 0) return;
+        verify_seams_logged[seam - 1] |= bit;
+        log.info("[verify-seams] seam{d} engaged at rows={d} (MLX_SERVE_VERIFY_SEAMS=1)\n", .{ seam, rows });
+    }
+
     fn seamRouterNormOff() bool {
         const S = struct {
             var v: ?bool = null;
@@ -11907,6 +12534,7 @@ pub const Transformer = struct {
             break :blk owned;
         } else try self.moeRouterLogits(router_x, mw);
         defer _ = mlx.mlx_array_free(router_logits);
+        row_probe.keep(.router_logits, 1, router_logits);
 
         // Top-K + softmax/renormalize as a single fused kernel (when compiled).
         // At one decode row the shared-expert gate's logit rides the softmax router kernel (RouterMode.softmax_gate).
@@ -11953,6 +12581,8 @@ pub const Transformer = struct {
             _ = mlx.mlx_array_free(norm_scores);
             norm_scores = cast_scores;
         }
+        row_probe.keep(.expert_ids, 1, inds);
+        row_probe.keep(.expert_weights, 1, norm_scores);
 
         // The fused affine-4 decode kernel folds the scale itself (raw scores + pes); the scaled
         // scores below stay lazy and are dispatched only if another path consumes them.
@@ -14024,6 +14654,138 @@ fn routerQmv8TopK(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx
     return .{ .inds = outs[0], .scores = outs[1], .logits = outs[2] };
 }
 
+// Lab row 175dr3vrt: ROUTER_QMV8_PREFIX's arithmetic over 2..8 rows in one dispatch, one threadgroup a row (grid y = the
+// row). Only the offsets differ: a row reads its input at row * KQ and writes its logits at row * NE in the device output;
+// the selection then reads the row's logits from that output after a device-memory barrier (the TOUT values the one-row
+// kernel keeps in threadgroup memory), through moeRouterSourceLg's own `rbase = row * NE`.
+const ROUTER_QMV8_ROWS_PREFIX =
+    \\{
+    \\  const uint router_qmv8_sg = simdgroup_index_in_threadgroup;
+    \\  const uint router_qmv8_sl = thread_index_in_simdgroup;
+    \\  const size_t router_qmv8_xo = size_t(thread_position_in_grid.y) * size_t(KQ);
+    \\  const size_t router_qmv8_lo = size_t(thread_position_in_grid.y) * size_t(NE);
+    \\  const device uint8_t* router_qmv8_w = (const device uint8_t*)wq;
+    \\  for (uint r0 = router_qmv8_sg * 4; r0 < uint(NE); r0 += uint(TG / 32) * 4) {
+    \\    float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\    for (int k = 0; k < KQ; k += 256) {
+    \\      float xt[8];
+    \\      float sum = 0;
+    \\      for (int i = 0; i < 8; i++) {
+    \\        sum += x[router_qmv8_xo + size_t(k + int(router_qmv8_sl) * 8 + i)];
+    \\        xt[i] = x[router_qmv8_xo + size_t(k + int(router_qmv8_sl) * 8 + i)];
+    \\      }
+    \\      const int gi = (k + int(router_qmv8_sl) * 8) / GS;
+    \\      for (int r = 0; r < 4; r++) {
+    \\        const device uint8_t* wl = router_qmv8_w + size_t(r0 + r) * size_t(KQ) + size_t(k + int(router_qmv8_sl) * 8);
+    \\        float s = scales[size_t(r0 + r) * size_t(KQ / GS) + gi];
+    \\        float b = biases[size_t(r0 + r) * size_t(KQ / GS) + gi];
+    \\        float accum = 0;
+    \\        for (int i = 0; i < 8; i++) {
+    \\          accum += xt[i] * wl[i];
+    \\        }
+    \\        result[r] += s * accum + sum * b;
+    \\      }
+    \\    }
+    \\    for (int r = 0; r < 4; r++) {
+    \\      float v = simd_sum(result[r]);
+    \\      if (router_qmv8_sl == 0) {
+    \\        lg[router_qmv8_lo + size_t(r0 + r)] = TOUT(v);
+    \\      }
+    \\    }
+    \\  }
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    \\
+;
+const ROUTER_QMV8_ROWS_SOURCE: [:0]const u8 = ROUTER_QMV8_ROWS_PREFIX ++ moeRouterSourceLg(.softmax, "lg");
+var router_qmv8_rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var router_qmv8_rows_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
+var router_qmv8_rows_cfg_key: [6]c_int = .{ 0, 0, 0, 0, 0, 0 };
+var router_qmv8_rows_engaged: bool = false;
+
+/// `routerQmv8TopK` over the rows of `x` [1, rows, K] (2 to VERIFY_BLOCK_MAX_ROWS) in one dispatch: [1, rows, k] indices and
+/// scores and [1, rows, E] logits, each row's equal bit for bit to the one-row kernel on that row. Null where the one-row
+/// kernel declines, and outside that row range.
+fn routerQmv8TopKRows(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, group_size: u32, k: c_int, rows: c_int) !?RouterQmv8Out {
+    if (!moeRouterFusedEnabled() or !mlx.streamIsGpu(s)) return null;
+    if (rows < 2 or rows > VERIFY_BLOCK_MAX_ROWS) return null;
+    const dt = mlx.mlx_array_dtype(x);
+    if (dt != .bfloat16 and dt != .float16) return null;
+    if (w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
+    if (mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(sc) != dt or mlx.mlx_array_dtype(bi) != dt) return null;
+    const wsh = mlx.getShape(w);
+    if (wsh.len != 2) return null;
+    const ne = wsh[0];
+    const kq = wsh[1] * 4;
+    const xsh = mlx.getShape(x);
+    if (xsh.len != 3 or xsh[0] != 1 or xsh[1] != rows or xsh[2] != kq) return null;
+    const gs: c_int = @intCast(group_size);
+    if (@rem(ne, 8) != 0 or @rem(kq, 256) != 0 or gs < 8 or gs > 256 or @rem(256, gs) != 0) return null;
+    if (ne < k or ne > 1024 or k < 1 or k > 32) return null;
+    inline for (.{ sc, bi }) |a| {
+        const ash = mlx.getShape(a);
+        if (ash.len != 2 or ash[0] != ne or ash[1] * gs != kq) return null;
+    }
+    const key = [6]c_int{ ne, kq, gs, k, @intCast(@intFromEnum(dt)), rows };
+    if (router_qmv8_rows_cfg == null or !std.mem.eql(c_int, &router_qmv8_rows_cfg_key, &key)) {
+        if (router_qmv8_rows_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        router_qmv8_rows_cfg = null;
+        const config = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer if (router_qmv8_rows_cfg == null) {
+            _ = mlx.mlx_fast_metal_kernel_config_free(config); // unpublished
+        };
+        var out_shape = [3]c_int{ 1, rows, k };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 3, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 3, dt));
+        out_shape[2] = ne;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, ROUTER_QMV8_TG, rows, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, ROUTER_QMV8_TG, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "TOUT", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NE", ne));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NK", k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TG", ROUTER_QMV8_TG));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NORM", 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "KQ", kq));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", gs));
+        router_qmv8_rows_cfg = config;
+        router_qmv8_rows_cfg_key = key;
+    }
+    if (router_qmv8_rows_kernel == null) {
+        const input_names = [_][*:0]const u8{ "x", "wq", "scales", "biases" };
+        const output_names = [_][*:0]const u8{ "inds", "scores", "lg" };
+        const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+        defer _ = mlx.mlx_vector_string_free(in_vec);
+        const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+        defer _ = mlx.mlx_vector_string_free(out_vec);
+        const kernel = mlx.mlx_fast_metal_kernel_new("mlxserve_router_qmv8_softmax_rows", in_vec, out_vec, ROUTER_QMV8_ROWS_SOURCE, "", true, false);
+        if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+        router_qmv8_rows_kernel = kernel;
+    }
+    const inputs_arr = [_]mlx.mlx_array{ x, w, sc, bi };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, router_qmv8_rows_kernel.?, inputs_vec, router_qmv8_rows_cfg.?, s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 3) return error.MetalKernelBadOutputCount;
+    var outs: [3]mlx.mlx_array = undefined;
+    var got_n: usize = 0;
+    errdefer for (outs[0..got_n]) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    for (&outs) |*o| {
+        o.* = mlx.mlx_array_new();
+        got_n += 1;
+        try mlx.check(mlx.mlx_vector_array_get(o, outputs_vec, got_n - 1));
+    }
+    if (!router_qmv8_rows_engaged) {
+        router_qmv8_rows_engaged = true;
+        log.info("[moe] router rows kernel engaged: rows={d} E={d} K={d} k={d} gs={d} tg={d} (lab row 175dr3vrt)\n", .{ rows, ne, kq, k, gs, ROUTER_QMV8_TG });
+    }
+    return .{ .inds = outs[0], .scores = outs[1], .logits = outs[2] };
+}
+
 var router_qmv8_chk_calls: u64 = 0;
 var router_qmv8_chk_logits: u64 = 0;
 var router_qmv8_chk_inds: u64 = 0;
@@ -15728,6 +16490,25 @@ fn getResidualNormKernel() !mlx.mlx_fast_metal_kernel {
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     residual_norm_kernel = kernel;
     return kernel;
+}
+
+/// Rows up to which MLX_SERVE_VERIFY_SEAMS=1 runs the layer tail's seams on a k-row forward (a drafter verify is 2 to 7).
+pub const VERIFY_SEAMS_MAX_ROWS: c_int = 8;
+var verify_seams_cached: ?drafter_env.EnvValue = null;
+var verify_seams_logged = [2]u16{ 0, 0 }; // bit (rows - 2) set once that row count was logged
+/// Test seam: forces the switch without touching the process environment.
+pub var verify_seams_test_force: ?bool = null;
+
+/// The verify seams run on a drafter's verify forward on the MoE target unless MLX_SERVE_VERIFY_SEAMS=0 (any value other
+/// than 1 is off); every other forward (a PLD verify, a prefill, a dense target) keeps them off unless the variable is 1.
+pub fn verifySeamsOn(drafter_verify_on_moe: bool) bool {
+    if (verify_seams_test_force) |v| return v;
+    const env = verify_seams_cached orelse blk: {
+        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_SEAMS"));
+        verify_seams_cached = e;
+        break :blk e;
+    };
+    return drafter_env.switchOn(env, drafter_verify_on_moe);
 }
 
 /// The stages of `fusedResidualNorm`; a null-ctx weight switches its stage
@@ -17958,6 +18739,1043 @@ fn verifyBlockSdpaVector(batch: c_int, seq_len: c_int, head_dim: c_int, hq: c_in
     return !verifyBlockOff(.sdpa);
 }
 
+/// Row-exact verify attention (MLX_SERVE_VERIFY_ROW_ATTN, on by default in a drafter verify on the MoE target): a 2-to-8-row block runs one SDPA call
+/// per row, each shaped exactly as the one-row decode step at that row's position (one query, the same keys, the
+/// same mask), so every row computes the bits one-row decode computes. A multi-query call does not: MLX sizes the
+/// vector kernel's 2-pass split from the query count (scaled_dot_product_attention.cpp sdpa_vector_2pass `blocks`),
+/// and a sliding block reads `window + rows - 1` keys under a band mask where decode reads `window` keys.
+pub var verify_row_attn_override: ?bool = null; // test seam
+var verify_row_attn_env: ?drafter_env.EnvValue = null;
+var verify_row_attn_logged: bool = false;
+
+/// Row-exact verify projections (MLX_SERVE_VERIFY_ROW_QMM, on by default in a drafter verify on the MoE target): an affine projection of 2 to 8 rows
+/// runs MLX's quantized matmul with Lesto's row-exact flag (ops.cpp set_quantized_matmul_row_exact), which keeps it
+/// on the one-row qmv kernel (no qmv_wide, no matrix kernel): every row gets its own threadgroups and the one-row
+/// reduction, as one decode row (M = 1) runs it.
+pub var verify_row_qmm_override: ?bool = null; // test seam
+var verify_row_qmm_env: ?drafter_env.EnvValue = null;
+var verify_row_qmm_logged: bool = false;
+
+/// On in a drafter's verify on the MoE target (`row_exact_verify_moe`) unless MLX_SERVE_VERIFY_ROW_QMM=0; "1" turns it
+/// on for any drafter verify, any other value is off.
+pub fn verifyRowQmm() bool {
+    if (verify_row_qmm_override) |v| return v;
+    const env = verify_row_qmm_env orelse blk: {
+        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ROW_QMM"));
+        verify_row_qmm_env = e;
+        break :blk e;
+    };
+    return drafter_env.switchOn(env, row_exact_verify_moe);
+}
+
+fn verifyRowQmmFor(x: mlx.mlx_array) bool {
+    if (!verifyRowQmm() or !row_exact_verify) return false;
+    const xs = mlx.getShape(x);
+    if (xs.len < 2) return false;
+    var rows: c_int = 1;
+    for (xs[0 .. xs.len - 1]) |d| rows *= d;
+    const on = rows >= 2 and rows <= VERIFY_BLOCK_MAX_ROWS;
+    if (on and !verify_row_qmm_logged) {
+        verify_row_qmm_logged = true;
+        log.info("[verify-row-qmm] a {d}-row projection takes MLX's qmv as one decode row does (MLX_SERVE_VERIFY_ROW_QMM=0 restores the verify lanes)\n", .{rows});
+    }
+    return on;
+}
+
+/// The 2-bit shortlist scan on MLX's qmv_wide (MLX_SERVE_HEAD_WIDE_ROWS, on by default since lab row c19rel; "0" or any
+/// value other than "1" restores qmv): its 1 to 3 rows take qmv_wide under
+/// Lesto's wide-rows flag (ops.cpp set_quantized_matmul_wide_rows), so one decode row and a 3-row verify share one
+/// reduction and the verify reads the 2-bit copy once (M4 head shape: 1 row 657 us against qmv's 704, 3 rows 1192 against
+/// 2107 for three qmv rows). It acts only under MLX_SERVE_HEAD_SHORTLIST=1 (the 2-bit copy exists only there), with or
+/// without a drafter: decode and verify must share it, so it is not scoped to the verify. It changes decode's rounding
+/// against qmv; served with and without a drafter, its replies were byte-identical to shortlist decode on qmv on the
+/// benchmark's general text.
+pub var head_wide_rows_override: ?bool = null; // test seam
+var head_wide_rows_cached: ?bool = null;
+var head_wide_rows_logged: bool = false;
+
+pub fn headWideRows() bool {
+    if (head_wide_rows_override) |v| return v;
+    if (head_wide_rows_cached) |v| return v;
+    const on = headWideRowsValue(std.c.getenv("MLX_SERVE_HEAD_WIDE_ROWS"));
+    head_wide_rows_cached = on;
+    return on;
+}
+
+/// The switch's value: on when unset or exactly "1"; "0", empty or anything else is off.
+pub fn headWideRowsValue(raw: ?[*:0]const u8) bool {
+    return switch (drafter_env.parseEnv(raw)) {
+        .unset, .on => true,
+        .off, .other => false,
+    };
+}
+
+test "head-wide rows: the switch MLX_SERVE_HEAD_WIDE_ROWS is on when unset or 1, off for 0, empty or anything else" {
+    try testing.expect(headWideRowsValue(null));
+    try testing.expect(headWideRowsValue("1"));
+    for ([_][*:0]const u8{ "0", "", "true", "11", "1 " }) |v| try testing.expect(!headWideRowsValue(v));
+}
+
+/// One-row decode on the verify lanes (MLX_SERVE_DECODE_LANES, on by default for a drafting request on the MoE target once
+/// MLX_SERVE_VERIFY_QMV_ROWS=0, which is on by default there and turns the lanes off, `decodeLanesSwitch`): a one-row 4-bit projection whose
+/// shape verifyQmm serves with its split-K tile at 2 and 3 rows runs that tile at 1 row, with the same column tile
+/// and K parts, so each output's reduction order is the one the verify uses and a 3-row verify computes decode's bits
+/// on these shapes without a per-row replay (lab diag175dr3vmb2: 0 differing values on every 4-bit verify shape).
+/// It changes decode's rounding; the lab's blind read of the drafter recipe (row 175dr3vr) covers it.
+pub var decode_lanes_override: ?bool = null; // test seam
+var decode_lanes_env: ?drafter_env.EnvValue = null;
+var decode_lanes_logged: bool = false;
+
+/// Installed by forwardWith from the forward's ForwardCtx.decode_lanes: true while a drafting request's forward runs. The
+/// lanes exist only so one-row decode matches the drafter's verify, so a request that does not draft (a plain server,
+/// a drafter server's request without enable_drafter or with logprobs) keeps MLX's one-row qmv and its speed (lab
+/// lanesprobe1: the lanes cost plain decode 6.5%).
+pub var decode_lanes_request: bool = false;
+
+pub fn decodeLanes() bool {
+    if (decode_lanes_override) |v| return v;
+    return decode_lanes_request;
+}
+
+/// Whether a drafting request takes the decode lanes (its ForwardCtx.decode_lanes, generate.zig lanesRequest): on for a
+/// drafter on the MoE target unless MLX_SERVE_DECODE_LANES=0; "1" turns it on for any target, any other value is off.
+/// MLX_SERVE_VERIFY_QMV_ROWS wins over it: on by default with a drafter on the MoE target (lab row c19rel), so the lanes
+/// serve only where MLX_SERVE_VERIFY_QMV_ROWS=0 (configuration C9) or on a target where the qmv rows switch is off.
+pub fn decodeLanesSwitch(target_is_moe: bool) bool {
+    // C14: the served multi-row verify replaces the lanes, so decode stays on MLX's one-row qmv.
+    if (verifyQmvRowsSwitch(target_is_moe)) return false;
+    const env = decode_lanes_env orelse blk: {
+        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_DECODE_LANES"));
+        decode_lanes_env = e;
+        break :blk e;
+    };
+    return drafter_env.switchOn(env, target_is_moe);
+}
+
+pub const DecodeLanesPlan = struct { bn: c_int, k_parts: c_int };
+
+/// The product of the leading dimensions, stopping at 4 (all the lanes plan needs to tell 1 to 3 rows from more),
+/// so a huge shape never overflows; 0 for an empty dimension or a negative one.
+fn leadingRows(xs: []const c_int) c_int {
+    var rows: c_int = 1;
+    for (xs[0 .. xs.len - 1]) |d| {
+        if (d <= 0) return 0;
+        if (d > 3) return 4;
+        rows *= d;
+        if (rows > 3) return 4;
+    }
+    return rows;
+}
+
+/// The split-K launch verifyQmm makes for this shape at 2 and 3 rows (the verify block and its replay), or null when
+/// either width takes another lane, another tile, or stock.
+/// Diagnostic filter for served probes (`MLX_SERVE_DECODE_LANES_N`, comma-separated output widths, at most 8): the lanes
+/// take only those N, so a probe can price each served shape. Unset: every N. A drafter run must leave it unset, since
+/// a filtered decode no longer matches the verify.
+var decode_lanes_n_cache: ?[8]c_int = null;
+fn decodeLanesNAllowed(N: c_int) bool {
+    const list = decode_lanes_n_cache orelse blk: {
+        var l: [8]c_int = @splat(0);
+        if (std.c.getenv("MLX_SERVE_DECODE_LANES_N")) |p| {
+            var it = std.mem.tokenizeScalar(u8, std.mem.span(p), ',');
+            var i: usize = 0;
+            while (it.next()) |tok| : (i += 1) {
+                if (i == l.len) break;
+                l[i] = std.fmt.parseInt(c_int, tok, 10) catch -1;
+            }
+            if (i == 0) l[0] = -1;
+            log.info("[decode-lanes] probe filter: only N in {s}\n", .{std.mem.span(p)});
+        }
+        decode_lanes_n_cache = l;
+        break :blk l;
+    };
+    if (list[0] == 0) return true;
+    for (list) |v| if (v == N) return true;
+    return false;
+}
+
+pub fn decodeLanesPlan(K: c_int, N: c_int, bits: u32, group_size: u32) ?DecodeLanesPlan {
+    if (!verifyQmmEnabled()) return null;
+    if (!decodeLanesNAllowed(N)) return null;
+    if (bits != 4) return null;
+    if (group_size != 32 and group_size != 64 and group_size != 128) return null;
+    // The tile reads K / GS scale groups a column: K must hold whole groups.
+    if (K <= 0 or N <= 0 or @mod(K, @as(c_int, @intCast(group_size))) != 0) return null;
+    if (vqmmRouterSplitkFits(3, K, N, bits, group_size)) return null;
+    const tile = verifyQmmTile();
+    const nax_min = naxMinMForBits(bits);
+    const crossrow = crossrowEnvEnabled();
+    // The split-K tile indexes packed words, scales and outputs with Metal ints: every extent stays below 2^31.
+    const lim: i64 = std.math.maxInt(i32);
+    if (@as(i64, N) * @divTrunc(@as(i64, K) * bits, 32) > lim or
+        @as(i64, N) * @divTrunc(@as(i64, K), @as(i64, group_size)) > lim or
+        @as(i64, 3) * @as(i64, K) > lim or @as(i64, 3) * @as(i64, N) > lim) return null;
+    const bn = vqmmBnFor(3, N);
+    if (bn == 0) return null;
+    for ([_]c_int{ 2, 3 }) |m| {
+        if (vqmmLaneForTile(m, K, N, tile, nax_min, crossrow) != .splitk) return null;
+        if (vqmmBnFor(m, N) != bn) return null;
+    }
+    return .{ .bn = bn, .k_parts = vqmmKParts(N) };
+}
+
+/// The plan for a projection of x by w at 1 to 3 rows, when the switch is on and the shape has one: the inputs both
+/// `decodeLanesQmm` (1 row) and `verifyQmm` (2 and 3 rows) take, bf16 or fp16 activations of rank 2 to 8.
+fn decodeLanesPlanFor(x: mlx.mlx_array, w: mlx.mlx_array, bits: u32, group_size: u32) ?DecodeLanesPlan {
+    if (!decodeLanes()) return null;
+    return lanesShapePlan(x, w, bits, group_size);
+}
+
+/// The lanes plan of a projection's shape, whether or not the decode lanes are on: the shapes C9's lanes serve (and join),
+/// which C14's served multi-row verify takes over (`verifyQmvRowsFor`).
+fn lanesShapePlan(x: mlx.mlx_array, w: mlx.mlx_array, bits: u32, group_size: u32) ?DecodeLanesPlan {
+    const xd = mlx.mlx_array_dtype(x);
+    if (xd != .bfloat16 and xd != .float16) return null;
+    const xs = mlx.getShape(x);
+    const ws = mlx.getShape(w);
+    if (xs.len < 2 or xs.len > 8 or ws.len != 2) return null;
+    const rows = leadingRows(xs);
+    if (rows < 1 or rows > 3) return null;
+    const K = xs[xs.len - 1];
+    if (@as(i64, ws[1]) * 32 != @as(i64, K) * @as(i64, bits)) return null;
+    return decodeLanesPlan(K, ws[0], bits, group_size);
+}
+
+/// One-row decode's projection on the verify lanes, or null to fall through.
+fn decodeLanesQmm(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32) !?mlx.mlx_array {
+    if (!decodeLanes()) return null;
+    if (!mlx.streamIsGpu(s) or sc.ctx == null or bi.ctx == null) return null;
+    const xd = mlx.mlx_array_dtype(x);
+    if (xd != .bfloat16 and xd != .float16) return null;
+    const xsh = mlx.getShape(x);
+    if (xsh.len < 2 or xsh.len > 8) return null;
+    if (leadingRows(xsh) != 1) return null;
+    const plan = decodeLanesPlanFor(x, w, bits, group_size) orelse return null;
+    const K = xsh[xsh.len - 1];
+    const N = mlx.getShape(w)[0];
+    if (!decode_lanes_logged) {
+        decode_lanes_logged = true;
+        log.info("[decode-lanes] one-row decode takes the verify lanes' split-K tile: K={d} N={d} bn={d} k_parts={d} (MLX_SERVE_DECODE_LANES=0 restores qmv)\n", .{ K, N, plan.bn, plan.k_parts });
+    }
+    return try runVerifyQmmSplitk(s, x, w, sc, bi, bits, group_size, 1, K, N, xd, xsh, plan.bn, plan.k_parts);
+}
+
+/// Configuration C14's verify (MLX_SERVE_VERIFY_QMV_ROWS; on by default for a drafter on the MoE target since lab row c19rel,
+/// "0" or any value other than "1" turns it off, "1" turns it on for any target):
+/// one-row decode keeps MLX's stock qmv / qmv_fast, and the drafter's 2- and 3-row verify runs its bf16 4-bit group-64
+/// projections, on the shapes C9's decode lanes serve and joined as C9 joins them (Q|K|V 8192x2816, sliding O 2816x4096,
+/// global Q|K 9216x2816, global O 2816x8192, shared gate|up 4224x2816, down 2816x2112), on MLX's row-exact load-once
+/// multi-row qmv (lib/mlx-src backend/metal/quantized.cpp qmv_fast_rows). On row/c14s2 (configuration C15) the pick is
+/// per path: rps 2 with the whole last block through the load-once body (`_r_2_lo_tail`) on the fast path, rps 4 with it
+/// (`_r_4_lo_tail`) on the plain path. Each row is bit-identical to one-row decode (src/qmv_rows_rps.zig); this pick
+/// measured +0.250 ms a verify over the split-K lanes (+0.681 for the earlier pick).
+/// Any other projection keeps its existing route.
+///
+/// The switch turns the decode lanes off by itself (`decodeLanesSwitch`), whatever MLX_SERVE_DECODE_LANES says, and acts
+/// only inside a row-exact verify (MLX_SERVE_VERIFY_ROW_QMM, on by default in a drafter verify on the MoE target): a
+/// server without a drafter (C0) runs as before, and a drafter server with MLX_SERVE_VERIFY_QMV_ROWS=0 runs C9.
+///
+/// C14's served switch set: C9's (C5's drafter arm with MLX_SERVE_VERIFY_ROW_ATTN=1 MLX_SERVE_VERIFY_ROW_QMM=1
+/// MLX_SERVE_VERIFY_ROW_MOE=1 MLX_SERVE_VERIFY_ROW_HEAD=1, plus MLX_SERVE_VERIFY_ATTN_ROWS=1 MLX_SERVE_GATEUP_ROWS_SWAP=1
+/// MLX_SERVE_HEAD_WIDE_ROWS=1) with MLX_SERVE_DECODE_LANES=0 in place of =1, plus MLX_SERVE_VERIFY_QMV_ROWS=1.
+pub var verify_qmv_rows_override: ?bool = null; // test seam
+var verify_qmv_rows_env: ?drafter_env.EnvValue = null;
+var verify_qmv_rows_logged: bool = false;
+
+/// The switch inside a verify: its default is `row_exact_verify_moe` (a drafter's verify on the MoE target).
+pub fn verifyQmvRows() bool {
+    return verifyQmvRowsSwitch(row_exact_verify_moe);
+}
+
+/// The switch for a target: unset takes `target_is_moe`, as `decodeLanesSwitch` reads it at a request's start, so a
+/// drafting request's decode lanes and its verify's multi-row qmv agree.
+pub fn verifyQmvRowsSwitch(target_is_moe: bool) bool {
+    if (verify_qmv_rows_override) |v| return v;
+    const env = verify_qmv_rows_env orelse blk: {
+        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_QMV_ROWS"));
+        verify_qmv_rows_env = e;
+        break :blk e;
+    };
+    return verifyQmvRowsValue(env, target_is_moe);
+}
+
+/// The switch's value: unset takes `moe_default`, exactly "1" is on, "0", empty or anything else is off.
+pub fn verifyQmvRowsValue(env: drafter_env.EnvValue, moe_default: bool) bool {
+    return drafter_env.switchOn(env, moe_default);
+}
+
+test "qmv rows rps: each row's switch MLX_SERVE_VERIFY_QMV_ROWS: unset follows the MoE default, on for exactly 1, off for empty, 0 or anything else" {
+    const P = drafter_env.parseEnv;
+    try testing.expect(verifyQmvRowsValue(P(null), true));
+    try testing.expect(!verifyQmvRowsValue(P(null), false));
+    for ([_]bool{ true, false }) |d| {
+        try testing.expect(verifyQmvRowsValue(P("1"), d));
+        for ([_][*:0]const u8{ "", "0", "11", "1 ", "true" }) |v| try testing.expect(!verifyQmvRowsValue(P(v), d));
+    }
+    // the reader resolves through this function, and the verify passes the MoE verify flag (whole lines pinned)
+    const src = @embedFile("transformer.zig");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    return verifyQmvRowsValue(env, target_is_moe);\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    return verifyQmvRowsSwitch(row_exact_verify_moe);\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    if (verifyQmvRowsSwitch(target_is_moe)) return false;\n"));
+}
+
+/// Whether a block of `rows` rows runs under C14's served verify: the switch on, the decode lanes off, a row-exact
+/// verify running (`verifyRowQmmFor`'s gate) and 2 or 3 rows.
+fn verifyQmvRowsServes(rows: c_int) bool {
+    if (rows < 2 or rows > 3) return false;
+    if (!verifyQmvRows() or decodeLanes()) return false;
+    return verifyRowQmm() and row_exact_verify;
+}
+
+/// Whether this projection takes C14's served multi-row kernel: a served block (`verifyQmvRowsServes`), bf16
+/// activations, 4-bit at group size 64, and a shape C9's lanes serve (`lanesShapePlan`).
+/// It is also the shape half of `joinedServes`' lanes-off decision, which src/qmv_rows_rps.zig tests on the joined shapes.
+pub fn verifyQmvRowsFor(x: mlx.mlx_array, w: mlx.mlx_array, bits: u32, group_size: u32) bool {
+    if (bits != 4 or group_size != 64) return false;
+    if (mlx.mlx_array_dtype(x) != .bfloat16) return false;
+    const xs = mlx.getShape(x);
+    if (xs.len < 2 or xs.len > 8) return false;
+    if (!verifyQmvRowsServes(leadingRows(xs))) return false;
+    return lanesShapePlan(x, w, bits, group_size) != null;
+}
+
+test "qmv rows rps: each row of a C14 verify block: the served gate needs the switch, the decode lanes off, a row-exact verify and 2 or 3 rows" {
+    const saved_switch = verify_qmv_rows_override;
+    const saved_lanes = decode_lanes_override;
+    const saved_row_qmm = verify_row_qmm_override;
+    const saved_verify = row_exact_verify;
+    defer {
+        verify_qmv_rows_override = saved_switch;
+        decode_lanes_override = saved_lanes;
+        verify_row_qmm_override = saved_row_qmm;
+        row_exact_verify = saved_verify;
+    }
+    verify_qmv_rows_override = true;
+    decode_lanes_override = false;
+    verify_row_qmm_override = true;
+    row_exact_verify = true;
+    try testing.expect(verifyQmvRowsServes(2));
+    try testing.expect(verifyQmvRowsServes(3));
+    try testing.expect(!verifyQmvRowsServes(1));
+    try testing.expect(!verifyQmvRowsServes(4));
+    try testing.expect(!decodeLanesSwitch(true));
+    row_exact_verify = false;
+    try testing.expect(!verifyQmvRowsServes(3));
+    row_exact_verify = true;
+    verify_row_qmm_override = false;
+    try testing.expect(!verifyQmvRowsServes(3));
+    verify_row_qmm_override = true;
+    decode_lanes_override = true;
+    try testing.expect(!verifyQmvRowsServes(3));
+    decode_lanes_override = false;
+    verify_qmv_rows_override = false;
+    try testing.expect(!verifyQmvRowsServes(3));
+}
+
+pub var verify_row_head_override: ?bool = null; // test seam
+var verify_row_head_env: ?drafter_env.EnvValue = null;
+var verify_row_head_logged: bool = false;
+var verify_row_head_shared_logged: bool = false;
+
+/// On in a drafter's verify on the MoE target (`row_exact_verify_moe`) unless MLX_SERVE_VERIFY_ROW_HEAD=0; "1" turns it
+/// on for any drafter verify, any other value is off.
+pub fn verifyRowHead() bool {
+    if (verify_row_head_override) |v| return v;
+    const env = verify_row_head_env orelse blk: {
+        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ROW_HEAD"));
+        verify_row_head_env = e;
+        break :blk e;
+    };
+    return drafter_env.switchOn(env, row_exact_verify_moe);
+}
+
+/// A [1, 2..8, d] verify block under row_exact_verify with MLX_SERVE_VERIFY_ROW_HEAD=1.
+fn verifyRowHeadFor(x: mlx.mlx_array) bool {
+    if (!verifyRowHead() or !row_exact_verify) return false;
+    const xs = mlx.getShape(x);
+    if (xs.len != 3 or xs[0] != 1) return false;
+    const on = xs[1] >= 2 and xs[1] <= VERIFY_BLOCK_MAX_ROWS;
+    if (on and !verify_row_head_logged) {
+        verify_row_head_logged = true;
+        log.info("[verify-row-head] a {d}-row block scores each row through the head shortlist as one decode row does (MLX_SERVE_VERIFY_ROW_HEAD=0 restores the full head)\n", .{xs[1]});
+    }
+    return on;
+}
+
+/// Set only around a model drafter's verify forward and its accepted-prefix replay (Generator.nextDrafter) and the row
+/// probe's k-row forward: the row-exact switches serve those and nothing else (no prompt chunk, batched decode, PLD,
+/// forced-token commit or embedding).
+pub var row_exact_verify: bool = false;
+
+/// Set with `row_exact_verify` to the target's `isMoe()` (Generator.nextDrafter, the row probe): while true, the four
+/// row-exact verify switches default on (each `=0` opts out). They are the drafter
+/// recipe the lab read (rows 175dr3v9 and 175dr3vr); a dense target keeps them off unless set to 1.
+pub var row_exact_verify_moe: bool = false;
+
+pub var verify_row_moe_override: ?bool = null; // test seam
+var verify_row_moe_env: ?drafter_env.EnvValue = null;
+var verify_row_moe_logged: bool = false;
+
+/// Lab row 175dr3vrt, MLX_SERVE_VERIFY_ROUTER_ROWS (on by default in a drafter's verify on the MoE target since lab row
+/// c19rel; "0" or any value other than "1" is off, "1" turns it on for any drafter verify): the row-exact MoE
+/// (`moeRowsBatched`) routes all of a block's rows in one router dispatch, `routerQmv8TopKRows`, instead of one
+/// `routerQmv8TopK` dispatch a row; each row's indices, weights and logits are the one-row kernel's bit for bit.
+pub var verify_router_rows_override: ?bool = null; // test seam
+var verify_router_rows_logged: bool = false;
+var verify_router_rows_env: ?drafter_env.EnvValue = null;
+fn verifyRouterRows() bool {
+    if (verify_router_rows_override) |v| return v;
+    const env = verify_router_rows_env orelse blk: {
+        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ROUTER_ROWS"));
+        verify_router_rows_env = e;
+        break :blk e;
+    };
+    return verifyRouterRowsFrom(env, row_exact_verify_moe);
+}
+
+/// The switch's value: unset takes `moe_default`, exactly "1" is on, "0" and any other value is off.
+fn verifyRouterRowsFrom(env: drafter_env.EnvValue, moe_default: bool) bool {
+    return drafter_env.switchOn(env, moe_default);
+}
+
+/// MLX_SERVE_VERIFY_ROW_MOE_FUSED=0: the row-exact MoE runs one moeMLP2 per row instead of the shared dispatches.
+fn verifyRowMoeFusedOff() bool {
+    const S = struct {
+        var v: ?bool = null;
+    };
+    if (S.v) |b| return b;
+    const raw = std.c.getenv("MLX_SERVE_VERIFY_ROW_MOE_FUSED");
+    S.v = raw != null and raw.?[0] == '0';
+    return S.v.?;
+}
+
+/// On in a drafter's verify on the MoE target (`row_exact_verify_moe`) unless MLX_SERVE_VERIFY_ROW_MOE=0; "1" turns it
+/// on for any drafter verify, any other value is off.
+pub fn verifyRowMoe() bool {
+    if (verify_row_moe_override) |v| return v;
+    const env = verify_row_moe_env orelse blk: {
+        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ROW_MOE"));
+        verify_row_moe_env = e;
+        break :blk e;
+    };
+    return drafter_env.switchOn(env, row_exact_verify_moe);
+}
+
+/// On in a drafter's verify on the MoE target (`row_exact_verify_moe`) unless MLX_SERVE_VERIFY_ROW_ATTN=0; "1" turns it
+/// on for any drafter verify, any other value is off.
+pub fn verifyRowAttn() bool {
+    if (verify_row_attn_override) |v| return v;
+    const env = verify_row_attn_env orelse blk: {
+        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ROW_ATTN"));
+        verify_row_attn_env = e;
+        break :blk e;
+    };
+    return drafter_env.switchOn(env, row_exact_verify_moe);
+}
+
+pub var verify_attn_rows_override: ?bool = null; // test seam
+var verify_attn_rows_env: ?drafter_env.EnvValue = null;
+var verify_attn_rows_logged: bool = false;
+
+/// MLX_SERVE_VERIFY_ATTN_ROWS (lab row 175dr3va; on by default in a drafter's verify on the MoE target since lab row
+/// c19rel): the row-exact verify's attention runs
+/// all rows together (`verify_attn_rows.sdpa`: MLX's two-pass pair as two dispatches, or its one-pass kernel as one,
+/// each row bit-identical to its decode call) wherever every row takes MLX's sdpa_vector route of one kind (all two-pass,
+/// or all one-pass and unmasked) and `verify_attn_rows.sdpa` accepts the shape; `sdpaRowsAsDecode` serves every other
+/// block (rows straddling the 1,024-key boundary, head-dim-512 rows MLX serves with its composed fallback).
+pub fn verifyAttnRows() bool {
+    if (verify_attn_rows_override) |v| return v;
+    const env = verify_attn_rows_env orelse blk: {
+        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ATTN_ROWS"));
+        verify_attn_rows_env = e;
+        break :blk e;
+    };
+    return verifyAttnRowsFrom(env, row_exact_verify_moe);
+}
+
+/// The switch's value: unset takes `moe_default` (`row_exact_verify_moe`, a drafter's verify on the MoE target), exactly
+/// "1" is on, "0" and any other value is off.
+pub fn verifyAttnRowsFrom(env: drafter_env.EnvValue, moe_default: bool) bool {
+    return drafter_env.switchOn(env, moe_default);
+}
+
+fn verifyAttnRowsLogOnce(rows: c_int, route: verify_attn_rows.Route) void {
+    if (verify_attn_rows_logged) return;
+    verify_attn_rows_logged = true;
+    log.info("[verify-attn-rows] a {d}-row block runs all rows' decode-shaped attention together, {s} (MLX_SERVE_VERIFY_ATTN_ROWS=0 restores one call a row)\n", .{ rows, if (route == .two_pass) "two-pass: 2 dispatches" else "one-pass: 1 dispatch" });
+}
+
+pub var verify_attn_pass1_paired_override: ?bool = null; // test seam
+var verify_attn_pass1_paired_cached: ?bool = null;
+var verify_attn_pass1_paired_logged: bool = false;
+
+/// MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED (on by default: unset or exactly "1" is on; "0", empty or anything else is off),
+/// read once: the two-pass verify attention's pass 1 (`verify_attn_rows.runPass1`) offers each call to the paired-head
+/// kernel (`verify_attn_race_kernel.zig`: one SIMD group computes both query heads of a pair from one load of each K and V
+/// element), which takes 2 and 3 rows on the sliding and global shapes and declines anything else to the current kernel.
+/// Each partial, sum and max stays bit-identical to the current pass 1, and the switch acts only inside the row-exact
+/// verify's fused attention (`verifyAttnRows`), so its default changes no reply; MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED=0
+/// keeps the current pass 1.
+pub fn verifyAttnPass1Paired() bool {
+    if (verify_attn_pass1_paired_override) |v| return v;
+    if (verify_attn_pass1_paired_cached) |v| return v;
+    const on = verifyAttnPass1PairedFrom(drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED")));
+    verify_attn_pass1_paired_cached = on;
+    return on;
+}
+
+/// The switch's value: unset is on, exactly "1" is on, "0" and any other value is off.
+pub fn verifyAttnPass1PairedFrom(env: drafter_env.EnvValue) bool {
+    return drafter_env.switchOn(env, true);
+}
+
+test "verify-attn-pass1-paired: the switch MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED is on when unset or exactly 1, off for 0, empty or anything else" {
+    const P = drafter_env.parseEnv;
+    try testing.expect(verifyAttnPass1PairedFrom(P(null)));
+    try testing.expect(verifyAttnPass1PairedFrom(P("1")));
+    for ([_][*:0]const u8{ "", "0", "true", "on", "11", " 1", "1 " }) |v| try testing.expect(!verifyAttnPass1PairedFrom(P(v)));
+    // the reader resolves through this function (whole line pinned)
+    const src = @embedFile("transformer.zig");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    const on = verifyAttnPass1PairedFrom(drafter_env.parseEnv(std.c.getenv(\"MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED\")));\n"));
+}
+
+fn verifyAttnPass1PairedLogOnce(rows: c_int) void {
+    if (verify_attn_pass1_paired_logged) return;
+    verify_attn_pass1_paired_logged = true;
+    log.info("[verify-attn-pass1-paired] a {d}-row block's two-pass pass 1 runs the paired-head kernel (MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED=0 restores the current pass 1)\n", .{rows});
+}
+
+
+/// One decode-shaped SDPA call per row of a `[1, Hq, rows, D]` block. `k`/`v` are the layer's view `[1, Hk, kL, D]`
+/// whose last key is the block's last row; `abs_last` is that row's absolute key count (the cache's `seqLen`).
+/// `window` > 0 is a sliding layer: decode reads the last `min(abs, window)` keys, with `zero_mask` (decode's
+/// all-zero `[1, 1, 1, window]` mask) once `abs > window` and no mask before; `window` = 0 reads every key, no mask.
+/// Null when the view does not hold a row's decode keys (the caller keeps its block path).
+fn sdpaRowsAsDecode(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, scale: f32, abs_last: c_int, window: c_int, zero_mask: mlx.mlx_array) !?mlx.mlx_array {
+    const qs = mlx.getShape(q);
+    const ks = mlx.getShape(k);
+    const vs = mlx.getShape(v);
+    if (qs.len != 4 or ks.len != 4 or vs.len != 4 or qs[0] != 1) return null;
+    const rows = qs[2];
+    const kL = ks[2];
+    const none_mask = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(none_mask);
+    const strides = [_]c_int{ 1, 1, 1, 1 };
+    var parts = std.ArrayList(mlx.mlx_array).empty;
+    defer {
+        for (parts.items) |a| _ = mlx.mlx_array_free(a);
+        parts.deinit(std.heap.c_allocator);
+    }
+    var r: c_int = 0;
+    while (r < rows) : (r += 1) {
+        const behind = rows - 1 - r;
+        const abs_r = abs_last - behind;
+        const end = kL - behind;
+        const n = if (window > 0) @min(abs_r, window) else abs_r;
+        if (n < 1 or n > end) return null;
+        const masked = window > 0 and abs_r > window;
+        if (masked and zero_mask.ctx == null) return null;
+        var q_r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_r);
+        var k_r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_r);
+        var v_r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_r);
+        try mlx.check(mlx.mlx_slice(&q_r, q, &[_]c_int{ 0, 0, r, 0 }, 4, &[_]c_int{ 1, qs[1], r + 1, qs[3] }, 4, &strides, 4, s));
+        try mlx.check(mlx.mlx_slice(&k_r, k, &[_]c_int{ 0, 0, end - n, 0 }, 4, &[_]c_int{ 1, ks[1], end, ks[3] }, 4, &strides, 4, s));
+        try mlx.check(mlx.mlx_slice(&v_r, v, &[_]c_int{ 0, 0, end - n, 0 }, 4, &[_]c_int{ 1, vs[1], end, vs[3] }, 4, &strides, 4, s));
+        var o_r = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(o_r);
+        if (masked) {
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o_r, q_r, k_r, v_r, scale, "array", zero_mask, .{ .ctx = null }, false, s));
+        } else {
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o_r, q_r, k_r, v_r, scale, "", none_mask, .{ .ctx = null }, false, s));
+        }
+        try parts.append(std.heap.c_allocator, o_r);
+    }
+    const vec = mlx.mlx_vector_array_new_data(parts.items.ptr, parts.items.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 2, s));
+    if (!verify_row_attn_logged) {
+        verify_row_attn_logged = true;
+        log.info("[verify-row-attn] a {d}-row block runs one decode-shaped attention call per row (MLX_SERVE_VERIFY_ROW_ATTN=0 restores the block path)\n", .{rows});
+    }
+    return out;
+}
+
+test "verify row attention: each row equals the one-row decode call bit for bit (sliding and global)" {
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x5D9A);
+    const rnd = prng.random();
+    const none_mask = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(none_mask);
+    // (head dim, q heads, kv heads, window, view keys, absolute keys of the last row)
+    const Case = struct { hd: c_int, hq: c_int, hk: c_int, window: c_int, kl: c_int, abs_last: c_int };
+    const cases = [_]Case{
+        .{ .hd = 256, .hq = 16, .hk = 8, .window = 1024, .kl = 1026, .abs_last = 1500 }, // trimmed sliding view
+        .{ .hd = 256, .hq = 16, .hk = 8, .window = 1024, .kl = 700, .abs_last = 700 }, // inside the window
+        .{ .hd = 256, .hq = 16, .hk = 8, .window = 1024, .kl = 1025, .abs_last = 1025 }, // rows straddle the window
+        .{ .hd = 512, .hq = 16, .hk = 2, .window = 0, .kl = 1500, .abs_last = 1500 }, // global
+    };
+    for (cases) |c| {
+        const rows: c_int = 3;
+        const q = try parityRand(rnd, &[_]c_int{ 1, c.hq, rows, c.hd }, 1.0, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try parityRand(rnd, &[_]c_int{ 1, c.hk, c.kl, c.hd }, 0.05, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try parityRand(rnd, &[_]c_int{ 1, c.hk, c.kl, c.hd }, 1.0, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(v);
+        var zero_mask = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(zero_mask);
+        if (c.window > 0) {
+            const zero = bf16Scalar(0.0, s);
+            defer _ = mlx.mlx_array_free(zero);
+            try mlx.check(mlx.mlx_broadcast_to(&zero_mask, zero, &[_]c_int{ 1, 1, 1, c.window }, 4, s));
+        }
+        const out = (try sdpaRowsAsDecode(s, q, k, v, 0.0625, c.abs_last, c.window, zero_mask)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(out);
+        var r: c_int = 0;
+        while (r < rows) : (r += 1) {
+            // what one-row decode at this row's position hands SDPA: its own trimmed view, its own mask
+            const behind = rows - 1 - r;
+            const abs_r = c.abs_last - behind;
+            const end = c.kl - behind;
+            const n = if (c.window > 0) @min(abs_r, c.window) else abs_r;
+            var q_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_r);
+            var k_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_r);
+            var v_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(v_r);
+            try mlx.check(mlx.mlx_slice(&q_r, q, &.{ 0, 0, r, 0 }, 4, &.{ 1, c.hq, r + 1, c.hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+            try mlx.check(mlx.mlx_slice(&k_r, k, &.{ 0, 0, end - n, 0 }, 4, &.{ 1, c.hk, end, c.hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+            try mlx.check(mlx.mlx_slice(&v_r, v, &.{ 0, 0, end - n, 0 }, 4, &.{ 1, c.hk, end, c.hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+            // decode's view is a fresh contiguous buffer, not a slice of a wider block
+            var k_c = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_c);
+            var v_c = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(v_c);
+            var q_c = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_c);
+            try mlx.check(mlx.mlx_contiguous(&k_c, k_r, false, s));
+            try mlx.check(mlx.mlx_contiguous(&v_c, v_r, false, s));
+            try mlx.check(mlx.mlx_contiguous(&q_c, q_r, false, s));
+            var want = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(want);
+            if (c.window > 0 and abs_r > c.window) {
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&want, q_c, k_c, v_c, 0.0625, "array", zero_mask, .{ .ctx = null }, false, s));
+            } else {
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&want, q_c, k_c, v_c, 0.0625, "", none_mask, .{ .ctx = null }, false, s));
+            }
+            var got = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got);
+            try mlx.check(mlx.mlx_slice(&got, out, &.{ 0, 0, r, 0 }, 4, &.{ 1, c.hq, r + 1, c.hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+            try std.testing.expect(try rowAttnBitsEqual(got, want, s));
+        }
+    }
+    // a view too short for a row's decode keys declines (with the mask present, so only the view check can decline)
+    const q = try parityRand(rnd, &[_]c_int{ 1, 16, 3, 256 }, 1.0, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k = try parityRand(rnd, &[_]c_int{ 1, 8, 1024, 256 }, 0.05, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(k);
+    const zero = bf16Scalar(0.0, s);
+    defer _ = mlx.mlx_array_free(zero);
+    var mask = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mask);
+    try mlx.check(mlx.mlx_broadcast_to(&mask, zero, &[_]c_int{ 1, 1, 1, 1024 }, 4, s));
+    try std.testing.expect((try sdpaRowsAsDecode(s, q, k, k, 0.0625, 1500, 1024, mask)) == null);
+    // the same request with two more keys in the view serves every row
+    const k2 = try parityRand(rnd, &[_]c_int{ 1, 8, 1026, 256 }, 0.05, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(k2);
+    const ok = (try sdpaRowsAsDecode(s, q, k2, k2, 0.0625, 1500, 1024, mask)) orelse return error.TestUnexpectedResult;
+    _ = mlx.mlx_array_free(ok);
+}
+
+const bit_identity = @import("bit_identity.zig");
+
+// Lab row 175dr3va: the fused verify attention (`verify_attn_rows.sdpa`) against the per-row path it replaces.
+const VarCase = struct { hd: c_int, hk: c_int, window: c_int, kl: c_int, abs_last: c_int, rows: c_int, want: ?verify_attn_rows.Route };
+
+/// A [1, hk, kl, hd] strided view into a wider cache buffer, as the live KV cache hands it to attention.
+fn varView(rnd: std.Random, hk: c_int, kl: c_int, hd: c_int, scale: f32, s: mlx.mlx_stream) !mlx.mlx_array {
+    const buf = try parityRand(rnd, &[_]c_int{ 1, hk, kl + 37, hd }, scale, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(buf);
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_slice(&out, buf, &.{ 0, 0, 5, 0 }, 4, &.{ 1, hk, kl + 5, hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+    return out;
+}
+
+/// q [1, hq, rows, hd], contiguous or a transposed view of [1, rows, hq, hd].
+fn varQ(rnd: std.Random, hq: c_int, rows: c_int, hd: c_int, transposed: bool, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (!transposed) return parityRand(rnd, &[_]c_int{ 1, hq, rows, hd }, 1.0, .bfloat16, s);
+    const b = try parityRand(rnd, &[_]c_int{ 1, rows, hq, hd }, 1.0, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(b);
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_transpose_axes(&out, b, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
+    return out;
+}
+
+/// Decode's all-zero sliding mask [1, 1, 1, window]: contiguous (as `createSlidingWindowDecodeMask` builds it) or a
+/// stride-0 broadcast.
+fn varZeroMask(window: c_int, contiguous: bool, s: mlx.mlx_stream) !mlx.mlx_array {
+    const zero = bf16Scalar(0.0, s);
+    defer _ = mlx.mlx_array_free(zero);
+    var b = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_broadcast_to(&b, zero, &[_]c_int{ 1, 1, 1, window }, 4, s));
+    if (!contiguous) return b;
+    defer _ = mlx.mlx_array_free(b);
+    var c = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_contiguous(&c, b, false, s));
+    return c;
+}
+
+/// Whether the GPU is MLX's `s` class (M4 Pro, M3 Pro), the class these tests' route expectations are written for. A failed
+/// architecture lookup is an error, never a skip.
+fn varGpuClassS() !bool {
+    var buf: [128]u8 = undefined;
+    const arch = gpuArchitecture(&buf) orelse return error.TestArchitectureLookupFailed;
+    if (arch.len == 0) return error.TestArchitectureLookupFailed;
+    return arch[arch.len - 1] == 's';
+}
+
+test "verify-attn-rows: every row of the fused call equals the per-row decode-shaped path bit for bit" {
+    // The route and block expectations are MLX's for an M4 Pro / M3 Pro class GPU (architecture string ending in s).
+    if (!try varGpuClassS()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x175DA);
+    const rnd = prng.random();
+    const S = 1024; // the sliding window
+    const two: ?verify_attn_rows.Route = .two_pass;
+    const one: ?verify_attn_rows.Route = .one_pass;
+    try testing.expect(verify_attn_rows.decodeD512TakesVector(8, 1024, false, 1024)); // the test's own D512 premise
+    const cases = [_]VarCase{
+        // sliding layers (head dim 256, 8 kv heads); the view holds window + rows - 1 keys once past the window
+        .{ .hd = 256, .hk = 8, .window = S, .kl = 1026, .abs_last = 1500, .rows = 3, .want = two }, // every row masked, 64 blocks
+        .{ .hd = 256, .hk = 8, .window = S, .kl = 1026, .abs_last = 1026, .rows = 3, .want = null }, // N 1024 unmasked, then masked rows: declines
+        .{ .hd = 256, .hk = 8, .window = S, .kl = 1026, .abs_last = 1027, .rows = 3, .want = two }, // the first block with every row masked
+        .{ .hd = 256, .hk = 8, .window = S, .kl = 1025, .abs_last = 5000, .rows = 2, .want = two },
+        .{ .hd = 256, .hk = 8, .window = S, .kl = 1031, .abs_last = 9000, .rows = 8, .want = two },
+        .{ .hd = 256, .hk = 8, .window = S, .kl = 700, .abs_last = 700, .rows = 3, .want = one }, // inside the window
+        .{ .hd = 256, .hk = 8, .window = S, .kl = 1023, .abs_last = 1023, .rows = 3, .want = one }, // last one-pass rows
+        .{ .hd = 256, .hk = 8, .window = S, .kl = 1025, .abs_last = 1025, .rows = 3, .want = null }, // 1023 | 1024 1025: straddles
+        .{ .hd = 256, .hk = 4, .window = S, .kl = 1026, .abs_last = 1500, .rows = 3, .want = null }, // gqa 4: not a traced shape
+        .{ .hd = 256, .hk = 8, .window = 512, .kl = 514, .abs_last = 1500, .rows = 3, .want = null }, // window 512: not a traced shape
+        .{ .hd = 512, .hk = 4, .window = 0, .kl = 1500, .abs_last = 1500, .rows = 3, .want = null }, // gqa 4 at head dim 512
+        .{ .hd = 256, .hk = 2, .window = 0, .kl = 1500, .abs_last = 1500, .rows = 3, .want = null }, // a global layer at head dim 256
+        // global layers (head dim 512, 2 kv heads, every key)
+        .{ .hd = 512, .hk = 2, .window = 0, .kl = 1500, .abs_last = 1500, .rows = 3, .want = two }, // 128 blocks
+        .{ .hd = 512, .hk = 2, .window = 0, .kl = 1026, .abs_last = 1026, .rows = 3, .want = two }, // N 1024 at 64 blocks, 1025 1026 at 128
+        .{ .hd = 512, .hk = 2, .window = 0, .kl = 8192, .abs_last = 8192, .rows = 3, .want = two }, // 128 up to N 8192
+        .{ .hd = 512, .hk = 2, .window = 0, .kl = 8193, .abs_last = 8193, .rows = 3, .want = two }, // 8191 8192 at 128, 8193 at 256
+        .{ .hd = 512, .hk = 2, .window = 0, .kl = 8194, .abs_last = 8194, .rows = 3, .want = two },
+        .{ .hd = 512, .hk = 2, .window = 0, .kl = 3000, .abs_last = 3000, .rows = 5, .want = two },
+        // under MLX_SDPA_D512_MIN_KL (1,024) keys MLX serves head dim 512 with its composed fallback: the fused call declines
+        .{ .hd = 512, .hk = 2, .window = 0, .kl = 900, .abs_last = 900, .rows = 3, .want = null },
+        .{ .hd = 512, .hk = 2, .window = 0, .kl = 1023, .abs_last = 1023, .rows = 2, .want = null },
+        .{ .hd = 512, .hk = 2, .window = 0, .kl = 1025, .abs_last = 1025, .rows = 3, .want = null }, // 1023 | 1024 1025
+    };
+    var tally = bit_identity.Bf16Tally{};
+    var n_two: u32 = 0;
+    var n_one: u32 = 0;
+    for (cases) |c| {
+        const reps: usize = if (c.want == null) 2 else 8;
+        for (0..reps) |rep| {
+            const q = try varQ(rnd, 16, c.rows, c.hd, rep % 2 == 1, s); // q layout on bit 0, the scale on bit 1
+            defer _ = mlx.mlx_array_free(q);
+            const k = try varView(rnd, c.hk, c.kl, c.hd, if ((rep / 4) % 2 == 0) 0.05 else 0.2, s);
+            defer _ = mlx.mlx_array_free(k);
+            const v = try varView(rnd, c.hk, c.kl, c.hd, 1.0, s);
+            defer _ = mlx.mlx_array_free(v);
+            var zero_mask = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(zero_mask);
+            if (c.window > 0 and c.abs_last > c.window) {
+                _ = mlx.mlx_array_free(zero_mask);
+                zero_mask = try varZeroMask(c.window, rep % 3 != 2, s);
+            }
+            // the served call passes Gemma 4's scale 1.0; 0.0625 covers a scale that changes the products
+            const scale: f32 = if ((rep / 2) % 2 == 0) 1.0 else 0.0625;
+            var route: verify_attn_rows.Route = undefined;
+            const got_opt = try verify_attn_rows.sdpa(s, q, k, v, scale, c.abs_last, c.window, zero_mask, &gpuArchitecture, &route);
+            const want = c.want orelse {
+                // a decline: the per-row path the call site falls back to serves the same block
+                try testing.expect(got_opt == null);
+                const fb = (try sdpaRowsAsDecode(s, q, k, v, scale, c.abs_last, c.window, zero_mask)) orelse return error.TestUnexpectedResult;
+                defer _ = mlx.mlx_array_free(fb);
+                try mlx.check(mlx.mlx_array_eval(fb));
+                continue;
+            };
+            const got = got_opt orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expectEqual(want, route);
+            const ref = (try sdpaRowsAsDecode(s, q, k, v, scale, c.abs_last, c.window, zero_mask)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(ref);
+            try tally.add(got, ref, s);
+            if (want == .two_pass) n_two += 1 else n_one += 1;
+        }
+    }
+    // another GPU class declines a traced shape (MLX routes it differently there)
+    {
+        verify_attn_rows.devc_override = 'g';
+        defer verify_attn_rows.devc_override = null;
+        const q = try varQ(rnd, 16, 3, 256, false, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try varView(rnd, 8, 1026, 256, 0.05, s);
+        defer _ = mlx.mlx_array_free(k);
+        const zm = try varZeroMask(S, true, s);
+        defer _ = mlx.mlx_array_free(zm);
+        try testing.expect((try verify_attn_rows.sdpa(s, q, k, k, 1.0, 1500, S, zm, &gpuArchitecture, null)) == null);
+    }
+    std.debug.print("[verify-attn-rows] fused calls compared: {d} two-pass, {d} one-pass\n", .{ n_two, n_one });
+    try tally.expectIdentical("verify-attn-rows fused against one call a row");
+}
+
+test "verify-attn-rows: unset follows the MoE verify default, on for exactly \"1\", off for \"0\" and anything else" {
+    const P = drafter_env.parseEnv;
+    try testing.expect(verifyAttnRowsFrom(P(null), true));
+    try testing.expect(!verifyAttnRowsFrom(P(null), false));
+    for ([_]bool{ true, false }) |d| {
+        try testing.expect(verifyAttnRowsFrom(P("1"), d));
+        for ([_][*:0]const u8{ "", "0", "true", "on", "yes", "11", " 1", "1 " }) |v| try testing.expect(!verifyAttnRowsFrom(P(v), d));
+    }
+    // the reader resolves through this function with the MoE verify flag (whole line pinned)
+    const src = @embedFile("transformer.zig");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    return verifyAttnRowsFrom(env, row_exact_verify_moe);\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "drafter_env.parseEnv(std.c.getenv(\"MLX_SERVE_VERIFY_ATTN_ROWS\"))"));
+}
+
+// Lab row 175dr3va's timing test (cost sheet 2026-11-29-verify-attn-rows, A1 A12). Not a pass or fail: it prints the
+// median wall us of one verify block's attention over 30 layers (25 sliding, 5 global) at 3 rows, as one decode-shaped
+// call a row (`sdpaRowsAsDecode`) and as the fused call, at four contexts, the arms interleaved per iteration, each batch
+// of a layer's independent calls evaluated once. Runs only with LESTO_TIMING_TESTS=1 in the environment (the lab job sets it
+// beside the filter `verify-attn-rows ubench`), so an unfiltered test run skips it. Fails unless, in every iteration of the
+// fused arm, exactly the layers MLX serves with sdpa_vector fuse: every sliding layer, and the 5 global layers from 1,024
+// keys (below that MLX serves head dim 512 with its composed fallback, so both arms run the per-row path there).
+test "verify-attn-rows ubench: 30 layers of 3-row verify attention, one call a row against the fused call" {
+    const timing = std.c.getenv("LESTO_TIMING_TESTS");
+    if (timing == null or !std.mem.eql(u8, std.mem.sliceTo(timing.?, 0), "1")) return error.SkipZigTest;
+    if (!try varGpuClassS()) return error.SkipZigTest;
+    const io_util = @import("io_util.zig");
+    const s = mlx.gpuStream();
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x175DB);
+    const rnd = prng.random();
+    const L = 30;
+    const rows: c_int = 3;
+    const W: c_int = 1024;
+    const mask = try varZeroMask(W, true, s);
+    defer _ = mlx.mlx_array_free(mask);
+    try mlx.check(mlx.mlx_array_eval(mask));
+    var sw = io_util.Stopwatch.init(testing.io);
+    for ([_]c_int{ 900, 1500, 4096, 8193 }) |abs_last| {
+        var qs: [L]mlx.mlx_array = undefined;
+        var ks: [L]mlx.mlx_array = undefined;
+        var vs: [L]mlx.mlx_array = undefined;
+        for (0..L) |l| {
+            const global = l % 6 == 5; // 5 global layers among 30, as in the model
+            const hd: c_int = if (global) 512 else 256;
+            const hk: c_int = if (global) 2 else 8;
+            const kl: c_int = if (global) abs_last else @min(abs_last, W + rows - 1);
+            qs[l] = try parityRand(rnd, &[_]c_int{ 1, 16, rows, hd }, 1.0, .bfloat16, s);
+            ks[l] = try varView(rnd, hk, kl, hd, 0.05, s);
+            vs[l] = try varView(rnd, hk, kl, hd, 1.0, s);
+            try mlx.check(mlx.mlx_array_eval(qs[l]));
+            try mlx.check(mlx.mlx_array_eval(ks[l]));
+            try mlx.check(mlx.mlx_array_eval(vs[l]));
+        }
+        defer for (0..L) |l| {
+            _ = mlx.mlx_array_free(qs[l]);
+            _ = mlx.mlx_array_free(ks[l]);
+            _ = mlx.mlx_array_free(vs[l]);
+        };
+        var t: [2][18]u64 = undefined;
+        var n_fused_seen: u32 = 0;
+        for (0..21) |it| {
+            for (0..2) |slot| {
+                const fused = (slot == 0) == (it % 2 == 0);
+                var outs = std.ArrayList(mlx.mlx_array).empty;
+                defer {
+                    for (outs.items) |o| _ = mlx.mlx_array_free(o);
+                    outs.deinit(allocator);
+                }
+
+                sw.reset();
+                for (0..L) |l| {
+                    const global = l % 6 == 5;
+                    const window: c_int = if (global) 0 else W;
+                    const zm = if (!global and abs_last > W) mask else mlx.mlx_array{ .ctx = null };
+                    var o: ?mlx.mlx_array = null;
+                    if (fused) {
+                        o = try verify_attn_rows.sdpa(s, qs[l], ks[l], vs[l], 1.0, abs_last, window, zm, &gpuArchitecture, null);
+                        const want_fused = !global or abs_last - rows + 1 >= 1024;
+                        if ((o != null) != want_fused) return error.TestFusedArmRouteMismatch;
+                        if (o != null) n_fused_seen += 1;
+                    }
+                    if (o == null) o = try sdpaRowsAsDecode(s, qs[l], ks[l], vs[l], 1.0, abs_last, window, zm);
+                    try outs.append(allocator, o orelse return error.TestUnexpectedResult);
+                }
+                const vec = mlx.mlx_vector_array_new_data(outs.items.ptr, outs.items.len);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                try mlx.check(mlx.mlx_eval(vec));
+                const arm: usize = if (fused) 1 else 0;
+                if (it >= 3) t[arm][it - 3] = sw.read();
+
+            }
+        }
+        const per_iter: u32 = if (abs_last - rows + 1 >= 1024) L else L - 5;
+        if (n_fused_seen != per_iter * 21) return error.TestFusedArmRouteMismatch;
+        var med: [2]f64 = undefined;
+        for (0..2) |arm| {
+            std.mem.sort(u64, &t[arm], {}, std.sort.asc(u64));
+            med[arm] = @as(f64, @floatFromInt(t[arm][8] + t[arm][9])) / 2000.0;
+            std.debug.print("[verify-attn-rows ubench] ctx {d}: {s}: 30 layers x 3 rows, median {d:.1} us a batch ({d:.2} us a layer), min {d:.1}, max {d:.1}, fused layers {d} of 30\n", .{ abs_last, if (arm == 1) "fused call" else "one call a row", med[arm], med[arm] / L, @as(f64, @floatFromInt(t[arm][0])) / 1000.0, @as(f64, @floatFromInt(t[arm][17])) / 1000.0, if (arm == 1) per_iter else 0 });
+        }
+        std.debug.print("[verify-attn-rows ubench] ctx {d}: fused saves {d:.1} us a batch ({d:.1}%)\n", .{ abs_last, med[0] - med[1], (med[0] - med[1]) / med[0] * 100.0 });
+    }
+}
+
+test "verify row qmm: each row of a 2-to-8-row affine projection equals its one-row projection bit for bit" {
+    const s = mlx.gpuStream();
+    verify_row_qmm_override = true;
+    defer verify_row_qmm_override = null;
+    row_exact_verify = true;
+    defer row_exact_verify = false;
+    var prng = std.Random.DefaultPrng.init(0x7A11);
+    const rnd = prng.random();
+    // (out, in): K 2816 is qmv_fast at 8 bits (256 | K) and plain qmv with its K tail at 4 bits (512 does not divide
+    // it); N 2048 K 2048 is qmv_fast at both widths; N 1034 (not a multiple of 8) is plain qmv whose last simdgroup
+    // starts at 1032 > N - 4 and is moved back to 1030.
+    const Shape = struct { n: c_int, k: c_int };
+    for ([_]Shape{ .{ .n = 2048, .k = 2816 }, .{ .n = 2048, .k = 2048 }, .{ .n = 1034, .k = 2048 } }) |sh| for ([_]u32{ 2, 4, 8 }) |bits| for ([_]c_int{ 2, 3, 5, 8 }) |rows| {
+        const wf = try parityRand(rnd, &[_]c_int{ sh.n, sh.k }, 0.05, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(wf);
+        var triple = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(triple);
+        try mlx.check(mlx.mlx_quantize(&triple, wf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+        var w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w);
+        var sc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc);
+        var bi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bi);
+        try mlx.check(mlx.mlx_vector_array_get(&w, triple, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
+        const x = try parityRand(rnd, &[_]c_int{ 1, rows, sh.k }, 1.0, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(x);
+        const block = try qmatmulBits(x, w, sc, bi, bits, 64, .affine, s);
+        defer _ = mlx.mlx_array_free(block);
+        var r: c_int = 0;
+        while (r < rows) : (r += 1) {
+            var xr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xr);
+            try mlx.check(mlx.mlx_slice(&xr, x, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, sh.k }, 3, &.{ 1, 1, 1 }, 3, s));
+            var xc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xc);
+            try mlx.check(mlx.mlx_contiguous(&xc, xr, false, s));
+            const one = try qmatmulBits(xc, w, sc, bi, bits, 64, .affine, s);
+            defer _ = mlx.mlx_array_free(one);
+            var got = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got);
+            try mlx.check(mlx.mlx_slice(&got, block, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, sh.n }, 3, &.{ 1, 1, 1 }, 3, s));
+            std.testing.expect(try rowAttnBitsEqual(got, one, s)) catch |e| {
+                std.debug.print("\n[verify-row-qmm] n={d} k={d} bits={d} rows={d} row={d} differs\n", .{ sh.n, sh.k, bits, rows, r });
+                return e;
+            };
+        }
+    };
+}
+
+test "decode lanes: each row of a 2- and 3-row verify projection equals one-row decode on the lanes bit for bit" {
+    const s = mlx.gpuStream();
+    decode_lanes_override = true;
+    defer decode_lanes_override = null;
+    // The row-exact qmv replay is on too, as in a served verify: the lanes shapes must leave it.
+    verify_row_qmm_override = true;
+    defer verify_row_qmm_override = null;
+    row_exact_verify = true;
+    defer row_exact_verify = false;
+    var prng = std.Random.DefaultPrng.init(0x1A4E);
+    const rnd = prng.random();
+    // Gemma 4's 4-bit verify projection shapes (out, in), the lab microbench diag175dr3vmb2's set.
+    const Shape = struct { n: c_int, k: c_int };
+    const shapes = [_]Shape{
+        .{ .n = 4096, .k = 2816 }, .{ .n = 2048, .k = 2816 }, .{ .n = 2816, .k = 4096 }, .{ .n = 8192, .k = 2816 },
+        .{ .n = 1024, .k = 2816 }, .{ .n = 2816, .k = 8192 }, .{ .n = 2112, .k = 2816 }, .{ .n = 2816, .k = 2112 },
+    };
+    for (shapes) |sh| for ([_]c_int{ 2, 3 }) |rows| {
+        std.testing.expect(decodeLanesPlan(sh.k, sh.n, 4, 64) != null) catch |e| {
+            std.debug.print("\n[decode-lanes] n={d} k={d}: no lanes plan\n", .{ sh.n, sh.k });
+            return e;
+        };
+        const wf = try parityRand(rnd, &[_]c_int{ sh.n, sh.k }, 0.05, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(wf);
+        var triple = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(triple);
+        try mlx.check(mlx.mlx_quantize(&triple, wf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
+        var w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w);
+        var sc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc);
+        var bi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bi);
+        try mlx.check(mlx.mlx_vector_array_get(&w, triple, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
+        const x = try parityRand(rnd, &[_]c_int{ 1, rows, sh.k }, 1.0, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(x);
+        // The served dispatcher's block must be verifyQmm's own result.
+        const block = try qmatmulBits(x, w, sc, bi, 4, 64, .affine, s);
+        defer _ = mlx.mlx_array_free(block);
+        const vq = (try verifyQmm(s, x, w, sc, bi, 4, 64)) orelse return error.VerifyQmmDeclined;
+        defer _ = mlx.mlx_array_free(vq);
+        try std.testing.expect(try rowAttnBitsEqual(block, vq, s));
+        var r: c_int = 0;
+        while (r < rows) : (r += 1) {
+            var xr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xr);
+            try mlx.check(mlx.mlx_slice(&xr, x, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, sh.k }, 3, &.{ 1, 1, 1 }, 3, s));
+            var xc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xc);
+            try mlx.check(mlx.mlx_contiguous(&xc, xr, false, s));
+            // One-row decode through the served dispatcher, which must be the lanes launch.
+            const one = try qmatmulBits(xc, w, sc, bi, 4, 64, .affine, s);
+            defer _ = mlx.mlx_array_free(one);
+            const lanes = (try decodeLanesQmm(s, xc, w, sc, bi, 4, 64)) orelse return error.DecodeLanesDeclined;
+            defer _ = mlx.mlx_array_free(lanes);
+            try std.testing.expect(try rowAttnBitsEqual(one, lanes, s));
+            var got = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got);
+            try mlx.check(mlx.mlx_slice(&got, block, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, sh.n }, 3, &.{ 1, 1, 1 }, 3, s));
+            std.testing.expect(try rowAttnBitsEqual(got, one, s)) catch |e| {
+                std.debug.print("\n[decode-lanes] n={d} k={d} rows={d} row={d} differs\n", .{ sh.n, sh.k, rows, r });
+                return e;
+            };
+        }
+    };
+    // Off, one-row decode keeps qmv.
+    decode_lanes_override = false;
+    try std.testing.expect(decodeLanesPlanFor(mlx.mlx_array{ .ctx = null }, mlx.mlx_array{ .ctx = null }, 4, 64) == null);
+}
+
+/// Bit identity, not value equality: +0 and -0 compare equal as values, and NaNs compare unequal as values.
+fn rowAttnBitsEqual(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !bool {
+    var ua = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ua);
+    var ub = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ub);
+    try mlx.check(mlx.mlx_view(&ua, a, .uint16, s));
+    try mlx.check(mlx.mlx_view(&ub, b, .uint16, s));
+    var e = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(e);
+    try mlx.check(mlx.mlx_array_equal(&e, ua, ub, false, s));
+    try mlx.check(mlx.mlx_array_eval(e));
+    var v: bool = false;
+    try mlx.check(mlx.mlx_array_item_bool(&v, e));
+    return v;
+}
+
 test "verify-block: the k-row attention arms and their off switches" {
     const saved = verify_block_off_override;
     defer verify_block_off_override = saved;
@@ -19731,7 +21549,7 @@ test "qmvBatchLimit mirrors MLX's qmv/qmm split on single- and dual-die gen-17 G
     try testing.expectEqual(@as(c_int, 12), qmvBatchLimit(true, 6144, 2560));
 }
 
-fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, mode: QuantMode, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, mode: QuantMode, s: mlx.mlx_stream) !mlx.mlx_array {
     if (modelopt_pack.isRowScaledFp8(w, sc)) return modelopt_pack.fp8Linear(x, w, sc, s);
     // A weight re-ordered in place is read in its tiled layout only.
     if (try lane_qmm.tiledQmm(x, w, s)) |y| return y;
@@ -19772,7 +21590,20 @@ fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.ml
         return result;
     }
 
-    if (bi.ctx != null) {
+    // Row-exact verify: a 2-to-8-row block takes MLX's qmv like one decode row (each row its own threadgroups, the
+    // one-row reduction), not the batched lanes below. Under MLX_SERVE_DECODE_LANES a shape the lanes serve at every
+    // width keeps the lanes: decode runs them too, so the verify rows already match decode's.
+    if (try decodeLanesQmm(s, x, w, sc, bi, bits, group_size)) |y| return y;
+    const lanes_plan = if (mlx.streamIsGpu(s) and sc.ctx != null and bi.ctx != null) decodeLanesPlanFor(x, w, bits, group_size) else null;
+    const row_exact_qmm = verifyRowQmmFor(x) and lanes_plan == null;
+    // C14 (MLX_SERVE_VERIFY_QMV_ROWS): a row-exact 2- or 3-row block on a lanes shape takes the served multi-row kernel.
+    const served_rows = row_exact_qmm and bi.ctx != null and mlx.streamIsGpu(s) and verifyQmvRowsFor(x, w, bits, group_size);
+    if (served_rows and !verify_qmv_rows_logged) {
+        verify_qmv_rows_logged = true;
+        log.info("[verify-qmv-rows] the verify's {d}-row projections on the lanes shapes take MLX's served load-once multi-row qmv (MLX_SERVE_VERIFY_QMV_ROWS=1; decode lanes off)\n", .{leadingRows(mlx.getShape(x))});
+    }
+    // A planned 2- or 3-row block goes to verifyQmm below, never to the SIMD decode kernel.
+    if (bi.ctx != null and !row_exact_qmm and lanes_plan == null) {
         if (try simdQmmDecode(x, w, sc, bi, bits, group_size, s)) |y| return y;
     }
 
@@ -19814,7 +21645,7 @@ fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.ml
     // Spec-verify fast path: M=2..6-row activations (verify forwards, small
     // decode batches) route through the split-K verify kernel when eligible
     // (see VERIFY_QMM_SOURCE) - stock qmm's qmv/steel dead zone.
-    if (try verifyQmm(s, x, w, sc, bi, bits, group_size)) |vy| return vy;
+    if (!row_exact_qmm) if (try verifyQmm(s, x, w, sc, bi, bits, group_size)) |vy| return vy;
 
     // Prefill-width fast path: M >= 2048 dequantizes + runs the steel bf16
     // GEMM (see prefillDqGemm) - stock qmm_t's 32x32x32 tile dead zone.
@@ -19822,6 +21653,16 @@ fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.ml
 
     var result = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(result);
+    // MLX picks qmv_wide for 2+ rows at run time; the row-exact flag, read when the op is built, keeps them on qmv.
+    if (row_exact_qmm) _ = mlx.mlx_lesto_quantized_matmul_row_exact(true);
+    defer if (row_exact_qmm) {
+        _ = mlx.mlx_lesto_quantized_matmul_row_exact(false);
+    };
+    // Read with the row-exact flag when the op is built; the kernel choice is fixed in qmv_fast_rows.
+    if (served_rows) _ = mlx.mlx_lesto_quantized_matmul_served_rows(true);
+    defer if (served_rows) {
+        _ = mlx.mlx_lesto_quantized_matmul_served_rows(false);
+    };
     try mlx.check(mlx.mlx_quantized_matmul(
         &result,
         x,
@@ -21702,6 +23543,31 @@ test "drafter-no-snapshot the snapshot-skip prediction agrees with truncate afte
     };
     // the cases include rings that refuse, or the check would only ever see `true`
     try testing.expect(refused > 0);
+
+    // A ring boundary one row apart, with `len` the round's anchor (the length before the verify's write):
+    // `len + 1 == base_after + window` serves and `len` does not. The drafter's snapshot decision asks at the anchor, so
+    // such a round takes a snapshot, although its shortest kept length (`len + 1`) would serve.
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    const prefix = try drafterRollbackRows(100, 255, s);
+    defer _ = mlx.mlx_array_free(prefix);
+    var v0 = try cache.update(0, prefix, prefix, s, 0);
+    v0.deinit();
+    cache.entries[0].keep = 8;
+    // one row more than `keep`: the grow drops 255 - 8 rows, which puts the boundary at the anchor plus one
+    cache.entries[0].window = 9;
+    const len = cache.entries[0].offset;
+    const grow = cache.planGrow(&cache.entries[0], 3).?;
+    try testing.expectEqual(len + 1, cache.entries[0].base + grow.drop + cache.entries[0].window);
+    try testing.expect(!cache.truncateServesAfterWrite(len, 3));
+    try testing.expect(cache.truncateServesAfterWrite(len + 1, 3));
+    // and `truncate` agrees at both lengths after the write
+    const verify = try drafterRollbackRows(9000, 3, s);
+    defer _ = mlx.mlx_array_free(verify);
+    var v1 = try cache.update(0, verify, verify, s, 0);
+    v1.deinit();
+    try testing.expectError(error.SlidingRowsDropped, cache.truncate(len, s));
+    try cache.truncate(len + 1, s);
 }
 
 test "KVCache step without trimming matches offset" {
@@ -26777,6 +28643,99 @@ test "verifyQmm: the plain-SIMD tiles match stock qmm at 5/6/8-bit affine too" {
                 try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
                 try testing.expectEqual(@as(?mlx.mlx_array, null), try verifyQmm(s, x, wq, wsc, wbi, bits, cs.gs));
             }
+        }
+    }
+}
+
+test "verify-router-splitk: the router launch takes only the narrow 8-bit g64 shapes" {
+    const t = testing;
+    // Gemma 4 26B-A4B's router at every verify width the split-K tiles cover
+    for (2..8) |m| try t.expect(vqmmRouterSplitkFits(@intCast(m), 2816, 128, 8, 64));
+    try t.expect(!vqmmRouterSplitkFits(1, 2816, 128, 8, 64));
+    try t.expect(!vqmmRouterSplitkFits(8, 2816, 128, 8, 64));
+    // the wide lanes keep their own dispatch: N 512 and up never takes this launch
+    try t.expect(!vqmmRouterSplitkFits(3, 2816, 512, 8, 64));
+    try t.expect(!vqmmRouterSplitkFits(3, 2816, 704, 8, 64));
+    // only the measured width and group size
+    for ([_]u32{ 4, 5, 6 }) |b| try t.expect(!vqmmRouterSplitkFits(3, 2816, 128, b, 64));
+    try t.expect(!vqmmRouterSplitkFits(3, 2816, 128, 8, 32));
+    try t.expect(!vqmmRouterSplitkFits(3, 2816, 128, 8, 128));
+    // N divisible by the 2-column tile, K by 64 with a pack of 8 in each of the 4 K parts
+    try t.expect(!vqmmRouterSplitkFits(3, 2816, 127, 8, 64));
+    try t.expect(!vqmmRouterSplitkFits(3, 2800, 128, 8, 64));
+    try t.expect(vqmmRouterSplitkFits(3, 64, 128, 8, 64));
+    try t.expect(!vqmmRouterSplitkFits(3, 0, 128, 8, 64));
+    try t.expect(!vqmmRouterSplitkFits(3, 2816, 0, 8, 64));
+    // a K whose weight rows would pass 2^31 bytes at N 510
+    try t.expect(!vqmmRouterSplitkFits(2, 4259840, 510, 8, 64));
+}
+
+test "verify-router-splitk: the router launch equals stock qmm bit for bit, and off leaves the router on stock" {
+    const s = mlx.gpuStream();
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x175D);
+    const rnd = prng.random();
+    vqmm_nax_probe_override = false;
+    defer vqmm_nax_probe_override = null;
+    // the master verify-qmm switch on whatever MLX_SERVE_VERIFY_QMM holds, since verifyQmm returns null before the
+    // router branch when it is off
+    const saved_master = verify_qmm_override;
+    verify_qmm_override = true;
+    defer verify_qmm_override = saved_master;
+    defer vqmm_router_splitk_test_force = null;
+
+    const K: c_int = 2816;
+    const N: c_int = 128;
+    const wb = try testRandWeightBf16(rnd, &[_]c_int{ N, K }, s);
+    defer _ = mlx.mlx_array_free(wb);
+    var triple = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(triple);
+    try mlx.check(mlx.mlx_quantize(&triple, wb, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+    var wq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wq);
+    var wsc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wsc);
+    var wbi = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wbi);
+    try mlx.check(mlx.mlx_vector_array_get(&wq, triple, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&wsc, triple, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&wbi, triple, 2));
+
+    for ([_]c_int{ 2, 3, 4, 7 }) |m| {
+        for (0..3) |_| {
+            const xn: usize = @intCast(m * K);
+            const xbuf = try allocator.alloc(f32, xn);
+            defer allocator.free(xbuf);
+            for (xbuf) |*v| v.* = (rnd.float(f32) - 0.5) * 4.0;
+            const xshape = [_]c_int{ 1, m, K };
+            const x32 = mlx.mlx_array_new_data(xbuf.ptr, &xshape, 3, .float32);
+            defer _ = mlx.mlx_array_free(x32);
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
+
+            var stock = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(stock);
+            try mlx.check(mlx.mlx_quantized_matmul(&stock, x, wq, wsc, wbi, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", s));
+
+            vqmm_router_splitk_test_force = true;
+            const got_opt = try verifyQmm(s, x, wq, wsc, wbi, 8, 64);
+            try testing.expect(got_opt != null);
+            const got = got_opt.?;
+            defer _ = mlx.mlx_array_free(got);
+            const gsh = mlx.getShape(got);
+            try testing.expectEqual(@as(usize, 3), gsh.len);
+            try testing.expectEqual(m, gsh[1]);
+            try testing.expectEqual(N, gsh[2]);
+            // bit patterns (a -0 against a +0 counts as a difference); an evaluation error propagates as itself
+            if (!try bf16BitEqual(got, stock, s)) {
+                std.debug.print("[verify-router-splitk test] M={d}: the router launch differs from stock qmm\n", .{m});
+                return error.TestUnexpectedResult;
+            }
+
+            // off: the narrow router stays on stock (verifyQmm declines it)
+            vqmm_router_splitk_test_force = false;
+            try testing.expectEqual(@as(?mlx.mlx_array, null), try verifyQmm(s, x, wq, wsc, wbi, 8, 64));
         }
     }
 }
@@ -33575,4 +35534,270 @@ test "moe-rows-layout tune: a refusal line stays whole for a long path, and cont
     const d2 = moeRowsLayoutDecideSources(in);
     for (0..d2.n_lines) |i| for (d2.line(i)) |ch| try std.testing.expect(ch >= 0x20 and ch != 0x7f);
     try std.testing.expect(std.mem.indexOf(u8, d2.line(0), "/tmp/a?b") != null);
+}
+
+test "verify-seams: the switch reads the value 1 only and the row bound covers a verify" {
+    const saved = verify_seams_test_force;
+    defer verify_seams_test_force = saved;
+    // a forced value wins over the default for the opposite case
+    verify_seams_test_force = true;
+    try testing.expect(verifySeamsOn(false));
+    verify_seams_test_force = false;
+    try testing.expect(!verifySeamsOn(true));
+    // a drafter verify is 2 to 7 rows (k = 1 to 6 drafts)
+    try testing.expect(VERIFY_SEAMS_MAX_ROWS >= 7);
+}
+
+test "drafter-defaults: verify seams only on a drafter verify on the MoE target" {
+    if (std.c.getenv("MLX_SERVE_VERIFY_SEAMS") != null) {
+        std.debug.print("skipped: MLX_SERVE_VERIFY_SEAMS set\n", .{});
+        return error.SkipZigTest;
+    }
+    const saved = verify_seams_test_force;
+    defer verify_seams_test_force = saved;
+    verify_seams_test_force = null;
+    try testing.expect(verifySeamsOn(true));
+    try testing.expect(!verifySeamsOn(false));
+}
+
+test "drafter-defaults: only the drafter verify passes true" {
+    const src = @embedFile("generate.zig");
+    const set = "drafter_verify_on_moe = xfm.config" ++ ".isMoe();";
+    const lo = std.mem.indexOf(u8, src, "pub fn next" ++ "Drafter(self: *Generator") orelse return error.MissingNextDrafter;
+    const hi = std.mem.indexOf(u8, src[lo..], "pub fn next" ++ "Dflash(self: *Generator") orelse return error.MissingNextDflash;
+    const body = src[lo .. lo + hi];
+    // the drafter round's verify and its re-forward set it from their target; nothing else in the file sets it to anything
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, body, set));
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, src, "drafter_verify_on" ++ "_moe = "));
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, body, "drafter_verify_on" ++ "_moe = "));
+    try testing.expect(std.mem.indexOf(u8, src, "drafter_verify_on" ++ "_moe = true") == null);
+    // the flag is set right before the verify forward, cleared right after it, and set before the re-forward with a defer
+    const fwd1 = std.mem.indexOf(u8, body, "forwardWithCapture(&self.ctx, " ++ "verify_input") orelse return error.MissingVerifyForward;
+    const set1 = std.mem.indexOf(u8, body, set) orelse return error.MissingSet;
+    try testing.expect(set1 < fwd1 and fwd1 - set1 < 240); // the row-exact flags sit between (below)
+    // each statement is matched as a whole line (newline, indent, text), so a commented-out one does not count
+    const clear_line = "\n        self.ctx.drafter_verify_on" ++ "_moe = false;\n";
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, clear_line));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, body, "\n        self.ctx." ++ set ++ "\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\n        defer self.ctx.drafter_verify_on" ++ "_moe = false;\n"));
+    const clear1 = std.mem.indexOfPos(u8, body, fwd1, clear_line) orelse return error.MissingClear;
+    try testing.expect(clear1 - fwd1 < 220);
+    // no `try` between the forward and the reset: an error in the forward cannot skip the reset
+    try testing.expect(std.mem.indexOf(u8, body[fwd1..clear1], "try ") == null);
+    try testing.expect(std.mem.indexOf(u8, body[fwd1..clear1], "catch") == null);
+    try testing.expect(std.mem.indexOf(u8, body[fwd1..clear1], "return") == null);
+    // and none on the call's own line: the call is bound with `const verify_out = xfm.`, never `try`'d in place
+    try testing.expect(std.mem.endsWith(u8, body[0..fwd1], "const verify_out = xfm."));
+    const fwd2 = std.mem.indexOf(u8, body, "forwardWithCapture(&self.ctx, " ++ "re_input") orelse return error.MissingReForward;
+    const set2 = std.mem.indexOfPos(u8, body, clear1, set) orelse return error.MissingSet2;
+    const defer2 = std.mem.indexOfPos(u8, body, set2, "defer self.ctx.drafter_verify_on" ++ "_moe = false;") orelse return error.MissingDefer;
+    try testing.expect(clear1 < set2 and set2 < defer2 and defer2 < fwd2 and fwd2 - set2 < 420);
+    // the row-exact defaults follow the target the same way: set before each forward, cleared after it, never true
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, body, "\n        transformer_mod.row_exact_verify_moe = xfm.config" ++ ".isMoe();\n"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, body, "\n        transformer_mod.row_exact_verify_moe = false;\n"));
+    try testing.expect(std.mem.indexOf(u8, src, "row_exact_verify_moe = true") == null);
+    // the one reader passes the ctx field
+    // (whole expression pinned, so the result cannot be negated)
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, @embedFile("transformer.zig"), "\n        const tail_seams = !is_prefill or (batch == 1 and seq_len <= VERIFY_SEAMS_MAX_ROWS and verifySeams" ++ "On(ctx.drafter_verify_on_moe));\n"));
+}
+
+const router_rows_bit_identity = @import("bit_identity.zig");
+
+/// One row of `a` [1, rows, last] as a contiguous [1, 1, last] array.
+fn routerRowsTestRow(a: mlx.mlx_array, r: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    const sh = mlx.getShape(a);
+    const strides = [_]c_int{ 1, 1, 1 };
+    var sl = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sl);
+    try mlx.check(mlx.mlx_slice(&sl, a, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, sh[2] }, 3, &strides, 3, s));
+    var c = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_contiguous(&c, sl, false, s));
+    return c;
+}
+
+/// `a` as bf16 (the indices 0..127 are exact in bf16), for the bit-identity tally.
+fn routerRowsTestBf16(a: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    var c = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_astype(&c, a, .bfloat16, s));
+    return c;
+}
+
+test "verify-router-rows: one dispatch over 2 to 8 rows equals the one-row router kernel on every row, bit for bit" {
+    const s = mlx.gpuStream();
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x175D3F);
+    const rnd = prng.random();
+    const K: c_int = 2816; // Gemma 4 26B-A4B's router: 2816 -> 128 experts, 8-bit affine, group 64
+    const N: c_int = 128;
+    var tally = router_rows_bit_identity.Bf16Tally{};
+    var calls: usize = 0;
+    // fresh weights every 200 calls, fresh inputs every call; rows 2..8 and k 6 and 8 (the schedule's and the default's)
+    while (tally.elements < router_rows_bit_identity.MIN_ELEMENTS + 200_000) {
+        const wb = try testRandWeightBf16(rnd, &[_]c_int{ N, K }, s);
+        defer _ = mlx.mlx_array_free(wb);
+        var triple = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(triple);
+        try mlx.check(mlx.mlx_quantize(&triple, wb, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+        var wq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wq);
+        var wsc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wsc);
+        var wbi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wbi);
+        try mlx.check(mlx.mlx_vector_array_get(&wq, triple, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&wsc, triple, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&wbi, triple, 2));
+        for (0..200) |_| {
+            const m: c_int = 2 + @as(c_int, @intCast(calls % 7));
+            const k: c_int = if (calls % 2 == 0) 8 else 6;
+            calls += 1;
+            const xn: usize = @intCast(m * K);
+            const xbuf = try allocator.alloc(f32, xn);
+            defer allocator.free(xbuf);
+            for (xbuf) |*v| v.* = (rnd.float(f32) - 0.5) * 4.0;
+            const xshape = [_]c_int{ 1, m, K };
+            const x32 = mlx.mlx_array_new_data(xbuf.ptr, &xshape, 3, .float32);
+            defer _ = mlx.mlx_array_free(x32);
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
+            const got = (try routerQmv8TopKRows(s, x, wq, wsc, wbi, 64, k, m)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(got.inds);
+            defer _ = mlx.mlx_array_free(got.scores);
+            defer _ = mlx.mlx_array_free(got.logits);
+            var r: c_int = 0;
+            while (r < m) : (r += 1) {
+                const xr = try routerRowsTestRow(x, r, s);
+                defer _ = mlx.mlx_array_free(xr);
+                const one = (try routerQmv8TopK(s, xr, wq, wsc, wbi, 64, k)) orelse return error.TestUnexpectedResult;
+                defer _ = mlx.mlx_array_free(one.inds);
+                defer _ = mlx.mlx_array_free(one.scores);
+                defer _ = mlx.mlx_array_free(one.logits);
+                inline for (.{ .{ "inds", true }, .{ "scores", false }, .{ "logits", false } }) |f| {
+                    const g_all = @field(got, f[0]);
+                    const o = @field(one, f[0]);
+                    const g = try routerRowsTestRow(g_all, r, s);
+                    defer _ = mlx.mlx_array_free(g);
+                    if (f[1]) {
+                        const gb = try routerRowsTestBf16(g, s);
+                        defer _ = mlx.mlx_array_free(gb);
+                        const ob = try routerRowsTestBf16(o, s);
+                        defer _ = mlx.mlx_array_free(ob);
+                        try tally.add(gb, ob, s);
+                    } else try tally.add(g, o, s);
+                }
+            }
+        }
+    }
+    try tally.expectIdentical("verify-router-rows against the one-row router kernel");
+    // a single row and nine rows are declined
+    const x1 = try testRandWeightBf16(rnd, &[_]c_int{ 1, 1, K }, s);
+    defer _ = mlx.mlx_array_free(x1);
+    try testing.expectEqual(@as(?RouterQmv8Out, null), try routerQmv8TopKRows(s, x1, x1, x1, x1, 64, 8, 1));
+}
+
+test "verify-router-rows: unset follows the MoE verify default, on for exactly \"1\", off for \"0\" and anything else; the batched path keeps the per-row fallbacks" {
+    const P = drafter_env.parseEnv;
+    try testing.expect(verifyRouterRowsFrom(P(null), true));
+    try testing.expect(!verifyRouterRowsFrom(P(null), false));
+    for ([_]bool{ true, false }) |d| {
+        try testing.expect(verifyRouterRowsFrom(P("1"), d));
+        for ([_][*:0]const u8{ "", "0", "true", "11", "1 " }) |v| try testing.expect(!verifyRouterRowsFrom(P(v), d));
+    }
+    const src = @embedFile("transformer.zig");
+    // the reader resolves through verifyRouterRowsFrom with the MoE verify flag (whole lines pinned)
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    return verifyRouterRowsFrom(env, row_exact_verify_moe);\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "drafter_env.parseEnv(std.c.getenv(\"MLX_SERVE_VERIFY_ROUTER_ROWS\"))"));
+    // whole lines with their indentation and newlines, which the escaped literals here cannot match (Codex round 2 on c19rel)
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n        if (!folded and verifyRouterRows() and !row_probe.on and !routerQmv8Off() and qp.mode == .affine and qp.bits == 8) batched: {\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n                if (rr == 0) k0 = kr else if (kr != k0) break :batched;\n"));
+}
+
+// Lab row 175dr3vrt's cheap timing test (cost sheet assumption: one rows dispatch against one call a row). Not a pass or
+// fail: it prints the median wall us of 30 layers' routing for 3 rows, as 3 one-row calls a layer and as one rows call a
+// layer, each batch of independent calls evaluated once. Runs only under the filter `verify-router-rows ubench`.
+test "verify-router-rows ubench: 30 layers of 3-row routing, one call a row against one rows call" {
+    const io_util = @import("io_util.zig");
+    const s = mlx.gpuStream();
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x175D3E);
+    const rnd = prng.random();
+    const K: c_int = 2816;
+    const N: c_int = 128;
+    const L = 30;
+    const M: c_int = 3;
+    const k: c_int = 8;
+    var wq: [L]mlx.mlx_array = undefined;
+    var wsc: [L]mlx.mlx_array = undefined;
+    var wbi: [L]mlx.mlx_array = undefined;
+    for (0..L) |l| {
+        const wb = try testRandWeightBf16(rnd, &[_]c_int{ N, K }, s);
+        defer _ = mlx.mlx_array_free(wb);
+        var triple = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(triple);
+        try mlx.check(mlx.mlx_quantize(&triple, wb, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+        wq[l] = mlx.mlx_array_new();
+        wsc[l] = mlx.mlx_array_new();
+        wbi[l] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&wq[l], triple, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&wsc[l], triple, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&wbi[l], triple, 2));
+        try mlx.check(mlx.mlx_array_eval(wq[l]));
+        try mlx.check(mlx.mlx_array_eval(wsc[l]));
+        try mlx.check(mlx.mlx_array_eval(wbi[l]));
+    }
+    defer for (0..L) |l| {
+        _ = mlx.mlx_array_free(wq[l]);
+        _ = mlx.mlx_array_free(wsc[l]);
+        _ = mlx.mlx_array_free(wbi[l]);
+    };
+    const xbuf = try allocator.alloc(f32, @intCast(M * K));
+    defer allocator.free(xbuf);
+    for (xbuf) |*v| v.* = (rnd.float(f32) - 0.5) * 4.0;
+    const xshape = [_]c_int{ 1, M, K };
+    const x32 = mlx.mlx_array_new_data(xbuf.ptr, &xshape, 3, .float32);
+    defer _ = mlx.mlx_array_free(x32);
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
+    var xr: [3]mlx.mlx_array = undefined;
+    for (0..3) |r| xr[r] = try routerRowsTestRow(x, @intCast(r), s);
+    defer for (xr) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (xr) |a| try mlx.check(mlx.mlx_array_eval(a));
+    try mlx.check(mlx.mlx_array_eval(x));
+    var sw = io_util.Stopwatch.init(testing.io);
+    for ([_]bool{ false, true }) |rows_arm| {
+        var t: [15]u64 = undefined;
+        for (0..18) |it| {
+            var outs = std.ArrayList(mlx.mlx_array).empty;
+            defer {
+                for (outs.items) |o| _ = mlx.mlx_array_free(o);
+                outs.deinit(allocator);
+            }
+            sw.reset();
+            for (0..L) |l| {
+                if (rows_arm) {
+                    const g = (try routerQmv8TopKRows(s, x, wq[l], wsc[l], wbi[l], 64, k, M)) orelse return error.TestUnexpectedResult;
+                    try outs.append(allocator, g.inds);
+                    try outs.append(allocator, g.scores);
+                    try outs.append(allocator, g.logits);
+                } else for (0..3) |r| {
+                    const g = (try routerQmv8TopK(s, xr[r], wq[l], wsc[l], wbi[l], 64, k)) orelse return error.TestUnexpectedResult;
+                    try outs.append(allocator, g.inds);
+                    try outs.append(allocator, g.scores);
+                    try outs.append(allocator, g.logits);
+                }
+            }
+            const vec = mlx.mlx_vector_array_new_data(outs.items.ptr, outs.items.len);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_eval(vec));
+            if (it >= 3) t[it - 3] = sw.read();
+        }
+        std.mem.sort(u64, &t, {}, std.sort.asc(u64));
+        std.debug.print("[verify-router-rows ubench] {s}: 30 layers x 3 rows, median {d:.1} us a batch ({d:.2} us a layer), min {d:.1}, max {d:.1}\n", .{ if (rows_arm) "one rows call a layer" else "one call a row", @as(f64, @floatFromInt(t[7])) / 1000.0, @as(f64, @floatFromInt(t[7])) / 1000.0 / L, @as(f64, @floatFromInt(t[0])) / 1000.0, @as(f64, @floatFromInt(t[14])) / 1000.0 });
+    }
 }

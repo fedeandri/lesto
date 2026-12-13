@@ -4815,8 +4815,45 @@ array quantized_matmul(
       std::move(out_shape),
       dtype,
       std::make_shared<QuantizedMatmul>(
-          to_stream(s), group_size, bits, qmode, transpose),
+          to_stream(s),
+          group_size,
+          bits,
+          qmode,
+          transpose,
+          quantized_matmul_row_exact(),
+          quantized_matmul_wide_rows(),
+          quantized_matmul_served_rows()),
       std::move(inputs));
+}
+
+namespace {
+thread_local bool quantized_matmul_row_exact_on = false;
+thread_local bool quantized_matmul_wide_rows_on = false;
+thread_local bool quantized_matmul_served_rows_on = false;
+} // namespace
+
+void set_quantized_matmul_served_rows(bool on) {
+  quantized_matmul_served_rows_on = on;
+}
+
+bool quantized_matmul_served_rows() {
+  return quantized_matmul_served_rows_on;
+}
+
+void set_quantized_matmul_wide_rows(bool on) {
+  quantized_matmul_wide_rows_on = on;
+}
+
+bool quantized_matmul_wide_rows() {
+  return quantized_matmul_wide_rows_on;
+}
+
+void set_quantized_matmul_row_exact(bool on) {
+  quantized_matmul_row_exact_on = on;
+}
+
+bool quantized_matmul_row_exact() {
+  return quantized_matmul_row_exact_on;
 }
 
 void validate_qqmm_inputs(

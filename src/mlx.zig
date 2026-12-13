@@ -117,9 +117,32 @@ pub extern "c" fn mlx_synchronize(s: mlx_stream) c_int;
 pub extern "c" fn mlx_metal_is_available(res: *bool) c_int;
 // Lesto's additions to mlx-c (lib/mlxc-src/mlx/c/metal.cpp): the command-buffer commit policy for what the calling thread encodes.
 pub extern "c" fn mlx_lesto_commit_on_ops_limit_only(on: bool) c_int;
+pub extern "c" fn mlx_lesto_commit_max_mb(mb: c_int) c_int;
 pub extern "c" fn mlx_lesto_command_buffers_committed() u64;
 // Head-dim-512 SDPA keeps MLX's vector kernel for 2 to 8 queries while on (the calling thread's graph builds).
 pub extern "c" fn mlx_lesto_sdpa_d512_multi_query(on: bool) c_int;
+pub extern "c" fn mlx_lesto_quantized_matmul_row_exact(on: bool) c_int;
+// The row-exact multi-row qmv kernels (lab row lrx1): enabled -1 env, 0 off, 1 on; rps 0 env, else 1, 2 or 4.
+// mlx_lesto_qmv_rows_dispatches: multi-row dispatches at rps 1, 2 or 4; rps 0 counts MLX's stock qmv / qmv_fast.
+pub extern "c" fn mlx_lesto_qmv_rows_override(enabled: c_int, rps: c_int) c_int;
+pub extern "c" fn mlx_lesto_qmv_rows_dispatches(rps: c_int) u64;
+// The rps 2 multi-row qmv's load-once variant (lab row lrx2): -1 env, 0 off, 1 on; its own dispatch count on the plain
+// (fast 0) or the fast (fast 1) kernel.
+pub extern "c" fn mlx_lesto_qmv_rows_load_once_override(on: c_int) c_int;
+pub extern "c" fn mlx_lesto_qmv_rows_load_once_dispatches(fast: c_int) u64;
+// MLX's stock qmv_fast dispatches (lab row lrx2), a part of mlx_lesto_qmv_rows_dispatches(0).
+pub extern "c" fn mlx_lesto_qmv_stock_fast_dispatches() u64;
+// The load-once cause-check arms (lab row lrx2k): dispatches by kind (0 lrx2 at rps 2, 1 helper inline, 2 whole last
+// plain block, 3 lrx2 at rps 4) and path (fast 0 plain, 1 fast). Load-once override 2, 3 and 4 serve kinds 1, 2 and 3;
+// lab row lrx2r: override 5 serves kind 4, kind 3 with kind 2's whole last plain block.
+pub extern "c" fn mlx_lesto_qmv_rows_lo_kind_dispatches(kind: c_int, fast: c_int) u64;
+pub extern "c" fn mlx_lesto_quantized_matmul_wide_rows(on: bool) c_int;
+// Configuration C14 (MLX_SERVE_VERIFY_QMV_ROWS): while on, the row-exact quantized matmuls the calling thread builds run a
+// bf16 4-bit group-64 product of 2 or 3 rows on the served load-once multi-row qmv kernel (rps 2 whole-block tail, or rps 4
+// where the plain path's last block is partial); its dispatches by path (fast 0 plain, 1 fast), each also counted in
+// mlx_lesto_qmv_rows_lo_kind_dispatches (kind 2 or 3).
+pub extern "c" fn mlx_lesto_quantized_matmul_served_rows(on: bool) c_int;
+pub extern "c" fn mlx_lesto_qmv_rows_served_dispatches(fast: c_int) u64;
 pub extern "c" fn _mlx_array_is_available(res: *bool, arr: mlx_array) c_int;
 
 // Array creation

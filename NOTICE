@@ -512,3 +512,18 @@ Lesto adds nothing to them.
 This list is a summary made at the time of the release, not an exhaustive inventory: the MLX project's own source comments and
 its `lib/mlx-src/ACKNOWLEDGMENTS.md` are the authority for what MLX adapts, and `lib/mlx-src` is distributed unmodified with
 MLX's own LICENSE.
+
+
+================================================================================
+Benchmark conversation set (general-70)
+================================================================================
+
+The conversation files in scripts/bench-sets/general-70/ are adapted from Wikipedia article text (Italian and English,
+Wikipedia contributors) and are licensed under the Creative Commons Attribution-ShareAlike 4.0 International License,
+not under the MIT License of the code beside them. The full legal code is in scripts/bench-sets/general-70/LICENSE.
+ShareAlike applies to that set, an adapted work, and not to the rest of Lesto.
+
+The folder's SOURCES.md lists every article with its page address and its revision at 2023-11-01, and states the changes
+made to the text (excerpts, normalized whitespace and line breaks, em dashes written as " - ") and the limit on
+quotations inside the articles. The system prompts and user tasks around the excerpts were written for the set and are
+released under the same licence.

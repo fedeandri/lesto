@@ -1,0 +1,28 @@
+{
+ "articles": {
+  "conversations": [],
+  "holdout": [],
+  "kl": [],
+  "ppl": []
+ },
+ "attribution": "x",
+ "conversation_articles": {
+  "1k-00": [
+   "101"
+  ],
+  "16k-00": [
+   "202",
+   "203"
+  ],
+  "9k-99": [
+   "999"
+  ]
+ },
+ "corpus": "x",
+ "files": {},
+ "licence": "CC BY-SA 4.0",
+ "pool": 1,
+ "seed": 1,
+ "length_tokens": {},
+ "tokenizer": "x"
+}

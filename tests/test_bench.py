@@ -88,7 +88,7 @@ class RunTests(Tmp):
     def test_an_engine_that_cannot_be_measured_is_dropped_and_exit_is_2(self):
         for flags, needle in (("--reasoning", "reasoning"), ("--short", "not the fixed"), ("--fail-load", "exited with 7"), ("--error-event", "error in the stream"),
                               ("--no-finish", "finish reason None"), ("--finish-error", "finish reason 'error'"), ("--buffered", "text events"), ("--buffered-first", "text events"),
-                              ("--hidden-reasoning", "40 tokens of reasoning")):
+                              ("--hidden-reasoning", "40 tokens of reasoning"), ("--long-prompt", "outside 1000-1500")):
             self.setUp()
             cfg = self.config({"a": self.engine(), "bad": self.engine(flags)}, [["bad", "c"], ["a", "c"]], [])
             p, out = self.run_bench(cfg, "--smoke")
@@ -105,6 +105,23 @@ class RunTests(Tmp):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         rows = bench.load_run(out)["cold"]
         self.assertTrue(rows and all(r["cell"] == "a/c" and r["events"] < r["tokens"] / 2 for r in rows))
+
+    def test_a_missing_or_changed_prompt_text_is_refused_before_any_server_starts(self):
+        cfg = self.config({"a": self.engine()}, [["a", "c"]], [])
+        scripts = self.dir / "scripts"
+        scripts.mkdir()
+        (scripts / "bench.py").write_bytes((ROOT / "scripts" / "bench.py").read_bytes())
+        text = (ROOT / "scripts" / "bench-text.txt").read_bytes()
+        for content, needle in ((None, "cannot be read"), (text + b"more\n", "hash differs")):
+            if content is not None:
+                (scripts / "bench-text.txt").write_bytes(content)
+            p = subprocess.run([sys.executable, str(scripts / "bench.py"), "run", "--mode", "m", "--config", str(cfg), "--out",
+                                str(self.dir / "run"), "--port", str(free_port()), "--rest", "0", "--smoke"],
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+            self.assertIn(needle, p.stdout)
+            self.assertFalse((self.dir / "run").exists())
+            self.assertFalse(self.record.exists())
 
     def test_refusals_before_any_server_starts(self):
         cfg = self.config({"a": self.engine()}, [["a", "c"]], [])

@@ -109,14 +109,15 @@ fn printUsage(io: std.Io) void {
         \\                        MLX allocates); use this if a load you know fits
         \\                        is being refused. A genuine over-commit can
         \\                        hard-crash the server.
-        \\  --pld               Enable Prompt Lookup Decoding (default: ON).
+        \\  --pld               Enable Prompt Lookup Decoding (default: OFF).
         \\                        Model-agnostic speculative decoding via n-gram
-        \\                        matches in the prompt + generated tokens. Big
-        \\                        wins on echo-heavy workloads (code editing, RAG,
-        \\                        agentic loops). Adaptive prompt-time gate
-        \\                        auto-disables it on novel content. Pass
-        \\                        --no-pld to force-disable.
-        \\  --no-pld            Force-disable Prompt Lookup Decoding.
+        \\                        matches in the prompt + generated tokens. Off by
+        \\                        default: with no drafter loaded its replies were
+        \\                        found not identical to plain decoding (under
+        \\                        investigation). Adaptive prompt-time gate
+        \\                        auto-disables it on novel content. Never used
+        \\                        on a request the drafter serves.
+        \\  --no-pld            Disable Prompt Lookup Decoding (the default).
         \\  --pld-draft-len <n> Max draft tokens per PLD step (default: 5).
         \\  --pld-key-len <n>   N-gram match key length for PLD (default: 3).
         \\  --drafter <dir>     Path to an assistant drafter checkpoint -
@@ -129,7 +130,7 @@ fn printUsage(io: std.Io) void {
         \\                        drafter > PLD > regular).
         \\  --draft-block-size <n>  Tokens per drafter round. Gemma default is
         \\                        auto-detected per target (E2B=2, E4B=4,
-        \\                        26B-A4B=4, 31B=8); DFlash uses its config's
+        \\                        26B-A4B=2, 31B=8); DFlash uses its config's
         \\                        block_size (an explicit value only clamps
         \\                        it DOWN). Pass to override.
         \\  --no-drafter        Never load a speculative-decoding drafter, including
@@ -349,7 +350,7 @@ pub fn main(init: std.process.Init) !void {
     var ctx_size: u32 = 0; // 0 = use model default
     var timeout: u32 = 300; // seconds, 0 = no timeout
     var reasoning_budget: i32 = -1; // -1 = unlimited
-    var enable_pld = true; // Prompt Lookup Decoding (on by default; --no-pld to disable)
+    var enable_pld = server_mod.PldDefaults.cli_default_enable; // Prompt Lookup Decoding (off by default; --pld to enable)
     var pld_draft_len: u32 = 5;
     var pld_key_len: u32 = 3;
     var drafter_dir: ?[]const u8 = null; // Path to Gemma 4 assistant drafter checkpoint
@@ -831,11 +832,12 @@ pub fn main(init: std.process.Init) !void {
     // the parent's process listing.
     log.info("[args] model: {s}\n", .{model_dir});
     if (drafter_dir) |dir| {
-        log.info("[args] drafter: {s} (block_size={d}{s})\n", .{
-            dir,
-            draft_block_size,
-            if (draft_block_size_explicit) "" else ", auto",
-        });
+        // without --draft-block-size the scheduler resolves the block once the target is loaded (its "Drafter ready" line)
+        if (draft_block_size_explicit) {
+            log.info("[args] drafter: {s} (block_size={d})\n", .{ dir, draft_block_size });
+        } else {
+            log.info("[args] drafter: {s} (block_size=auto)\n", .{dir});
+        }
     } else {
         log.info("[args] drafter: <none>\n", .{});
     }

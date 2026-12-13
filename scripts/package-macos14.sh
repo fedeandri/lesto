@@ -37,7 +37,17 @@ for f in "$DEST/check/$NAME/zig-out/bin/lesto" "$DEST/check/$NAME"/lib/mlx/lib/*
   OUTSIDE=$(otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/|@loader_path/|@rpath/)') && fail "$f links outside the tarball: $OUTSIDE"
   RPATHS=$(otool -l "$f" | awk '/cmd LC_RPATH/{getline; getline; print $2}' | grep -v '^@') && fail "$f has an absolute rpath: $RPATHS"
 done
-VERSION_LINE=$( cd "$DEST/check/$NAME" && ./zig-out/bin/lesto --version 2>/dev/null | grep -a '^lesto ' ) || fail "the unpacked binary does not run"
+# the unpacked binary names this tree's release: exactly one line starting "lesto ", whose version word is
+# "<VERSION>-<first 8 hex of HEAD>", as scripts/build-macos14.sh builds it
+V=$(tr -d " \t\r\n" < VERSION) || fail "no VERSION here"
+[ -n "$V" ] || fail "VERSION is empty"
+SHA8=$(git rev-parse --short=8 HEAD 2>/dev/null) || fail "not a git tree (no HEAD)"
+VW="$V-$SHA8"
+VOUT=$( cd "$DEST/check/$NAME" && ./zig-out/bin/lesto --version 2>/dev/null ) || fail "the unpacked binary does not run"
+VERSION_LINE=$(printf '%s\n' "$VOUT" | grep -a '^lesto ') || fail "the unpacked binary printed no line starting 'lesto '"
+[ "$(printf '%s\n' "$VERSION_LINE" | grep -c .)" = 1 ] || fail "the unpacked binary printed more than one line starting 'lesto '"
+VWORD=${VERSION_LINE#lesto }; VWORD=${VWORD%% *}
+[ "$VWORD" = "$VW" ] || fail "the unpacked binary reports version '$VWORD', not $VW"
 echo "unpacked: $VERSION_LINE"
 echo "size: $(stat -f %z "$DEST/$NAME.tar.gz") bytes"
 SHA=$(cut -d' ' -f1 "$DEST/$NAME.tar.gz.sha256")

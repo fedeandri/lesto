@@ -88,18 +88,21 @@ else
     check "boot with --pld" 0
 fi
 
-echo "[2/5] --no-pld still disables"
-if boot --no-pld --pld-draft-len 8 --pld-key-len 4; then
-    grep -q "PLD speculative decoding: ENABLED" "$LOG"
-    check "--no-pld keeps PLD off even with lengths passed" "$([ $? -ne 0 ] && echo 1 || echo 0)"
+echo "[2/5] --no-pld after --pld still disables"
+if boot --pld --pld-draft-len 8 --pld-key-len 4 --no-pld; then
+    # proof: the resolved-arguments line says pld=off, and grep's no-match status (1, never an error) for the enabled banner
+    grep -q "PLD speculative decoding: ENABLED" "$LOG"; en=$?
+    grep -q "^.*\[args\] serve: .*, pld=off, " "$LOG"
+    check "--no-pld keeps PLD off even with lengths passed" "$([ $? -eq 0 ] && [ $en -eq 1 ] && echo 1 || echo 0)"
 else
     check "boot with --no-pld" 0
 fi
 
-echo "[3/5] bare default matches the documented 5/3"
+echo "[3/5] bare default is PLD off (opt in with --pld)"
 if boot; then
-    grep -q "draft_len=5, key_len=3" "$LOG"
-    check "default headless boot is PLD on at 5/3" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+    grep -q "PLD speculative decoding: ENABLED" "$LOG"; en=$?
+    grep -q "^.*\[args\] serve: .*, pld=off, " "$LOG"
+    check "default headless boot is PLD off" "$([ $? -eq 0 ] && [ $en -eq 1 ] && echo 1 || echo 0)"
 else
     check "bare default boot" 0
 fi

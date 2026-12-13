@@ -1578,6 +1578,29 @@ MLX_API array quantized_matmul(
     const std::string& mode = "affine",
     StreamOrDevice s = {});
 
+/** Lesto: while on, the quantized matmuls the calling thread builds run 2 to 8
+ * rows through the one-row qmv kernel (bit-identical per row to a one-row
+ * product). */
+MLX_API void set_quantized_matmul_row_exact(bool on);
+MLX_API bool quantized_matmul_row_exact();
+
+/** Lesto (configuration C14): while on, the row-exact quantized matmuls the
+ * calling thread builds run a bf16 4-bit group-64 product of 2 or 3 rows on
+ * the measured load-once multi-row qmv kernel (rps 2 with the whole last
+ * block through the load-once body; rps 4 where the plain path's last block
+ * is partial), whatever the lab's environment values and test overrides say.
+ * Inert without the row-exact flag. */
+MLX_API void set_quantized_matmul_served_rows(bool on);
+MLX_API bool quantized_matmul_served_rows();
+
+/** Lesto: while on, the transposed affine quantized matmuls the calling thread
+ * builds run 1 to 5 rows on qmv_wide in one tile of exactly M vectors, so each
+ * row's bits do not depend on the row count (a one-row product included).
+ * The row-exact flag wins when both are on. Gradients rebuild their matmuls
+ * from the flags in force when they are built (Lesto never differentiates). */
+MLX_API void set_quantized_matmul_wide_rows(bool on);
+MLX_API bool quantized_matmul_wide_rows();
+
 /** Quantize a matrix along its last axis */
 MLX_API std::vector<array> quantize(
     const array& w,

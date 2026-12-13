@@ -10,7 +10,11 @@
 #include <cstdlib>
 
 static void mlx_error_handler_default_(const char* msg, void* data) {
-  printf("MLX error: %s\n", msg);
+  // Lesto: stderr, not stdout. Under `zig build test` a test binary's stdout is the build runner's protocol pipe, so the
+  // upstream printf never reached the log: a test killed by an MLX error showed only `exited with code 255` (lab row
+  // 155eg2, a GPU hang). The server installs its own handler (src/mlx.zig installErrorHandler) and never reaches this one.
+  fprintf(stderr, "MLX error: %s\n", msg);
+  fflush(stderr);
   exit(-1);
 }
 

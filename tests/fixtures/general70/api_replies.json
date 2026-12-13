@@ -1,0 +1,97 @@
+{
+ "en:101": {
+  "batchcomplete": "",
+  "query": {
+   "pages": {
+    "101": {
+     "pageid": 101,
+     "ns": 0,
+     "title": "Alpha Town",
+     "revisions": [
+      {
+       "revid": 1001,
+       "parentid": 1000,
+       "timestamp": "2023-10-30T12:00:00Z"
+      }
+     ]
+    }
+   }
+  }
+ },
+ "en:202": {
+  "batchcomplete": "",
+  "query": {
+   "pages": {
+    "202": {
+     "pageid": 202,
+     "ns": 0,
+     "title": "Beta Lake",
+     "revisions": [
+      {
+       "revid": 2002,
+       "parentid": 2001,
+       "timestamp": "2023-10-30T12:00:00Z"
+      }
+     ]
+    }
+   }
+  }
+ },
+ "en:203": {
+  "batchcomplete": "",
+  "query": {
+   "pages": {
+    "203": {
+     "pageid": 203,
+     "ns": 0,
+     "title": "Gamma Ridge",
+     "revisions": [
+      {
+       "revid": 2003,
+       "parentid": 2002,
+       "timestamp": "2023-10-30T12:00:00Z"
+      }
+     ]
+    }
+   }
+  }
+ },
+ "it:301": {
+  "batchcomplete": "",
+  "query": {
+   "pages": {
+    "301": {
+     "pageid": 301,
+     "ns": 0,
+     "title": "Città già così",
+     "revisions": [
+      {
+       "revid": 3001,
+       "parentid": 3000,
+       "timestamp": "2023-10-30T12:00:00Z"
+      }
+     ]
+    }
+   }
+  }
+ },
+ "it:302": {
+  "batchcomplete": "",
+  "query": {
+   "pages": {
+    "302": {
+     "pageid": 302,
+     "ns": 0,
+     "title": "Delta",
+     "revisions": [
+      {
+       "revid": 3002,
+       "parentid": 3001,
+       "timestamp": "2023-10-30T12:00:00Z"
+      }
+     ]
+    }
+   }
+  }
+ }
+}

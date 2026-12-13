@@ -129,6 +129,16 @@ extern "C" int mlx_lesto_commit_on_ops_limit_only(bool on) {
 #endif
   return 0;
 }
+// Lesto's addition (lab row 182iv): the per-command-buffer limit for what the calling thread encodes, in MLX's own unit
+// for max_mb_per_buffer (Mi elements of the bound arrays' data_size(), not MB); 0 restores the device's.
+extern "C" int mlx_lesto_commit_max_mb(int mb) {
+#ifdef MLX_LESTO_WRITTEN_IN_PLACE_METAL
+  mlx::core::metal::set_commit_max_mb(mb);
+#else
+  (void)mb;
+#endif
+  return 0;
+}
 // Lesto's addition (lab row 153w): head-dim-512 SDPA keeps the vector kernel for 2 to 8 queries while on, for what the
 // calling thread builds.
 extern "C" int mlx_lesto_sdpa_d512_multi_query(bool on) {
@@ -137,6 +147,54 @@ extern "C" int mlx_lesto_sdpa_d512_multi_query(bool on) {
 #else
   (void)on;
 #endif
+  return 0;
+}
+// Lesto's addition (lab row lrx1): the row-exact multi-row qmv kernels' switches, process-wide: enabled -1 reads
+// MLX_LESTO_QMV_FAST_ROWS, 0 off, 1 on; rps 0 reads MLX_LESTO_QMV_ROWS_RPS, else 1, 2 or 4 results per simdgroup.
+extern "C" int mlx_lesto_qmv_rows_override(int enabled, int rps) {
+  mlx::core::metal::set_qmv_rows_override(enabled, rps);
+  return 0;
+}
+extern "C" uint64_t mlx_lesto_qmv_rows_dispatches(int rps) {
+  return mlx::core::metal::qmv_rows_dispatches(rps);
+}
+// Lesto's addition (lab row lrx2): the rps 2 multi-row qmv's load-once variant, -1 env, 0 off, 1 on; its dispatches on
+// the plain (fast 0) or the fast (fast 1) kernel.
+extern "C" int mlx_lesto_qmv_rows_load_once_override(int on) {
+  mlx::core::metal::set_qmv_rows_load_once_override(on);
+  return 0;
+}
+extern "C" uint64_t mlx_lesto_qmv_rows_load_once_dispatches(int fast) {
+  return mlx::core::metal::qmv_rows_load_once_dispatches(fast);
+}
+// Lesto's addition (lab row lrx2): MLX's stock qmv_fast dispatches (a part of mlx_lesto_qmv_rows_dispatches(0)).
+extern "C" uint64_t mlx_lesto_qmv_stock_fast_dispatches(void) {
+  return mlx::core::metal::qmv_stock_fast_dispatches();
+}
+// Lesto's addition (lab row lrx2k): the load-once cause-check arms' dispatches by kind and path (metal.h).
+extern "C" uint64_t mlx_lesto_qmv_rows_lo_kind_dispatches(int kind, int fast) {
+  return mlx::core::metal::qmv_rows_lo_kind_dispatches(kind, fast);
+}
+// Lesto's addition: the quantized matmuls the calling thread builds while on run 2 to 8 rows on the one-row qmv
+// kernel (row-exact verify).
+extern "C" int mlx_lesto_quantized_matmul_row_exact(bool on) {
+  mlx::core::set_quantized_matmul_row_exact(on);
+  return 0;
+}
+// Lesto's addition (configuration C14): while on, the row-exact quantized matmuls the calling thread builds run a bf16
+// 4-bit group-64 product of 2 or 3 rows on the served load-once multi-row qmv kernel (ops.h).
+extern "C" int mlx_lesto_quantized_matmul_served_rows(bool on) {
+  mlx::core::set_quantized_matmul_served_rows(on);
+  return 0;
+}
+// Its dispatches so far on the plain (fast 0) or the fast (fast 1) path (metal.h).
+extern "C" uint64_t mlx_lesto_qmv_rows_served_dispatches(int fast) {
+  return mlx::core::metal::qmv_rows_served_dispatches(fast);
+}
+// Lesto's addition: while on, the transposed affine quantized matmuls the calling thread builds run 1 to 5 rows on
+// qmv_wide in one tile of exactly M vectors, so each row's bits do not depend on the row count.
+extern "C" int mlx_lesto_quantized_matmul_wide_rows(bool on) {
+  mlx::core::set_quantized_matmul_wide_rows(on);
   return 0;
 }
 extern "C" uint64_t mlx_lesto_command_buffers_committed(void) {

@@ -18,6 +18,7 @@ test {
     _ = @import("generate.zig");
     _ = @import("transformer.zig");
     _ = @import("kernel_table.zig");
+    _ = @import("metal_lambda_guard.zig");
     _ = @import("tune_signals.zig");
     _ = @import("tune_stats.zig");
     _ = @import("tune_sched.zig");
@@ -26,8 +27,13 @@ test {
     _ = @import("rht.zig");
     _ = @import("qmv2.zig");
     _ = @import("moe_gather_ubench.zig");
+    _ = @import("wide_rows_ubench.zig");
+    _ = @import("decode_lanes_ubench.zig");
     _ = @import("moe_affine4.zig");
+    _ = @import("moe_gateup_race_ubench.zig");
+    _ = @import("moe_downred_race_ubench.zig");
     _ = @import("rowqmv.zig");
+    _ = @import("qmv_rows_rps.zig");
     _ = @import("simd_qmm.zig");
     _ = @import("topk_select.zig");
     _ = @import("lane_qmm.zig");
@@ -38,6 +44,8 @@ test {
     _ = @import("mxfp8_qmv.zig");
     _ = @import("nax_attention.zig");
     _ = @import("row_attn.zig");
+    _ = @import("verify_attn_rows.zig");
+    _ = @import("verify_attn_race_ubench.zig");
     _ = @import("keyed_sample.zig");
     _ = @import("qmv_nax2.zig");
     _ = @import("gather_qmm_nax.zig");
@@ -58,6 +66,7 @@ test {
     _ = @import("round_cost.zig");
     _ = @import("tokenizer.zig");
     _ = @import("prefix_cache.zig");
+    _ = @import("row_probe.zig");
     _ = @import("restore_dump.zig");
     _ = @import("metrics.zig");
     _ = @import("status.zig");
@@ -69,4 +78,5 @@ test {
     _ = @import("scheduler.zig");
     _ = @import("cli.zig");
     _ = @import("mlx.zig");
+    _ = @import("bit_identity.zig");
 }

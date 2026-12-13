@@ -1620,12 +1620,18 @@ class QuantizedMatmul : public UnaryPrimitive {
       int group_size,
       int bits,
       QuantizationMode mode,
-      bool transpose)
+      bool transpose,
+      bool row_exact = false,
+      bool wide_rows = false,
+      bool served_rows = false)
       : UnaryPrimitive(stream),
         group_size_(group_size),
         bits_(bits),
         mode_(mode),
-        transpose_(transpose) {}
+        transpose_(transpose),
+        row_exact_(row_exact),
+        wide_rows_(wide_rows),
+        served_rows_(served_rows) {}
 
   void eval_cpu(const std::vector<array>& inputs, array& out) override;
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
@@ -1636,6 +1642,8 @@ class QuantizedMatmul : public UnaryPrimitive {
   bool is_equivalent(const Primitive& other) const override;
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
   auto state() const {
+    // Upstream's four fields only, so exported graphs keep upstream's layout;
+    // Lesto's three dispatch flags are not exported (Lesto never exports graphs).
     return std::make_tuple(group_size_, bits_, mode_, transpose_);
   }
 
@@ -1644,6 +1652,21 @@ class QuantizedMatmul : public UnaryPrimitive {
   int bits_;
   QuantizationMode mode_;
   bool transpose_;
+  // Lesto: up to 8 rows run the one-row qmv kernel, each row its own
+  // threadgroups (no qmv_wide, no matrix kernel), so every row computes the
+  // bits a one-row product computes.
+  bool row_exact_;
+  // Lesto: 1 to 5 transposed affine rows run qmv_wide in one vector tile of
+  // exactly M vectors, one row included; each vector's reduction (K stride,
+  // sub-chunk sums, shuffle ladder) does not depend on the tile size, so every
+  // row computes the same bits whatever M is.
+  bool wide_rows_;
+  // Lesto (configuration C14, Lesto's MLX_SERVE_VERIFY_QMV_ROWS=1): with
+  // row_exact_, a bf16 4-bit group-64 product of 2 or 3 rows runs the
+  // measured load-once multi-row qmv kernel (backend/metal/quantized.cpp
+  // qmv_fast_rows) whatever the lab's environment values and test overrides
+  // say; every row keeps the one-row qmv reduction.
+  bool served_rows_;
 };
 
 class QQMatmul : public UnaryPrimitive {

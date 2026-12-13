@@ -820,6 +820,166 @@ METAL_FUNC void qmv_fast_impl(
   }
 }
 
+// Lesto load-once (lab row lrx2): qdot<U, values_per_thread, 4> for nv
+// vectors over one weight block, each packed halfword loaded, masked and
+// converted once and reused by every vector. For each vector m the expression
+// is qdot's own, term for term: accum_m += (x0 * c0 + x1 * c1 + x2 * c2 +
+// x3 * c3) over the halfwords in order, then scale * accum_m + sum_m * bias,
+// where c_j is the same float qdot forms from (ws[i] & mask_j); so each
+// vector's value is bit-identical to qdot's.
+#define LESTO_QDOT4_ROWS_LOAD_ONCE_BODY                                       \
+  const device uint16_t* ws = (const device uint16_t*)w;                     \
+  U accum[nv];                                                               \
+  for (int m = 0; m < nv; m++) {                                             \
+    accum[m] = 0;                                                            \
+  }                                                                          \
+  for (int i = 0; i < (values_per_thread / 4); i++) {                        \
+    const uint16_t wi = ws[i];                                               \
+    const U c0 = wi & 0x000f;                                                \
+    const U c1 = wi & 0x00f0;                                                \
+    const U c2 = wi & 0x0f00;                                                \
+    const U c3 = wi & 0xf000;                                                \
+    for (int m = 0; m < nv; m++) {                                           \
+      accum[m] +=                                                            \
+          (x_thread[m][4 * i] * c0 + x_thread[m][4 * i + 1] * c1 +           \
+           x_thread[m][4 * i + 2] * c2 + x_thread[m][4 * i + 3] * c3);       \
+    }                                                                        \
+  }                                                                          \
+  for (int m = 0; m < nv; m++) {                                             \
+    /* qdot returns this value and its caller adds it: two expressions */    \
+    const U r = scale * accum[m] + sum[m] * bias;                            \
+    result[m][row] += r;                                                     \
+  }
+
+template <typename U, int values_per_thread, int nv, int rps>
+inline void qdot4_rows_load_once(
+    const device uint8_t* w,
+    const thread U (&x_thread)[nv][values_per_thread],
+    U scale,
+    U bias,
+    const thread U (&sum)[nv],
+    thread U (&result)[nv][rps],
+    int row) {
+  LESTO_QDOT4_ROWS_LOAD_ONCE_BODY
+}
+
+// Lab row lrx2k, arm inl: the same body forced inline (METAL_FUNC), to test
+// whether the out-of-line helper's pointer interface costs time.
+template <typename U, int values_per_thread, int nv, int rps>
+METAL_FUNC void qdot4_rows_load_once_inl(
+    const device uint8_t* w,
+    const thread U (&x_thread)[nv][values_per_thread],
+    U scale,
+    U bias,
+    const thread U (&sum)[nv],
+    thread U (&result)[nv][rps],
+    int row) {
+  LESTO_QDOT4_ROWS_LOAD_ONCE_BODY
+}
+
+// Lesto row-exact: qmv_fast for nv input vectors in one threadgroup. Each
+// weight block is loaded once and reused across the vectors, and each
+// (vector, output row) pair runs qmv_fast_impl's exact operation sequence
+// (load_vector, qdot per block in K order, simd_sum), so every vector's
+// output is bit-identical to a one-vector qmv_fast product.
+template <
+    typename T,
+    int group_size,
+    int bits,
+    int nv,
+    int rps = 4,
+    bool load_once = false,
+    int lo_variant = 0>
+METAL_FUNC void qmv_fast_rows_impl(
+    const device uint32_t* w,
+    const device T* scales,
+    const device T* biases,
+    const device T* x,
+    device T* y,
+    const constant int& in_vec_size,
+    const constant int& out_vec_size,
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int packs_per_thread = bits == 2 ? 1 : 2;
+  constexpr int num_simdgroups = 2;
+  constexpr int results_per_simdgroup = rps;
+  constexpr int pack_factor = get_pack_factor<bits, 32>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<bits, 32>();
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * SIMD_SIZE;
+  constexpr int scale_step_per_thread = group_size / values_per_thread;
+
+  const device uint8_t* ws = (const device uint8_t*)w;
+
+  typedef float U;
+
+  thread U x_thread[nv][values_per_thread];
+  thread U sum[nv];
+  thread U result[nv][results_per_simdgroup];
+  for (int m = 0; m < nv; m++) {
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      result[m][row] = 0;
+    }
+  }
+
+  const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
+  const int in_vec_size_g = in_vec_size / group_size;
+  const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
+      simd_gid * results_per_simdgroup;
+
+  ws += out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
+  scales += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+  biases += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+  x += simd_lid * values_per_thread;
+  y += out_row;
+
+  for (int k = 0; k < in_vec_size; k += block_size) {
+    for (int m = 0; m < nv; m++) {
+      sum[m] = load_vector<T, U, values_per_thread, bits>(
+          x + size_t(m) * in_vec_size, x_thread[m]);
+    }
+
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+      const device T* sl = scales + row * in_vec_size_g;
+      const device T* bl = biases + row * in_vec_size_g;
+
+      U s = sl[0];
+      U b = bl[0];
+      if constexpr (load_once && bits == 4 && lo_variant == 1) {
+        qdot4_rows_load_once_inl<
+            U,
+            values_per_thread,
+            nv,
+            results_per_simdgroup>(wl, x_thread, s, b, sum, result, row);
+      } else if constexpr (load_once && bits == 4) {
+        qdot4_rows_load_once<U, values_per_thread, nv, results_per_simdgroup>(
+            wl, x_thread, s, b, sum, result, row);
+      } else {
+        for (int m = 0; m < nv; m++) {
+          result[m][row] +=
+              qdot<U, values_per_thread, bits>(wl, x_thread[m], s, b, sum[m]);
+        }
+      }
+    }
+
+    ws += block_size * bytes_per_pack / pack_factor;
+    scales += block_size / group_size;
+    biases += block_size / group_size;
+    x += block_size;
+  }
+
+  for (int m = 0; m < nv; m++) {
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      U r = simd_sum(result[m][row]);
+      if (simd_lid == 0) {
+        y[size_t(m) * out_vec_size + row] = static_cast<T>(r);
+      }
+    }
+  }
+}
+
 template <typename T, int group_size, int bits>
 METAL_FUNC void qmv_impl(
     const device uint32_t* w,
@@ -981,6 +1141,162 @@ METAL_FUNC void qmv_impl(
   }
 }
 
+// Lesto row-exact: qmv_impl's main branch (out_vec_size >= 8, the last tile
+// moved back) for nv input vectors in one threadgroup, each weight block loaded
+// once; each (vector, output row) pair runs qmv_impl's exact operation
+// sequence (load_vector per block, then load_vector_safe/qdot_safe on the
+// tail, simd_sum), so every vector's output is bit-identical to its
+// one-vector qmv product.
+template <
+    typename T,
+    int group_size,
+    int bits,
+    int nv,
+    int rps = 4,
+    bool load_once = false,
+    int lo_variant = 0>
+METAL_FUNC void qmv_rows_impl(
+    const device uint32_t* w,
+    const device T* scales,
+    const device T* biases,
+    const device T* x,
+    device T* y,
+    const constant int& in_vec_size,
+    const constant int& out_vec_size,
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int num_simdgroups = 2;
+  constexpr int results_per_simdgroup = rps;
+  constexpr int packs_per_thread = 1;
+  constexpr int pack_factor = get_pack_factor<bits, 32>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<bits, 32>();
+
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * SIMD_SIZE;
+  constexpr int scale_step_per_thread = group_size / values_per_thread;
+
+  const device uint8_t* ws = (const device uint8_t*)w;
+
+  typedef float U;
+
+  thread U x_thread[nv][values_per_thread];
+  thread U sum[nv];
+  thread U result[nv][results_per_simdgroup];
+  for (int m = 0; m < nv; m++) {
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      result[m][row] = 0;
+    }
+  }
+
+  const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
+  const int in_vec_size_g = in_vec_size / group_size;
+  const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
+      simd_gid * results_per_simdgroup;
+  const int used_out_row = min(out_vec_size - results_per_simdgroup, out_row);
+
+  if (out_row >= out_vec_size) {
+    return;
+  }
+
+  ws += used_out_row * in_vec_size_w +
+      simd_lid * packs_per_thread * bytes_per_pack;
+  scales += used_out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+  biases += used_out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+  x += simd_lid * values_per_thread;
+  y += used_out_row;
+
+  int k = 0;
+  for (; k < in_vec_size - block_size; k += block_size) {
+    for (int m = 0; m < nv; m++) {
+      sum[m] = load_vector<T, U, values_per_thread, bits>(
+          x + size_t(m) * in_vec_size, x_thread[m]);
+    }
+
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+      const device T* sl = scales + row * in_vec_size_g;
+      const device T* bl = biases + row * in_vec_size_g;
+
+      U s = sl[0];
+      U b = bl[0];
+      if constexpr (load_once && bits == 4 && lo_variant == 1) {
+        qdot4_rows_load_once_inl<
+            U,
+            values_per_thread,
+            nv,
+            results_per_simdgroup>(wl, x_thread, s, b, sum, result, row);
+      } else if constexpr (load_once && bits == 4) {
+        qdot4_rows_load_once<U, values_per_thread, nv, results_per_simdgroup>(
+            wl, x_thread, s, b, sum, result, row);
+      } else {
+        for (int m = 0; m < nv; m++) {
+          result[m][row] +=
+              qdot<U, values_per_thread, bits>(wl, x_thread[m], s, b, sum[m]);
+        }
+      }
+    }
+
+    ws += block_size * bytes_per_pack / pack_factor;
+    scales += block_size / group_size;
+    biases += block_size / group_size;
+    x += block_size;
+  }
+  // Lab row lrx2k, arm tail: when the last block is whole (K a multiple of
+  // block_size, e.g. 2816), it takes the full-block body; load_vector and qdot
+  // at N = values_per_thread are load_vector_safe and qdot_safe's own
+  // expressions, so the values are the same.
+  if constexpr (load_once && bits == 4 && lo_variant == 2) {
+    if (in_vec_size - k == block_size) {
+      for (int m = 0; m < nv; m++) {
+        sum[m] = load_vector<T, U, values_per_thread, bits>(
+            x + size_t(m) * in_vec_size, x_thread[m]);
+      }
+      for (int row = 0; row < results_per_simdgroup; row++) {
+        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+        const device T* sl = scales + row * in_vec_size_g;
+        const device T* bl = biases + row * in_vec_size_g;
+        U s = sl[0];
+        U b = bl[0];
+        qdot4_rows_load_once<U, values_per_thread, nv, results_per_simdgroup>(
+            wl, x_thread, s, b, sum, result, row);
+      }
+      k += block_size;
+    }
+  }
+  const int remaining = clamp(
+      static_cast<int>(in_vec_size - k - simd_lid * values_per_thread),
+      0,
+      values_per_thread);
+  if (remaining > 0) {
+    for (int m = 0; m < nv; m++) {
+      sum[m] = load_vector_safe<T, U, values_per_thread, bits>(
+          x + size_t(m) * in_vec_size, x_thread[m], remaining);
+    }
+
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+      const device T* sl = scales + row * in_vec_size_g;
+      const device T* bl = biases + row * in_vec_size_g;
+
+      U s = sl[0];
+      U b = bl[0];
+      for (int m = 0; m < nv; m++) {
+        result[m][row] += qdot_safe<U, values_per_thread, bits>(
+            wl, x_thread[m], s, b, sum[m], remaining);
+      }
+    }
+  }
+  for (int m = 0; m < nv; m++) {
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      U r = simd_sum(result[m][row]);
+      if (simd_lid == 0) {
+        y[size_t(m) * out_vec_size + row] = static_cast<T>(r);
+      }
+    }
+  }
+}
+
 // Affine analog of fp_qmv_wide. Weights carry a scale and bias per group, so
 // each group is decoded in 8-value sub-chunks (scale * q + bias, registers
 // bounded for any group_size) and reused across the vecs_per_tg vectors.
@@ -1014,13 +1330,15 @@ METAL_FUNC void qmv_wide_impl(
 
   const int in_vec_size_w = in_vec_size * bits / 8; // bytes per weight row
   const int in_vec_size_g = in_vec_size / group_size;
-  const device uint8_t* wrow = (const device uint8_t*)w + row * in_vec_size_w;
-  const device T* srow = scales + row * in_vec_size_g;
-  const device T* brow = biases + row * in_vec_size_g;
+  // 64-bit offsets: row * bytes per row passes 2^31 on large banks.
+  const device uint8_t* wrow =
+      (const device uint8_t*)w + size_t(row) * size_t(in_vec_size_w);
+  const device T* srow = scales + size_t(row) * size_t(in_vec_size_g);
+  const device T* brow = biases + size_t(row) * size_t(in_vec_size_g);
 
   const device T* xv[vecs_per_tg];
   for (int v = 0; v < vecs_per_tg; v++) {
-    xv[v] = x + min(vec0 + v, M - 1) * in_vec_size;
+    xv[v] = x + size_t(min(vec0 + v, M - 1)) * size_t(in_vec_size);
   }
 
   U result[vecs_per_tg] = {0};
@@ -1072,7 +1390,8 @@ METAL_FUNC void qmv_wide_impl(
   if (k_lane == 0 && out_row < out_vec_size) {
     for (int v = 0; v < vecs_per_tg; v++) {
       if (vec0 + v < M) {
-        y[(vec0 + v) * out_vec_size + out_row] = static_cast<T>(result[v]);
+        y[size_t(vec0 + v) * size_t(out_vec_size) + size_t(out_row)] =
+            static_cast<T>(result[v]);
       }
     }
   }
@@ -1488,7 +1807,7 @@ METAL_FUNC void adjust_matrix_offsets(
     scales += idx.y;
     biases += idx.z;
   }
-  y += tid.z * output_stride;
+  y += size_t(tid.z) * size_t(output_stride);
 }
 
 template <typename T>
@@ -1542,7 +1861,7 @@ METAL_FUNC void adjust_matrix_offsets(
     scales += idx.y;
     biases += idx.z;
   }
-  y += tid.z * output_stride;
+  y += size_t(tid.z) * size_t(output_stride);
 }
 
 template <typename T, int group_size, int bits, int D, bool batched>
@@ -1643,6 +1962,81 @@ template <
         tid);
   }
   qmv_fast_impl<T, group_size, bits>(
+      w,
+      scales,
+      biases,
+      x,
+      y,
+      in_vec_size,
+      out_vec_size,
+      tid,
+      simd_gid,
+      simd_lid);
+}
+
+// Lesto row-exact: nv (2..8) row-contiguous input vectors, one 2-D weight.
+// rps (results per simdgroup, 4 as in qmv_fast) sets only how many output
+// columns a simdgroup owns, so the grid has 4 / rps times the threadgroups;
+// each output's reduction (lane blocks, qdot, simd_sum) is the same at every
+// rps, hence bit-identical to one-vector qmv_fast (lab row lrx1). load_once
+// (4-bit only) loads and unpacks each weight halfword once for all nv vectors
+// in the full blocks (qdot4_rows_load_once), the same values (lab row lrx2).
+template <
+    typename T,
+    int group_size,
+    int bits,
+    int nv,
+    int rps = 4,
+    bool load_once = false,
+    int lo_variant = 0>
+[[kernel]] void affine_qmv_fast_rows(
+    const device uint32_t* w [[buffer(0)]],
+    const device T* scales [[buffer(1)]],
+    const device T* biases [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    const constant int& in_vec_size [[buffer(5)]],
+    const constant int& out_vec_size [[buffer(6)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  qmv_fast_rows_impl<T, group_size, bits, nv, rps, load_once, lo_variant>(
+      w,
+      scales,
+      biases,
+      x,
+      y,
+      in_vec_size,
+      out_vec_size,
+      tid,
+      simd_gid,
+      simd_lid);
+}
+
+// Lesto row-exact: qmv (any K, out_vec_size >= 8) for nv (2..8) vectors; rps
+// as for affine_qmv_fast_rows (the last tile moved back keeps every output's
+// reduction, as in qmv_impl); load_once as for affine_qmv_fast_rows (the
+// qdot_safe tail stays per vector).
+template <
+    typename T,
+    int group_size,
+    int bits,
+    int nv,
+    int rps = 4,
+    bool load_once = false,
+    int lo_variant = 0>
+[[kernel]] void affine_qmv_rows(
+    const device uint32_t* w [[buffer(0)]],
+    const device T* scales [[buffer(1)]],
+    const device T* biases [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    const constant int& in_vec_size [[buffer(5)]],
+    const constant int& out_vec_size [[buffer(6)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  qmv_rows_impl<T, group_size, bits, nv, rps, load_once, lo_variant>(
       w,
       scales,
       biases,

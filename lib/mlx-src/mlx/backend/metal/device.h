@@ -253,6 +253,10 @@ MLX_API CommandEncoder& get_command_encoder(Stream s);
 // Lesto's addition. While on for the calling thread (MLX encodes on the thread that calls eval), needs_commit() ignores
 // the byte limit, so the ops limit alone commits.
 MLX_API void set_commit_on_ops_limit_only(bool on);
+// Lesto's addition (lab row 182iv). While above 0 for the calling thread, needs_commit() uses this per-buffer limit in place
+// of the device's max_mb_per_buffer, in the same unit (buffer_sizes_ sums data_size(), elements, compared after >> 20, so Mi
+// elements, not MB); 0 restores the device's.
+MLX_API void set_commit_max_mb(int mb);
 // Lesto's addition. Command buffers committed so far by this process.
 MLX_API uint64_t command_buffers_committed();
 // Lesto's addition (lab row 153w). While on for the calling thread (MLX builds an op's graph node on the thread that calls

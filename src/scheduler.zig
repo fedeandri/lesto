@@ -1164,10 +1164,12 @@ pub const Scheduler = struct {
         }
         // Each switch resolved once, here, before the inference thread reads it.
         {
-            const kd = deferredClearEnabled();
+            // kd and km are the parsed variables (unset, 0, 1 or other), not effective states: whether they take effect
+            // depends on the model whose turn ends (a drafting MoE model turns them on when unset).
+            const kd = deferredClearEnv();
             const kv = prefix_cache_mod.budgetTrimNoCopyEnabled();
-            const km = deferredCommitEnabled();
-            if (kd or kv or km) log.info("[turn-tail-switches] switches kd={d} kv={d} km={d}\n", .{ @intFromBool(kd), @intFromBool(kv), @intFromBool(km) });
+            const km = deferredCommitEnv();
+            if (kd != .unset or kv or km != .unset) log.info("[turn-tail-switches] switches kd={s} kv={d} km={s}\n", .{ envText(kd), @intFromBool(kv), envText(km) });
         }
         self.* = .{
             .allocator = allocator,
@@ -3118,7 +3120,7 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         }
     } else if (drafter_dir.len > 0) {
         const d = try sch.allocator.create(DrafterModel);
-        d.* = drafter_mod.loadDrafter(sch.io, sch.allocator, mlx.gpuStream(), drafter_dir) catch |err| {
+        d.* = drafter_mod.loadDrafter(sch.io, sch.allocator, mlx.gpuStream(), drafter_dir, xfm_ptr.config.isMoe()) catch |err| {
             sch.allocator.destroy(d);
             log.err("Failed to load drafter at {s}: {s}\n", .{ drafter_dir, @errorName(err) });
             return err;
@@ -3136,29 +3138,26 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         };
         drafter_ptr = d;
 
-        // Auto-detect block_size unless the user pinned it explicitly.
+        // Auto-detect block_size unless the user pinned it explicitly (2 on the MoE target, lab row c20rel).
+        sch.drafter_block_size = drafter_mod.resolveBlockSize(params.config, params.draft_block_size, params.draft_block_size_explicit);
         if (!params.draft_block_size_explicit) {
-            const auto_bs = drafter_mod.recommendedBlockSize(params.config);
-            sch.drafter_block_size = auto_bs;
             log.info(
                 "Drafter ready (block_size={d}, auto-detected for {s}/{d}-layer{s}).\n",
                 .{
-                    auto_bs,
+                    sch.drafter_block_size,
                     params.config.model_type,
                     params.config.num_hidden_layers,
                     if (params.config.isMoe()) ",moe" else "",
                 },
             );
         } else {
-            log.info("Drafter ready (block_size={d}, user override).\n", .{params.draft_block_size});
+            log.info("Drafter ready (block_size={d}, user override).\n", .{sch.drafter_block_size});
         }
 
         if (params.config.isMoe()) {
-            log.warn(
-                "Drafter loaded but target is MoE ({s}); per-request " ++
-                    "enable_drafter defaults to OFF - drafter+MoE regresses " ++
-                    "at single-stream batch=1 (verify forward expert-routing " ++
-                    "penalty). Pass enable_drafter:true per request to opt-in.\n",
+            log.info(
+                "Drafter loaded on the MoE target ({s}): requests draft by default (not with logprobs, " ++
+                    "a grammar or penalties); a request opts out with \"enable_drafter\": false.\n",
                 .{params.config.model_type},
             );
         }
@@ -4013,7 +4012,7 @@ fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // A finished slot's commit waits until its `complete()` queues it for cleanup. Land
     // every owed commit before this batch's restore lookups, so a follow-up turn finds the entry an
     // inline commit would have left, even from a client that sends it before the socket closes.
-    if (n_prefill > 0 and deferredCommitEnabled()) deferredCommitLandOwed(sch);
+    if (landOwedBeforePrefill(n_prefill, sch.deferred_commit_owed)) deferredCommitLandOwed(sch);
 
     if (sch.budget_revise_sw) |sw| {
         if (sw.read() > BUDGET_REVISE_WINDOW_NS) sch.budget_revise_sw = null;
@@ -4682,8 +4681,9 @@ fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
     // drain, in the same order, after `complete()` has queued the slot: its KV is alive until
     // `deinit`, and the client's EOF no longer waits on the copy. A latched failure keeps the
     // inline path (its commit declines there).
-    const commit_deferred = deferredCommitEnabled() and latched == null;
+    const commit_deferred = deferredCommitOn(modelDraftsOnMoe(slot.model)) and latched == null;
     if (commit_deferred) {
+        if (modelDraftsOnMoe(slot.model)) logDeferredDefaultOnce(1, slot.model);
         if (!slot.deferred_commit_commit_owed) {
             sch.deferred_commit_next_seq += 1;
             slot.deferred_commit_seq = sch.deferred_commit_next_seq;
@@ -4732,7 +4732,8 @@ fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
     // Owed instead, and run by `deferredClearService` once this pass has
     // dropped its slots, so `complete()`'s wait for the pass (and the client's EOF) no
     // longer includes it. Still one clear per turn.
-    if (deferredClearEnabled()) sch.deferred_clear_clear.owe() else _ = mlx.mlx_clear_cache();
+    if (modelDraftsOnMoe(slot.model)) logDeferredDefaultOnce(0, slot.model);
+    if (deferredClearOn(modelDraftsOnMoe(slot.model))) sch.deferred_clear_clear.owe() else _ = mlx.mlx_clear_cache();
 }
 
 /// An owed end-of-turn clear. Several finishes before the next service run one clear.
@@ -4815,28 +4816,74 @@ fn deferredCommitLandOwed(sch: *Scheduler) void {
     }
 }
 
-var deferred_clear_env: ?bool = null;
-var deferred_commit_env: ?bool = null;
+var deferred_clear_env: ?drafter_mod.EnvValue = null;
+var deferred_commit_env: ?drafter_mod.EnvValue = null;
 
-fn envIsOne(name: [*:0]const u8) bool {
-    const raw = std.c.getenv(name) orelse return false;
-    return std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1");
-}
-
-/// `MLX_SERVE_DEFERRED_TURN_CLEAR=1` moves the end-of-turn clear off `complete()`'s wait. Off: inline, as before.
-pub fn deferredClearEnabled() bool {
+/// The parsed value of the deferred end-of-turn clear's variable, read once (the startup resolves it before the inference
+/// thread runs).
+fn deferredClearEnv() drafter_mod.EnvValue {
     if (deferred_clear_env) |v| return v;
-    const v = envIsOne("MLX_SERVE_DEFERRED_TURN_CLEAR");
+    const v = drafter_mod.parseEnv(std.c.getenv("MLX_SERVE_DEFERRED_TURN_CLEAR"));
     deferred_clear_env = v;
     return v;
 }
 
-/// `MLX_SERVE_DEFERRED_CACHE_COMMIT=1` moves a finished slot's hot-cache commit to the cleanup drain. Off: inline, as before.
-pub fn deferredCommitEnabled() bool {
+/// The parsed value of the deferred hot-cache commit's variable, read once.
+fn deferredCommitEnv() drafter_mod.EnvValue {
     if (deferred_commit_env) |v| return v;
-    const v = envIsOne("MLX_SERVE_DEFERRED_CACHE_COMMIT");
+    const v = drafter_mod.parseEnv(std.c.getenv("MLX_SERVE_DEFERRED_CACHE_COMMIT"));
     deferred_commit_env = v;
     return v;
+}
+
+/// A parsed variable as the startup line prints it: unset, 0, 1 or other.
+fn envText(e: drafter_mod.EnvValue) []const u8 {
+    return switch (e) {
+        .unset => "unset",
+        .off => "0",
+        .on => "1",
+        .other => "other",
+    };
+}
+
+/// Whether a model has a drafter loaded on the MoE target, the case the deferred switches default on for.
+fn modelDraftsOnMoe(lm: *const LoadedModel) bool {
+    const cfg = lm.config orelse return false;
+    return lm.drafter != null and cfg.isMoe();
+}
+
+/// The end-of-turn clear moves off `complete()`'s wait for a model that drafts on the MoE target, unless
+/// MLX_SERVE_DEFERRED_TURN_CLEAR=0 (any value other than 1 is off); any other model keeps the inline clear unless it is 1.
+fn deferredClearOn(model_drafts_on_moe: bool) bool {
+    return drafter_mod.switchOn(deferredClearEnv(), model_drafts_on_moe);
+}
+
+/// A finished slot's hot-cache commit moves to the cleanup drain on the same rule, with MLX_SERVE_DEFERRED_CACHE_COMMIT.
+fn deferredCommitOn(model_drafts_on_moe: bool) bool {
+    return drafter_mod.switchOn(deferredCommitEnv(), model_drafts_on_moe);
+}
+
+/// One `[turn-tail-switches]` line the first time a deferred switch is on for a model by the drafter default (the
+/// variable unset). A bounded set of model addresses per switch; a ninth model logs nothing, the line is informational.
+var deferred_default_logged = [2][8]usize{ @splat(0), @splat(0) };
+fn logDeferredDefaultOnce(which: usize, lm: *const LoadedModel) void {
+    const env = if (which == 0) deferredClearEnv() else deferredCommitEnv();
+    if (env != .unset) return;
+    const addr = @intFromPtr(lm);
+    for (&deferred_default_logged[which]) |*e| {
+        if (e.* == addr) return;
+        if (e.* == 0) {
+            e.* = addr;
+            log.info("[turn-tail-switches] deferred {s} on (drafter default)\n", .{if (which == 0) "clear" else "commit"});
+            return;
+        }
+    }
+}
+
+/// The prefill drain lands every commit an earlier finished turn owes, whatever models this batch holds: a commit is
+/// owed only when that turn deferred it.
+fn landOwedBeforePrefill(n_prefill: usize, owed: usize) bool {
+    return n_prefill > 0 and owed > 0;
 }
 
 /// Scale the measured M5/block-16 break-even to the effective number of
@@ -7708,7 +7755,7 @@ test "deferred-clear every finish either clears or owes the clear, and the clear
     // No early exit: every finish reaches its last statement, so every turn owes (or runs) its clear.
     try testing.expect(std.mem.indexOf(u8, body, "return;") == null);
     try testing.expect(std.mem.indexOf(u8, body, "return ") == null);
-    try testing.expect(std.mem.endsWith(u8, body, "if (deferredClearEnabled()) sch.deferred_clear_clear.owe() else _ = mlx.mlx_clear_cache();"));
+    try testing.expect(std.mem.endsWith(u8, body, "if (deferredClearOn(modelDraftsOnMoe(slot.model))) sch.deferred_clear_clear.owe() else _ = mlx.mlx_clear_cache();"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "mlx.mlx_clear_cache()"));
     // `complete()` (the conn thread's wait) never clears.
     const cs = std.mem.indexOf(u8, source, "    pub fn complete(self: *Scheduler, slot: *Slot) void {") orelse return error.MissingComplete;
@@ -7741,7 +7788,7 @@ test "deferred-clear the owed clear runs only where no pass holds a slot, so com
 test "deferred-commit finishSlot defers the commit with its checkout release and disk flush, and keeps the terminator in place" {
     const source = @embedFile("scheduler.zig");
     const body = try sourceFnBody(source, "finishSlot");
-    const decide = std.mem.indexOf(u8, body, "const commit_deferred = deferredCommitEnabled() and latched == null;") orelse return error.MissingDecision;
+    const decide = std.mem.indexOf(u8, body, "const commit_deferred = deferredCommitOn(modelDraftsOnMoe(slot.model)) and latched == null;") orelse return error.MissingDecision;
     const inline_arm = std.mem.indexOfPos(u8, body, decide, "} else {\n        commitSlotIfApplicable(sch, slot);") orelse return error.MissingInlineCommit;
     const release = std.mem.indexOfPos(u8, body, inline_arm, "hc.releaseCheckout(@intFromPtr(slot), reason);") orelse return error.MissingRelease;
     const terminator = std.mem.indexOf(u8, body, "publishSlotTerminator(slot, reason, latched);") orelse return error.MissingTerminator;
@@ -7770,7 +7817,7 @@ test "deferred-commit the cleanup drain runs an owed commit before deinit, in fi
 test "deferred-commit owed commits land before a batch's restore lookups" {
     const source = @embedFile("scheduler.zig");
     const pass = try sourceFnBody(source, "chatPass");
-    const land = std.mem.indexOf(u8, pass, "if (n_prefill > 0 and deferredCommitEnabled()) deferredCommitLandOwed(sch);") orelse return error.MissingLand;
+    const land = std.mem.indexOf(u8, pass, "if (landOwedBeforePrefill(n_prefill, sch.deferred_commit_owed)) deferredCommitLandOwed(sch);") orelse return error.MissingLand;
     const admitted = std.mem.indexOf(u8, pass, "prefillAdmitted(sch, slot)") orelse return error.MissingPrefill;
     const revise = std.mem.indexOf(u8, pass, "reviseHotCacheBudgets(sch, true)") orelse return error.MissingRevise;
     try testing.expect(land < revise and land < admitted);
@@ -7786,8 +7833,82 @@ test "deferred-commit owed commits land before a batch's restore lookups" {
     try testing.expect(std.mem.indexOf(u8, fs, "slot.deferred_commit_seq = sch.deferred_commit_next_seq;") != null);
 }
 
-test "deferred-clear and deferred-commit switches read 1 as on and anything else as off" {
-    try testing.expect(!envIsOne("MLX_SERVE_NO_SUCH_SWITCH_TEST"));
-    if (std.c.getenv("MLX_SERVE_DEFERRED_TURN_CLEAR") == null) try testing.expect(!deferredClearEnabled());
-    if (std.c.getenv("MLX_SERVE_DEFERRED_CACHE_COMMIT") == null) try testing.expect(!deferredCommitEnabled());
+test "deferred-clear and deferred-commit switches stay off for a model with no drafter on the MoE target" {
+    // each switch is checked on its own; the test is skipped only when neither can be
+    var checked: usize = 0;
+    if (std.c.getenv("MLX_SERVE_DEFERRED_TURN_CLEAR") == null) {
+        try testing.expect(!deferredClearOn(false));
+        checked += 1;
+    } else std.debug.print("skipped: MLX_SERVE_DEFERRED_TURN_CLEAR set\n", .{});
+    if (std.c.getenv("MLX_SERVE_DEFERRED_CACHE_COMMIT") == null) {
+        try testing.expect(!deferredCommitOn(false));
+        checked += 1;
+    } else std.debug.print("skipped: MLX_SERVE_DEFERRED_CACHE_COMMIT set\n", .{});
+    if (checked == 0) return error.SkipZigTest;
+}
+
+test "drafter-defaults: deferred switches follow the turn's model" {
+    // each switch is checked on its own; the test is skipped only when neither can be
+    var checked: usize = 0;
+    if (std.c.getenv("MLX_SERVE_DEFERRED_TURN_CLEAR") == null) {
+        try testing.expect(deferredClearOn(true));
+        try testing.expect(!deferredClearOn(false));
+        checked += 1;
+    } else std.debug.print("skipped: MLX_SERVE_DEFERRED_TURN_CLEAR set\n", .{});
+    if (std.c.getenv("MLX_SERVE_DEFERRED_CACHE_COMMIT") == null) {
+        try testing.expect(deferredCommitOn(true));
+        try testing.expect(!deferredCommitOn(false));
+        checked += 1;
+    } else std.debug.print("skipped: MLX_SERVE_DEFERRED_CACHE_COMMIT set\n", .{});
+    if (checked == 0) return error.SkipZigTest;
+}
+
+test "drafter-defaults: a model counts as drafting on the MoE target only with both" {
+    var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 4, 0, null);
+    defer reg.deinit();
+    var moe_cfg = model_mod.ModelConfig{};
+    moe_cfg.num_experts = 8;
+    var dense_cfg = model_mod.ModelConfig{};
+    const with_drafter_moe = try reg.registerStub("a", "/m/a", 64);
+    const plain_moe = try reg.registerStub("b", "/m/b", 64);
+    const dense_with_drafter = try reg.registerStub("c", "/m/c", 64);
+    defer for ([_]*LoadedModel{ with_drafter_moe, plain_moe, dense_with_drafter }) |e| {
+        e.config = null;
+        e.drafter = null;
+    };
+    var drafter_stub: DrafterModel = undefined; // only compared with null
+    with_drafter_moe.config = &moe_cfg;
+    with_drafter_moe.drafter = &drafter_stub;
+    plain_moe.config = &moe_cfg;
+    plain_moe.drafter = null;
+    dense_with_drafter.config = &dense_cfg;
+    dense_with_drafter.drafter = &drafter_stub;
+    try testing.expect(modelDraftsOnMoe(with_drafter_moe));
+    try testing.expect(!modelDraftsOnMoe(plain_moe));
+    try testing.expect(!modelDraftsOnMoe(dense_with_drafter));
+    // a model with no config yet (a stub still loading) never counts
+    with_drafter_moe.config = null;
+    try testing.expect(!modelDraftsOnMoe(with_drafter_moe));
+}
+
+test "drafter-defaults: the turn end reads the finished slot's model" {
+    const body = try sourceFnBody(@embedFile("scheduler.zig"), "finishSlot");
+    // the commit decision and the clear both read the finishing slot's own model, never a scheduler-wide one
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\n    const commit_deferred = deferredCommitOn(modelDraftsOnMoe(slot.model)) and latched == null;\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\n    if (deferredClearOn(modelDraftsOnMoe(slot.model))) sch.deferred_clear_clear.owe() else _ = mlx.mlx_clear_cache();"));
+    try testing.expect(std.mem.indexOf(u8, body, "current_model") == null);
+    try testing.expect(std.mem.indexOf(u8, body, "deferredClearOn(true") == null and std.mem.indexOf(u8, body, "deferredCommitOn(true") == null);
+    try testing.expect(std.mem.indexOf(u8, body, "deferredClearOn(false") == null and std.mem.indexOf(u8, body, "deferredCommitOn(false") == null);
+}
+
+test "drafter-defaults: an owed commit lands before a plain model's prefill" {
+    // the drain's decision takes no model and no switch: any owed commit lands before any batch's restore lookups
+    try testing.expect(landOwedBeforePrefill(1, 1));
+    try testing.expect(landOwedBeforePrefill(3, 2));
+    try testing.expect(!landOwedBeforePrefill(0, 1));
+    try testing.expect(!landOwedBeforePrefill(1, 0));
+    const pass = try sourceFnBody(@embedFile("scheduler.zig"), "chatPass");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, pass, "\n    if (landOwedBeforePrefill(n_prefill, sch.deferred_commit_owed)) deferredCommitLandOwed(sch);\n"));
+    try testing.expect(std.mem.indexOf(u8, pass, "deferredCommit" ++ "On(") == null);
+    try testing.expect(std.mem.indexOf(u8, pass, "modelDrafts" ++ "OnMoe(") == null);
 }

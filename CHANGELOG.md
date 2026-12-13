@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.30.1
+
+- On macOS 14, a drafting request on the 26B-A4B model no longer fails (HTTP 500) at its first check: the kernel behind `MLX_SERVE_DOWNRED_ROWS_SPLIT` used a lambda in its Metal source, which macOS 14's run-time Metal compiler refuses. The kernel computes the same bits without it. A new unit test (`metal lambda guard`) fails on a lambda in any Metal source Lesto compiles at run time, outside the files that only run on M5 neural accelerators.
+- The startup line `[decode-lanes] on` is printed only for the Gemma drafter at block sizes 1 to 3, the requests the lanes serve; with DFlash loaded it is no longer printed. The unit suite passes again (the drafter wiring test refused the old line).
+
+## 0.30.0
+
+- With a drafter on the 26B-A4B model, a request drafts at block size 2 by default (one draft a round, was 3); `--draft-block-size <n>` still sets another.
+- The exact check runs with fewer and faster kernels by default for a drafting request on that model, each turned off with `<name>=0` and each giving the bits of the path it replaces: `MLX_SERVE_VERIFY_ATTN_ROWS` (all rows' attention in one call), `MLX_SERVE_VERIFY_ROUTER_ROWS` (all rows routed in one call), `MLX_SERVE_VERIFY_QMV_ROWS` (the projections of 2 or 3 rows in one multi-row kernel) and `MLX_SERVE_GATEUP_ROWS_SWAP` (a faster expert grid).
+- Three more kernels for the check's 2- and 3-row blocks are on by default, each turned off with `<name>=0` and each giving the bits of the kernel it replaces: `MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED` (the attention's first pass computes both query heads of a pair from one read of the cache), `MLX_SERVE_GATEUP_ROWS_UNION` (an expert two rows picked is read once for both) and `MLX_SERVE_DOWNRED_ROWS_SPLIT` (the expert down projection spreads a row's experts over more of the GPU). They act only inside the check.
+- Because `MLX_SERVE_VERIFY_QMV_ROWS` is on, `MLX_SERVE_DECODE_LANES` no longer serves by default: a drafting request decodes its single rows on MLX's own one-row kernel, as a request without the drafter does. `MLX_SERVE_VERIFY_QMV_ROWS=0` brings the lanes back.
+- `MLX_SERVE_DRAFTER_LOOP_GUARD_PER_TOKEN`, on by default for a drafter on that model (`=0` turns it off): a drafting round stops a repetition loop at the token where token-by-token decode would stop it.
+- The drafter's acceptance gate waits 10 verify rounds before it can stop drafting at block size 2, and 5 at larger blocks (`SPEC_GATE_WARMUP` from 1 to 64 overrides it).
+- Prompt lookup decoding (PLD) is off by default (was on); `--pld` or a request's `"enable_pld": true` turns it on. With no drafter loaded, only 122 of 210 of its replies on general text were identical to plain decoding; the cause is under investigation. Requests the drafter serves never use PLD and are unchanged.
+- `MLX_SERVE_HEAD_WIDE_ROWS` is on by default under `MLX_SERVE_HEAD_SHORTLIST=1` (`=0` restores `qmv`); the head shortlist itself stays off by default.
+- `lesto --version` names the commit: the prebuilt binary's version word is `0.30.0-<first 8 hex of the release commit>`, so a benchmark can name the release it compares with. `scripts/build-macos14.sh` refuses a tree with uncommitted changes, and it and `scripts/package-macos14.sh` check the binary prints exactly that version. The engine source is identical to the measured f2e5ee0f (`git diff f2e5ee0f -- src/` is empty); only the build and package scripts and these notes changed after it.
+
+## 0.29.0
+
+- With a drafter on the 26B-A4B model, no drafted token is flipped by rounding any more: the check computes each drafted row exactly as decoding one token at a time would. Four switches do this and are on by default for a drafter on that model, each turned off with `<name>=0`: `MLX_SERVE_VERIFY_ROW_QMM`, `MLX_SERVE_VERIFY_ROW_MOE`, `MLX_SERVE_VERIFY_ROW_ATTN`, `MLX_SERVE_VERIFY_ROW_HEAD`. On 150 of 150 test turns a drafting request's reply equals its own token-by-token decode.
+- `MLX_SERVE_DECODE_LANES`, on by default for a drafting request on that model (`=0` turns it off): its single-row decode runs on the check's own kernel, so the check needs no per-row replay and drafting is about 9% faster (9.21% [8.93, 9.81] in the lab's paired run). Requests that do not draft keep the previous kernel and its speed.
+- Because of that switch, a drafted reply can be worded differently from the same request without the drafter: it changed 133 of 210 replies on general text. Blind readers comparing the two found no loss of meaning; that read ran with `MLX_SERVE_HEAD_SHORTLIST=1`.
+- `MLX_SERVE_VERIFY_ROUTER_SPLITK=1` (off by default) runs a 2- to 7-row router on a split-K tile. The row-exact check above never reaches it.
+- `MLX_SERVE_HEAD_WIDE_ROWS=1` (off by default) runs the 2-bit head shortlist's 1 to 3 rows on one kernel, so a 3-row check reads it once. It changes rounding and is being measured.
+
+## 0.28.0
+
+- With a Gemma 4 assistant drafter loaded on the 26B-A4B model, `lesto serve --drafter <dir>` alone now drafts every request. A request opts out with `"enable_drafter": false`. Requests that ask for logprobs, a grammar or a penalty still never draft. A model without a drafter, and every dense model, behave as before.
+- The block size on that model is 3 (it was 4), the drafter's measured best there. `--draft-block-size` still overrides it.
+- Seven switches are now on by default for a drafter on that model, and each turns off with `<name>=0`: `MLX_SERVE_DRAFTER_FUSED_SEAMS`, `MLX_SERVE_VERIFY_SEAMS`, `MLX_SERVE_DEFERRED_TURN_CLEAR`, `MLX_SERVE_DEFERRED_CACHE_COMMIT`, `MLX_SERVE_DRAFTER_LAYERS_4BIT`, `MLX_SERVE_DRAFTER_HEAD_4BIT`, `MLX_SERVE_DRAFTER_NO_SNAPSHOT`. Any value other than `0` or `1` still means off. Without a drafter, or on another model, each stays off unless set to `1`.
+- The n-gram prompt gate no longer switches drafting off on the MoE model (novel prompts score near zero there, so it would have turned drafting off for most of them). The dense-model gate is unchanged.
+- The startup line `[turn-tail-switches]` now prints the value of `MLX_SERVE_DEFERRED_TURN_CLEAR` and `MLX_SERVE_DEFERRED_CACHE_COMMIT` (`unset`, `0`, `1` or `other`), and one line names each deferred switch the first time it engages by default for a model.
+- The benchmark has a drafter row and its plain Lesto rows run with `--no-drafter`: an engine can name a drafter from the config's `drafters` map, filled in as `{drafter}`.
+- `MLX_SERVE_DRAFTER_NO_SNAPSHOT`: a drafter round the rollback can serve takes no cache snapshot. A round that the rollback cannot serve still takes one, so the switch never makes a request fail; `MLX_SERVE_DRAFTER_NO_SNAPSHOT=0` turns it off.
+- The benchmark's prompt is now a reading task over Chapter I of Charles Darwin's *On the Origin of Species* (public domain), and its method version is 2, so its runs are not compared with earlier ones.
+- `MLX_SERVE_TOPK_SCHEDULE`: with a drafter it changes more replies; use it only for measurements.
+- Replies with these defaults are byte-identical to the earlier build with the seven switches set to `1` and block size 3, on 360 of 360 test turns, none of which failed.
+
 ## 0.27.1
 
 - Every switch, log tag and identifier has a descriptive name; earlier entries use the new names. Replies are unchanged. A local `lesto tune` table written by 0.27.0 is refused (the kernel's source hash changed) until `lesto tune` runs again.

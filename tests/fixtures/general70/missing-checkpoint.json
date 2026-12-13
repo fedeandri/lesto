@@ -1,0 +1,355 @@
+{
+ "_comment": "A copy of scripts/bench-config.json whose checkpoint and drafter folders do not exist: a run against it must stop with exit 2 and a message naming the missing checkpoint folder. Regenerate it from the config when the config changes.",
+ "checkpoints": {
+  "standard": "/nonexistent/lesto-bench-fixture/standard-checkpoint",
+  "lesto": "/nonexistent/lesto-bench-fixture/lesto-checkpoint"
+ },
+ "drafters": {
+  "standard": "/nonexistent/lesto-bench-fixture/standard-drafter"
+ },
+ "engines": {
+  "lesto": {
+   "command": "{lesto} serve --model {model} --no-drafter --host 127.0.0.1 --port {port}",
+   "version": "{lesto} --version"
+  },
+  "lesto-drafter": {
+   "command": "{lesto} serve --model {model} --drafter {drafter} --host 127.0.0.1 --port {port}",
+   "version": "{lesto} --version",
+   "drafter": "standard"
+  },
+  "lesto-again": {
+   "command": "{lesto} serve --model {model} --no-drafter --host 127.0.0.1 --port {port}",
+   "version": "{lesto} --version"
+  },
+  "lesto-previous": {
+   "command": "{previous} serve --model {model} --no-drafter --host 127.0.0.1 --port {port}",
+   "version": "{previous} --version"
+  },
+  "lesto-ref": {
+   "command": "{lesto} serve --model {model} --no-drafter --no-pld --host 127.0.0.1 --port {port}",
+   "version": "{lesto} --version",
+   "env": {
+    "MLX_SERVE_LATIN_HEAD_OFF": "1"
+   },
+   "log_must": [
+    "[args] drafter: <none>"
+   ]
+  },
+  "lesto-plain": {
+   "command": "{lesto} serve --model {model} --no-drafter --no-pld --host 127.0.0.1 --port {port}",
+   "version": "{lesto} --version",
+   "log_must": [
+    "[args] drafter: <none>"
+   ]
+  },
+  "lesto-plain-pld": {
+   "command": "{lesto} serve --model {model} --no-drafter --host 127.0.0.1 --port {port}",
+   "version": "{lesto} --version",
+   "log_must": [
+    "[args] drafter: <none>",
+    "PLD speculative decoding: ENABLED (draft_len=5, key_len=3; default for new requests)"
+   ]
+  },
+  "lesto-opt-shortlist": {
+   "command": "{lesto} serve --model {model} --drafter {drafter} --host 127.0.0.1 --port {port}",
+   "version": "{lesto} --version",
+   "drafter": "standard",
+   "env": {
+    "MLX_SERVE_HEAD_SHORTLIST": "1"
+   },
+   "log_must": [
+    "[head-wide-rows] the 2-bit shortlist scan's 1 to 3 rows take MLX's qmv_wide, decode and verify alike (MLX_SERVE_HEAD_WIDE_ROWS=0 restores qmv)"
+   ]
+  },
+  "lesto-opt-topk": {
+   "command": "{lesto} serve --model {model} --drafter {drafter} --host 127.0.0.1 --port {port}",
+   "version": "{lesto} --version",
+   "drafter": "standard",
+   "env": {
+    "MLX_SERVE_TOPK_SCHEDULE": "8:16:6"
+   },
+   "log_must": [
+    "[topk-schedule] 8 experts for the prompt and the first 16 reply tokens, then 6 (MLX_SERVE_TOPK_SCHEDULE)"
+   ]
+  },
+  "lesto-opt-lanes": {
+   "command": "{lesto} serve --model {model} --drafter {drafter} --host 127.0.0.1 --port {port}",
+   "version": "{lesto} --version",
+   "drafter": "standard",
+   "env": {
+    "MLX_SERVE_DECODE_LANES": "1",
+    "MLX_SERVE_VERIFY_QMV_ROWS": "0"
+   }
+  },
+  "mlx-lm": {
+   "command": "mlx_lm.server --model {model} --host 127.0.0.1 --port {port}",
+   "version": "python3 -c \"import mlx_lm; print('mlx-lm', mlx_lm.__version__)\""
+  },
+  "mlx-vlm": {
+   "command": "python3 -m mlx_vlm.server --model {model} --host 127.0.0.1 --port {port}",
+   "version": "python3 -c \"import mlx_vlm; print('mlx-vlm', mlx_vlm.__version__)\""
+  },
+  "mlx-serve": {
+   "command": "mlx-serve serve --model {model} --host 127.0.0.1 --port {port}",
+   "version": "mlx-serve --version"
+  },
+  "vllm-mlx": {
+   "command": "vllm-mlx serve {model} --host 127.0.0.1 --port {port}",
+   "version": "python3 -c \"import vllm_mlx; print('vllm-mlx', vllm_mlx.__version__)\""
+  },
+  "omlx": {
+   "command": "omlx serve --model-dir {model_dir} --host 127.0.0.1 --port {port}",
+   "version": "omlx --version"
+  }
+ },
+ "modes": {
+  "release": {
+   "compare_to": "lesto",
+   "noise_pair": [
+    "lesto",
+    "lesto-again"
+   ],
+   "cold": [
+    [
+     "lesto",
+     "standard"
+    ],
+    [
+     "lesto-previous",
+     "standard"
+    ],
+    [
+     "lesto-again",
+     "standard"
+    ],
+    [
+     "lesto",
+     "lesto"
+    ],
+    [
+     "lesto-drafter",
+     "lesto"
+    ]
+   ],
+   "warm": [
+    [
+     "lesto",
+     "standard"
+    ],
+    [
+     "lesto-previous",
+     "standard"
+    ],
+    [
+     "lesto",
+     "lesto"
+    ],
+    [
+     "lesto-drafter",
+     "lesto"
+    ]
+   ]
+  },
+  "field": {
+   "compare_to": "lesto",
+   "noise_pair": [
+    "lesto",
+    "lesto-again"
+   ],
+   "cold": [
+    [
+     "lesto",
+     "standard"
+    ],
+    [
+     "mlx-lm",
+     "standard"
+    ],
+    [
+     "mlx-vlm",
+     "standard"
+    ],
+    [
+     "mlx-serve",
+     "standard"
+    ],
+    [
+     "vllm-mlx",
+     "standard"
+    ],
+    [
+     "omlx",
+     "standard"
+    ],
+    [
+     "lesto-again",
+     "standard"
+    ]
+   ],
+   "warm": [
+    [
+     "lesto",
+     "standard"
+    ],
+    [
+     "mlx-lm",
+     "standard"
+    ],
+    [
+     "mlx-vlm",
+     "standard"
+    ],
+    [
+     "mlx-serve",
+     "standard"
+    ],
+    [
+     "vllm-mlx",
+     "standard"
+    ],
+    [
+     "omlx",
+     "standard"
+    ]
+   ]
+  },
+  "general-release": {
+   "standard": [
+    {
+     "name": "S0",
+     "engine": "lesto-ref",
+     "checkpoint": "standard"
+    },
+    {
+     "name": "S1",
+     "engine": "lesto-drafter",
+     "checkpoint": "standard"
+    },
+    {
+     "name": "S0-again",
+     "engine": "lesto-ref",
+     "checkpoint": "standard"
+    }
+   ],
+   "lesto": [
+    {
+     "name": "L0ref",
+     "engine": "lesto-ref",
+     "checkpoint": "lesto"
+    },
+    {
+     "name": "L0",
+     "engine": "lesto-plain",
+     "checkpoint": "lesto"
+    },
+    {
+     "name": "L1",
+     "engine": "lesto-drafter",
+     "checkpoint": "lesto"
+    }
+   ]
+  },
+  "general-pld": {
+   "standard": [
+    {
+     "name": "S0",
+     "engine": "lesto-ref",
+     "checkpoint": "standard"
+    },
+    {
+     "name": "S0-pld",
+     "engine": "lesto-plain-pld",
+     "checkpoint": "standard"
+    }
+   ],
+   "lesto": [
+    {
+     "name": "L0ref",
+     "engine": "lesto-ref",
+     "checkpoint": "lesto"
+    },
+    {
+     "name": "L0-pld",
+     "engine": "lesto-plain-pld",
+     "checkpoint": "lesto"
+    }
+   ]
+  },
+  "general-optin": {
+   "shortlist": [
+    {
+     "name": "L0ref",
+     "engine": "lesto-ref",
+     "checkpoint": "lesto"
+    },
+    {
+     "name": "opt-{optin}",
+     "engine": "lesto-opt-shortlist",
+     "checkpoint": "lesto"
+    }
+   ],
+   "topk": [
+    {
+     "name": "L0ref",
+     "engine": "lesto-ref",
+     "checkpoint": "lesto"
+    },
+    {
+     "name": "opt-{optin}",
+     "engine": "lesto-opt-topk",
+     "checkpoint": "lesto"
+    }
+   ],
+   "lanes": [
+    {
+     "name": "L0ref",
+     "engine": "lesto-ref",
+     "checkpoint": "lesto"
+    },
+    {
+     "name": "opt-{optin}",
+     "engine": "lesto-opt-lanes",
+     "checkpoint": "lesto"
+    }
+   ],
+   "topk-standard": [
+    {
+     "name": "S0",
+     "engine": "lesto-ref",
+     "checkpoint": "standard"
+    },
+    {
+     "name": "opt-{optin}",
+     "engine": "lesto-opt-topk",
+     "checkpoint": "standard"
+    }
+   ],
+   "lanes-standard": [
+    {
+     "name": "S0",
+     "engine": "lesto-ref",
+     "checkpoint": "standard"
+    },
+    {
+     "name": "opt-{optin}",
+     "engine": "lesto-opt-lanes",
+     "checkpoint": "standard"
+    }
+   ]
+  },
+  "general-field": {
+   "field": [
+    {
+     "name": "S0",
+     "engine": "lesto-ref",
+     "checkpoint": "standard"
+    },
+    {
+     "name": "{engine}",
+     "engine": "{engine}",
+     "checkpoint": "standard"
+    }
+   ]
+  }
+ }
+}
