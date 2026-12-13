@@ -15,13 +15,13 @@ On an M4 Pro, one user at a time, Lesto 0.21.1 decoded Gemma 4 26B-A4B 22 to 30%
 
 Gemma 4 26B-A4B, `mlx-community`'s standard 4-bit checkpoint unless the row says otherwise. Each engine ran with its default flags, one at a time, serving one user at a time: 15 cold requests per prompt size for a 200-token reply. M4 Pro, 20 GPU cores, 64 GB, macOS 26.7.2, with the plain Lesto rows run with `--no-drafter`. The two tables use different prompts, so compare rows only within a table.
 
-Lesto 0.28.0, a reading task over Chapter I of Charles Darwin's *On the Origin of Species* (bench method 2):
+Lesto 0.30.1, a reading task over Chapter I of Charles Darwin's *On the Origin of Species* (bench method 2):
 
 | Engine | Decode tok/s, 1k / 8k | First text s, 1k / 8k | 200-token reply s, 1k / 8k | First text on later turns s, 1k / 8k |
 |---|---:|---:|---:|---:|
-| Lesto 0.28.0, standard 4-bit checkpoint | 88.0 / 80.4 | 1.22 / 7.87 | 3.49 / 10.43 | 0.18 / 0.22 |
-| Lesto 0.28.0, the checkpoint below | 93.1 / 86.0 | 1.22 / 7.95 | 3.36 / 10.27 | 0.18 / 0.22 |
-| Lesto 0.28.0, the checkpoint below + standard drafter | 103.3 / 88.4 | 1.23 / 7.94 | 3.16 / 10.16 | 0.18 / 0.22 |
+| Lesto 0.30.1, standard 4-bit checkpoint | 88.5 / 81.8 | 1.22 / 7.95 | 3.47 / 10.39 | 0.18 / 0.22 |
+| Lesto 0.30.1, the checkpoint below | 93.6 / 86.6 | 1.22 / 7.88 | 3.35 / 10.17 | 0.18 / 0.22 |
+| Lesto 0.30.1, the checkpoint below + standard drafter | 109.3 / 97.3 | 1.22 / 7.89 | 3.04 / 9.92 | 0.18 / 0.22 |
 
 On the standard checkpoint the 8k decode speed depends on the reply's text: replies fall into a group near 76 tok/s and one near 81.5, on 0.28.0 and 0.27.1 alike, so that one 8k number moves by about 5% between launches of the same binary. The 1k numbers and the checkpoint below at 8k are stable. The drafter's gain varied between the benchmark's rounds.
 
