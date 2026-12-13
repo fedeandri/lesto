@@ -4,7 +4,7 @@ It is a personal experiment, shared as it is. I built it to learn how inference 
 
 Lesto starts from [mlx-serve](https://github.com/ddalcu/mlx-serve) by David Dalcu, a much broader project. I removed every other model family, media type and platform, then tuned what was left for Gemma 4 text. If you need images, other models or a maintained product, use mlx-serve or [mlx-lm](https://github.com/ml-explore/mlx-lm).
 
-On an M4 Pro, one user at a time, Lesto 0.27.1 decoded Gemma 4 26B-A4B 22 to 31% faster than five other Mac engines at a 1k-token prompt, and 30 to 61% faster at 8k (measured with the earlier benchmark prompt).
+On an M4 Pro, one user at a time, Lesto 0.30.1 decoded Gemma 4 26B-A4B 12.7 to 34.5% faster than five other Mac engines at a 1k-token prompt, and 19.6 to 60.4% faster at 8k, all on the same standard 4-bit checkpoint.
 
 - Runs offline, with no Python and no account, behind an HTTP API for chat, tool calls, JSON schemas and reasoning.
 - Apple silicon Macs, M1 or later; tested on M3 Pro and M4 Pro. Download a binary for macOS 14 or later, or build from source.
@@ -13,33 +13,24 @@ On an M4 Pro, one user at a time, Lesto 0.27.1 decoded Gemma 4 26B-A4B 22 to 31%
 
 ## Speed
 
-Gemma 4 26B-A4B, `mlx-community`'s standard 4-bit checkpoint unless the row says otherwise. Each engine ran with its default flags, one at a time, serving one user at a time: 15 cold requests per prompt size for a 200-token reply. M4 Pro, 20 GPU cores, 64 GB, macOS 26.7.2, with the plain Lesto rows run with `--no-drafter`. The two tables use different prompts, so compare rows only within a table.
-
-Lesto 0.30.1, a reading task over Chapter I of Charles Darwin's *On the Origin of Species* (bench method 2):
+Gemma 4 26B-A4B, `mlx-community`'s standard 4-bit checkpoint unless the row says otherwise. Each engine ran with its default flags, one at a time, serving one user at a time: 15 cold requests per prompt size for a 200-token reply. M4 Pro, 20 GPU cores, 64 GB, macOS 26.7.2, with the plain Lesto rows run with `--no-drafter`. The prompt is a reading task over Chapter I of Charles Darwin's *On the Origin of Species* (bench method 2). The other engines were measured on 2026-12-13 at their latest releases of that day; Lesto's rows come from its 0.30.1 release run of the same day, on the same machine, macOS and method:
 
 | Engine | Decode tok/s, 1k / 8k | First text s, 1k / 8k | 200-token reply s, 1k / 8k | First text on later turns s, 1k / 8k |
 |---|---:|---:|---:|---:|
-| Lesto 0.30.1, standard 4-bit checkpoint | 88.5 / 81.8 | 1.22 / 7.95 | 3.47 / 10.39 | 0.18 / 0.22 |
-| Lesto 0.30.1, the checkpoint below | 93.6 / 86.6 | 1.22 / 7.88 | 3.35 / 10.17 | 0.18 / 0.22 |
 | Lesto 0.30.1, the checkpoint below + standard drafter | 109.3 / 97.3 | 1.22 / 7.89 | 3.04 / 9.92 | 0.18 / 0.22 |
+| Lesto 0.30.1, the checkpoint below | 93.6 / 86.6 | 1.22 / 7.88 | 3.35 / 10.17 | 0.18 / 0.22 |
+| Lesto 0.30.1 | 88.5 / 81.8 | 1.22 / 7.95 | 3.47 / 10.39 | 0.18 / 0.22 |
+| mlx-serve 26.12.3 | 78.5 / 68.4 | 1.30 / 8.48 | 3.84 / 11.34 | 0.19 / 0.25 |
+| oMLX 0.8.5 | 70.0 / 51.6 | 1.51 / 9.51 | 4.36 / 13.37 | 0.39 / 0.65 |
+| vllm-mlx 0.6.0 | 68.4 / 51.3 | 1.35 / 9.36 | 4.26 / 13.25 | 1.48 / 9.71 |
+| mlx-vlm 0.8.4 | 68.2 / 51.0 | 1.35 / 9.36 | 4.27 / 13.26 | 1.48 / 9.72 |
+| mlx-lm 0.32.2 | 65.8 / 58.0 | 1.38 / 9.70 | 4.40 / 13.15 | 0.23 / 0.29 |
 
 On the standard checkpoint the 8k decode speed depends on the reply's text: replies fall into a group near 76 tok/s and one near 81.5, on 0.28.0 and 0.27.1 alike, so that one 8k number moves by about 5% between launches of the same binary. The 1k numbers and the checkpoint below at 8k are stable. The drafter's gain varied between the benchmark's rounds.
 
-Lesto 0.27.1 and five other engines, the earlier prompt: the other engines measured on 2026-11-06 at their latest releases of that day, Lesto 0.27.1 on 2026-11-23 on the same machine and macOS with the same method:
+On the same standard checkpoint, Lesto's lead is in decoding. It read a long prompt a little faster than mlx-serve: at 8k, Lesto showed first text 0.53 seconds sooner, and a whole 200-token reply took Lesto about 8% less time there. Several users at once were not measured.
 
-| Engine | Decode tok/s, 1k / 8k | First text s, 1k / 8k | 200-token reply s, 1k / 8k | First text on later turns s, 1k / 8k |
-|---|---:|---:|---:|---:|
-| Lesto 0.27.1, the checkpoint below | 93.0 / 85.6 | 1.28 / 8.89 | 3.42 / 11.21 | 0.18 / 0.23 |
-| Lesto 0.27.1 | 88.0 / 81.3 | 1.28 / 8.87 | 3.54 / 11.32 | 0.18 / 0.23 |
-| mlx-serve 26.11.2 | 71.9 / 51.7 | 1.37 / 9.37 | 4.13 / 13.22 | 0.19 / 0.26 |
-| oMLX 0.7.4.dev1 | 69.1 / 50.4 | 1.57 / 10.51 | 4.45 / 14.46 | 0.36 / 0.53 |
-| vllm-mlx 0.6.0 | 68.7 / 51.1 | 1.40 / 10.40 | 4.29 / 14.29 | 1.52 / 10.89 |
-| mlx-vlm 0.7.12 | 68.4 / 50.7 | 1.40 / 10.43 | 4.31 / 14.35 | 1.53 / 10.90 |
-| mlx-lm 0.32.2 | 67.3 / 62.6 | 1.44 / 10.90 | 4.39 / 14.10 | 0.23 / 0.28 |
-
-In that comparison Lesto's lead is in decoding. It read a long prompt a little faster than mlx-serve: at 8k, Lesto showed first text 0.5 seconds sooner, and a whole 200-token reply took Lesto about 14% less time there. Several users at once were not measured.
-
-On 2026-11-06 a second launch of the whole benchmark agreed with the first, and the gap between Lesto and each engine held in each of the 3 rounds, on both this standard checkpoint and the one below without its Latin-script head, which the other engines do not use. Lesto 0.27.1's rows come from its release run, which measured it against 0.21.1 in 3 rounds: decoding was level (93.0 against 93.1 tok/s at 1k on the checkpoint below), first text at 8k came about 7% sooner in every round, and 0.21.1 decoded as fast as in its own release run of 2026-11-13 (93.1 tok/s), so the days compare. To run it yourself: [docs/benchmark.md](docs/benchmark.md).
+A second launch of the whole benchmark the same day agreed with the first: at 1k Lesto decoded at least 5% faster than each other engine in each of the 3 rounds of both launches, and Lesto against itself differed by 0.0% in each launch. To run it yourself: [docs/benchmark.md](docs/benchmark.md).
 
 ### General benchmark (bench method 3)
 
