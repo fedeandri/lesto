@@ -80,9 +80,9 @@ echo "[1/5] --pld with non-default draft/key lengths"
 if boot --pld --pld-draft-len 8 --pld-key-len 4; then
     grep -q "PLD speculative decoding: ENABLED" "$LOG"
     check "--pld enables PLD in headless mode" "$([ $? -eq 0 ] && echo 1 || echo 0)"
-    grep -q "draft_len=8" "$LOG"
+    grep -qE "draft_len=8," "$LOG"
     check "--pld-draft-len 8 reaches the request defaults" "$([ $? -eq 0 ] && echo 1 || echo 0)"
-    grep -q "key_len=4" "$LOG"
+    grep -qE "key_len=4[;)]" "$LOG"
     check "--pld-key-len 4 reaches the request defaults" "$([ $? -eq 0 ] && echo 1 || echo 0)"
 else
     check "boot with --pld" 0

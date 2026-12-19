@@ -4,7 +4,7 @@ It is a personal experiment, shared as it is. I built it to learn how inference 
 
 Lesto starts from [mlx-serve](https://github.com/ddalcu/mlx-serve) by David Dalcu, a much broader project. I removed every other model family, media type and platform, then tuned what was left for Gemma 4 text. If you need images, other models or a maintained product, use mlx-serve or [mlx-lm](https://github.com/ml-explore/mlx-lm).
 
-On an M4 Pro, one user at a time, Lesto 0.30.1 decoded Gemma 4 26B-A4B 12.7 to 34.5% faster than five other Mac engines at a 1k-token prompt, and 19.6 to 60.4% faster at 8k, all on the same standard 4-bit checkpoint.
+On an M4 Pro, one user at a time, Lesto 0.30.2 decoded Gemma 4 26B-A4B 12.7 to 34.5% faster than five other Mac engines at a 1k-token prompt, and 19.6 to 60.4% faster at 8k, all on the same standard 4-bit checkpoint.
 
 - Runs offline, with no Python and no account, behind an HTTP API for chat, tool calls, JSON schemas and reasoning.
 - Apple silicon Macs, M1 or later; tested on M3 Pro and M4 Pro. Download a binary for macOS 14 or later, or build from source.
@@ -13,13 +13,13 @@ On an M4 Pro, one user at a time, Lesto 0.30.1 decoded Gemma 4 26B-A4B 12.7 to 3
 
 ## Speed
 
-Gemma 4 26B-A4B, `mlx-community`'s standard 4-bit checkpoint unless the row says otherwise. Each engine ran with its default flags, one at a time, serving one user at a time: 15 cold requests per prompt size for a 200-token reply. M4 Pro, 20 GPU cores, 64 GB, macOS 26.7.2, with the plain Lesto rows run with `--no-drafter`. The prompt is a reading task over Chapter I of Charles Darwin's *On the Origin of Species* (bench method 2). The other engines were measured on 2026-12-13 at their latest releases of that day; Lesto's rows come from its 0.30.1 release run of the same day, on the same machine, macOS and method:
+Gemma 4 26B-A4B, `mlx-community`'s standard 4-bit checkpoint unless the row says otherwise. Each engine ran with its default flags, one at a time, serving one user at a time: 15 cold requests per prompt size for a 200-token reply. M4 Pro, 20 GPU cores, 64 GB, macOS 26.7.2, with the plain Lesto rows run with `--no-drafter`. The prompt is a reading task over Chapter I of Charles Darwin's *On the Origin of Species* (bench method 2). The other engines were measured on 2026-12-13 at their latest releases of that day; Lesto's rows come from its 0.30.2 release run of 2026-12-15, on the same machine, macOS and method:
 
 | Engine | Decode tok/s, 1k / 8k | First text s, 1k / 8k | 200-token reply s, 1k / 8k | First text on later turns s, 1k / 8k |
 |---|---:|---:|---:|---:|
-| Lesto 0.30.1, the checkpoint below + standard drafter | 109.3 / 97.3 | 1.22 / 7.89 | 3.04 / 9.92 | 0.18 / 0.22 |
-| Lesto 0.30.1, the checkpoint below | 93.6 / 86.6 | 1.22 / 7.88 | 3.35 / 10.17 | 0.18 / 0.22 |
-| Lesto 0.30.1 | 88.5 / 81.8 | 1.22 / 7.95 | 3.47 / 10.39 | 0.18 / 0.22 |
+| Lesto 0.30.2, the checkpoint below + standard drafter | 116.3 / 99.0 | 1.22 / 7.96 | 2.93 / 9.94 | 0.18 / 0.22 |
+| Lesto 0.30.2, the checkpoint below | 93.6 / 86.5 | 1.22 / 7.93 | 3.35 / 10.23 | 0.18 / 0.22 |
+| Lesto 0.30.2 | 88.5 / 81.8 | 1.22 / 8.01 | 3.47 / 10.44 | 0.18 / 0.22 |
 | mlx-serve 26.12.3 | 78.5 / 68.4 | 1.30 / 8.48 | 3.84 / 11.34 | 0.19 / 0.25 |
 | oMLX 0.8.5 | 70.0 / 51.6 | 1.51 / 9.51 | 4.36 / 13.37 | 0.39 / 0.65 |
 | vllm-mlx 0.6.0 | 68.4 / 51.3 | 1.35 / 9.36 | 4.26 / 13.25 | 1.48 / 9.71 |
@@ -28,7 +28,7 @@ Gemma 4 26B-A4B, `mlx-community`'s standard 4-bit checkpoint unless the row says
 
 On the standard checkpoint the 8k decode speed depends on the reply's text: replies fall into a group near 76 tok/s and one near 81.5, on 0.28.0 and 0.27.1 alike, so that one 8k number moves by about 5% between launches of the same binary. The 1k numbers and the checkpoint below at 8k are stable. The drafter's gain varied between the benchmark's rounds.
 
-On the same standard checkpoint, Lesto's lead is in decoding. It read a long prompt a little faster than mlx-serve: at 8k, Lesto showed first text 0.53 seconds sooner, and a whole 200-token reply took Lesto about 8% less time there. Several users at once were not measured.
+On the same standard checkpoint, Lesto's lead is in decoding. It read a long prompt a little faster than mlx-serve: at 8k, Lesto showed first text 0.47 seconds sooner, and a whole 200-token reply took Lesto about 8% less time there. Several users at once were not measured.
 
 A second launch of the whole benchmark the same day agreed with the first: at 1k Lesto decoded at least 5% faster than each other engine in each of the 3 rounds of both launches, and Lesto against itself differed by 0.0% in each launch. To run it yourself: [docs/benchmark.md](docs/benchmark.md).
 
@@ -61,7 +61,7 @@ lesto serve --model <lesto checkpoint dir> --drafter <drafter dir>
 
 Peak memory, on the checkpoint below with every flag at its default: about 27.7 GB with the drafter at a 16k prompt, against 26.6 GB without it.
 
-With a drafter loaded on that model, every request drafts by default, at block size 2 (one draft a round; `--draft-block-size <n>` sets another), and these switches are on, each turned off with `<name>=0`:
+With a drafter loaded on that model, every request drafts by default, at block size 3 (two drafts a round; `--draft-block-size <n>` sets another), and these switches are on, each turned off with `<name>=0`:
 
 - `MLX_SERVE_DRAFTER_FUSED_SEAMS`
 - `MLX_SERVE_VERIFY_SEAMS`
@@ -81,13 +81,12 @@ A request opts out with `"enable_drafter": false`. A request that asks for logpr
 
 Prompt lookup decoding (PLD, drafting from n-gram matches in the prompt and the reply) is off by default from 0.30.0; `--pld` turns it on, and a request can ask with `"enable_pld": true`. With no drafter loaded, replies with PLD on were found not identical to plain decoding on general text (122 of 210 identical), and the cause is under investigation, so it stays opt-in until a fix makes them identical. A request the drafter serves never uses PLD, so drafting requests are unaffected.
 
-If a drafting request's per-draft acceptance rate falls below 0.50, Lesto stops drafting for the rest of that request after a warm-up of 10 verify rounds at block size 2 and 5 at larger blocks (`SPEC_GATE_WARMUP` from 1 to 64 overrides it).
+At two or more drafts a round (block size 3 and up) Lesto keeps drafting for the whole request: on this model that is faster overall with identical replies. At block size 2, if a request's per-draft acceptance rate falls below 0.50 after a warm-up of 10 verify rounds, Lesto stops drafting for the rest of it (`SPEC_GATE_WARMUP` from 1 to 64 overrides the warm-up). `MLX_SERVE_DRAFTER_NO_GATE=0` keeps that check at every block size (warm-up 5 above block size 2), and `=1` turns it off at every block size.
 
-Three more switches are off by default and speed Lesto up further when you accept their cost:
+Two more switches are off by default and speed Lesto up further when you accept their cost:
 
 - `MLX_SERVE_HEAD_SHORTLIST=1` changes some replies. Its 2-bit scan runs on MLX's `qmv_wide` kernel by default, with or without a drafter (`MLX_SERVE_HEAD_WIDE_ROWS=0` restores `qmv`).
 - `MLX_SERVE_TOPK_SCHEDULE=<k1>:<n>:<k2>` (for example `8:16:6`) routes fewer experts per token after the first n reply tokens and changes some replies. With a drafter it changes more replies; use it only for measurements.
-- `MLX_SERVE_DRAFTER_NO_GATE=1` drafts where drafting loses.
 
 ## The checkpoint
 

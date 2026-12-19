@@ -7,16 +7,19 @@ import io
 import json
 import shlex
 import os
+import re
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+HOT_CACHE_2GB = "Hot prefix cache: ENABLED (capacity=32, mem-cap=2048.0 MB)"  # the line Lesto logs at its 2 GB default (src/server.zig)
 spec = importlib.util.spec_from_file_location("bench", ROOT / "scripts" / "bench.py")
 bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench)
@@ -54,6 +57,13 @@ def make_set(path, blocks=2, per_block=2):
     return rows
 
 
+def assert_env_is(case, env, expected):
+    """env equals expected, compared so that a failure prints key names and the expected keys' values only: an environment
+    can hold the shell's secrets, and a test's failure message must never print them."""
+    case.assertEqual(sorted(env), sorted(expected), "the environment's variable names differ")
+    case.assertEqual({k: env[k] for k in expected}, expected)
+
+
 class Setup(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -70,7 +80,7 @@ class Setup(unittest.TestCase):
         """An engine whose fake server records its requests in its own file, so a test can tell the cells apart."""
         record = self.dir / f"rec-{name}.jsonl"
         spec = {"command": f"{sys.executable} {FAKE} --port {{port}} --record {record} --general --reply-tokens 30 {flags}",
-                "version": f"{sys.executable} -c \"print('fake 1.0')\""}
+                "version": f"{sys.executable} -c \"print('fake 1.0.0')\"", "version_prefix": "fake "}
         spec.update(extra)
         self.engines[name] = spec
         return record
@@ -216,7 +226,7 @@ class RunTests(Setup):
         record = self.engine("e0", "--tokens-per-event 4")
         port = free_port()
         conv = self.convs[0]
-        with bench.Server("e0", self.engines["e0"]["command"].replace("{port}", str(port)), port, self.dir / "s.log") as server:
+        with bench.Server("e0", bench.fill_argv(self.engines["e0"]["command"], {"port": port}), port, self.dir / "s.log") as server:
             records = bench.serve_conversation(port, server.model, conv, 1024)
         self.assertEqual([r["turn"] for r in records], [1, 2, 3])
         self.assertTrue(all(r["events"] == 8 and r["completion_tokens"] == 30 for r in records))  # role-only, empty-content and usage chunks do not count
@@ -340,7 +350,7 @@ class RunTests(Setup):
         self.assertRegex(meta["run_id"], r"^release-standard-\d{8}T\d{4}Z$")
         cell = meta["cells"][0]
         self.assertEqual({k: cell[k] for k in ("name", "engine", "checkpoint", "env")}, {"name": "S0", "engine": "e0", "checkpoint": "standard", "env": {}})
-        self.assertEqual((cell["engine_version"], cell["dropped"], cell["swap_flag"], cell["complete"]), ("fake 1.0", None, False, True))
+        self.assertEqual((cell["engine_version"], cell["dropped"], cell["swap_flag"], cell["complete"]), ("fake 1.0.0", None, False, True))
         self.assertIn("{port}", cell["flags"])
         self.assertRegex(cell["engine_version_read_utc"], r"^\d{4}-\d\d-\d\dT")
         self.assertEqual(len(meta["checkpoints"]["standard"]["fingerprint"]), 64)
@@ -442,11 +452,12 @@ class GuardTests(Setup):
         path.write_text("".join(line + "\n" for line in lines))
         return f"/bin/cat {shlex.quote(str(path))}"
 
-    def lesto_engine(self, name, flags="", version_lines=None):
+    def lesto_engine(self, name, flags="", version_lines=None, cache_line=HOT_CACHE_2GB):
         env_file = self.dir / f"env-{name}.json"
+        cache = f"--log-line {shlex.quote(cache_line)} " if cache_line else ""
         self.engines[name] = {"command": f"{{lesto}} {FAKE} --port {{port}} --record {self.dir / ('rec-' + name + '.jsonl')} --general --reply-tokens 30 "
-                                         f"--env-file {env_file} {flags}", "env": {"MLX_SERVE_LATIN_HEAD_OFF": "1"},
-                              "version": self.version_command(self.VERSION_OUT if version_lines is None else version_lines)}
+                                         f"--env-file {env_file} {cache}{flags}", "env": {"MLX_SERVE_LATIN_HEAD_OFF": "1"},
+                              "version": self.version_command(self.VERSION_OUT if version_lines is None else version_lines), "version_prefix": "lesto "}
         return env_file
 
     def test_the_version_line_is_read_by_its_prefix_after_a_mem_line(self):
@@ -462,6 +473,19 @@ class GuardTests(Setup):
         self.assertEqual(rc, 0, out)
         self.assertEqual(json.loads((run / "meta.json").read_text())["lesto_sha"], "c074bb80")
 
+    def go_counting_starts(self, config, *argv, out="run", on_start=None):
+        """go() with every server start recorded by cell name; on_start(name) runs before each start. Returns (rc, out, run, starts)."""
+        real_enter, starts = bench.Server.__enter__, []
+
+        def enter(server):
+            starts.append(server.name)
+            if on_start:
+                on_start(server.name)
+            return real_enter(server)
+        with mock.patch.object(bench.Server, "__enter__", enter):
+            rc, text, run = self.go(config, *argv, out=out)
+        return rc, text, run, starts
+
     def test_a_missing_or_sha_less_version_line_refuses_the_run(self):
         cases = (("[mem] MLX buffer-pool cap 1024 MB (was 0 MB)", "mlx-c 0123456789abcdef0123456789abcdef01234567"),  # no version line
                  ("[mem] MLX buffer-pool cap 1024 MB (was 0 MB)", "lesto 0.29.0 (base mlx-serve 26.10.3)",  # a version line with no sha;
@@ -469,21 +493,274 @@ class GuardTests(Setup):
                  ("lesto 0.29.0-c074bb80 (base mlx-serve 26.10.3)", "lesto 0.29.0-d5821e63 (base mlx-serve 26.10.3)"))  # two version lines
         for i, lines in enumerate(cases):
             self.lesto_engine(f"e{i}", version_lines=lines)
-            rc, out, run = self.go(self.release(("S0", f"e{i}")), "--lesto", sys.executable, out=f"run{i}")
+            rc, out, run, starts = self.go_counting_starts(self.release(("S0", f"e{i}")), "--lesto", sys.executable, out=f"run{i}")
             self.assertEqual(rc, 2, out)
             self.assertIn("refused: ", out)
-            self.assertFalse((self.dir / f"rec-e{i}.jsonl").exists())  # no server started
+            self.assertEqual(starts, [])  # no server started
             self.assertIn("refused", json.loads((run / "meta.json").read_text()))
 
-    def test_lesto_version_line_reads_only_the_version_word(self):
-        self.assertEqual(bench.lesto_version_line("[mem] x\nlesto 0.29.0-c074bb80 (base mlx-serve 26.10.3)\nmlx 1\n"),
-                         ("lesto 0.29.0-c074bb80 (base mlx-serve 26.10.3)", "c074bb80"))
-        self.assertEqual(bench.lesto_version_line("lesto 0.30.0-0123456789abcdef0123456789abcdef01234567 (base mlx-serve 26.10.3)")[1],
-                         "0123456789abcdef0123456789abcdef01234567")
-        self.assertEqual(bench.lesto_version_line("lesto 0.29.0-20261213-c074bb80 (base mlx-serve 26.10.3)")[1], "c074bb80")  # a date in the word is not the sha
-        for bad in ("lesto 20261213.1.0 (base mlx-serve 26.10.3)", "lesto 0.29.0-c074bb80x (base mlx-serve 26.10.3)", "lesto 0.29.0 (base mlx-serve 26.10.3) c074bb80", "  lesto 0.29.0-c074bb80 (base mlx-serve 26.10.3)", "mlx-c c074bb80", ""):
-            with self.assertRaises(bench.CouldNotMeasure, msg=bad):
-                bench.lesto_version_line(bad)
+    def test_every_lesto_engine_names_its_commit(self):
+        self.lesto_engine("e0")
+        self.lesto_engine("e1", version_lines=("lesto 0.29.0-d5821e63 (base mlx-serve 26.10.3)",))
+        rc, out, run, starts = self.go_counting_starts(self.release(("S0", "e0"), ("S1", "e1")), "--lesto", sys.executable)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(starts, ["S0", "S1", "S1", "S0", "S0"])  # the record sees every start (blocks in ABBA order, then the extra start), so an empty one below means none
+        meta = json.loads((run / "meta.json").read_text())
+        self.assertEqual(meta["lesto_versions"], {"e0": {"version": "lesto 0.29.0-c074bb80 (base mlx-serve 26.10.3)", "sha": "c074bb80"},
+                                                  "e1": {"version": "lesto 0.29.0-d5821e63 (base mlx-serve 26.10.3)", "sha": "d5821e63"}})
+        self.assertEqual(meta["lesto_sha"], "c074bb80")
+        self.assertEqual(meta["dropped"], {})
+        self.lesto_engine("e2", version_lines=("lesto 0.29.0 (base mlx-serve 26.10.3)",))  # the second Lesto engine names no commit
+        rc, out, run, starts = self.go_counting_starts(self.release(("S0", "e0"), ("S1", "e2")), "--lesto", sys.executable, out="run-e2")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("refused: e2: the version '0.29.0' carries no commit sha", out)
+        self.assertEqual(starts, [])
+
+    def test_a_cell_whose_build_changed_since_the_job_read_it_is_dropped(self):
+        for i, swapped in enumerate((("lesto 0.29.0-d5821e63 (base mlx-serve 26.10.3)",), ("lesto 0.29.0 (base mlx-serve 26.10.3)",))):
+            self.lesto_engine(f"a{i}")
+            self.lesto_engine(f"b{i}")
+            b_file = Path(shlex.split(self.engines[f"b{i}"]["version"])[1])
+
+            def swap(name, b_file=b_file, swapped=swapped):  # after the job's own read, before S1's first server
+                if name == "S0":
+                    b_file.write_text("".join(line + "\n" for line in swapped))
+            rc, out, run, starts = self.go_counting_starts(self.release(("S0", f"a{i}"), ("S1", f"b{i}")), "--lesto", sys.executable, out=f"run{i}", on_start=swap)
+            meta = json.loads((run / "meta.json").read_text())
+            self.assertEqual(list(meta["dropped"]), ["S1"], out)
+            self.assertNotIn("S1", starts)  # dropped before its server started
+            self.assertIn(("now reads 'lesto 0.29.0-d5821e63" if i == 0 else "carries no commit sha"), meta["dropped"]["S1"])
+            self.assertEqual(meta["lesto_versions"][f"b{i}"]["sha"], "c074bb80")  # the job's own read stays recorded
+
+    # Real version outputs of the six engines as installed on the rented M4, read read-only over ssh on 2026-12-13.
+    # mlx-serve: `~/engines-pub/mlx-serve-26.12.2/mlx-serve-macos-arm64/mlx-serve --version`, stdout as printed (the [mem] line
+    # came on stderr; MLX_SERVE_BOTH is both streams together).
+    MLX_SERVE_STDOUT = ("mlx-serve 26.12.2 (fast)", "mlx 0.33.0", "mlx-c a26f2d584a14", "nax off (requires M5-class GPU)",
+                        "ggml 1.1.1 (171527522)", "llama.cpp b12774", "gguf 3", "ds4 9139e2a")
+    MLX_SERVE_BOTH = ("[mem] MLX buffer-pool cap 4096 MB (was 62259 MB)",) + MLX_SERVE_STDOUT
+    # mlx-lm, mlx-vlm, vllm-mlx and oMLX: each venv's python run as `env -i <venv>/bin/python -I -c <PACKAGE_VERSION_CODE> <dist>`,
+    # stdout exactly (one line and its newline).
+    PACKAGE_STDOUT = {"mlx-lm": "0.32.2\n", "mlx-vlm": "0.8.4\n", "vllm-mlx": "0.6.0\n", "omlx": "0.8.5\n"}
+    # Lesto: `zig-out/bin/lesto --version` stdout of M4 builds made without -Dversion (the release tree at the 0.29.0 merge, and an
+    # older tagged tree, its first line), which name no commit; LESTO_NAMED is the line a -Dversion=<version>-<sha> build prints
+    # (src/version.zig writeReport), the shape the bench needs.
+    LESTO_UNNAMED = ("lesto 26.10.3-lesto (base mlx-serve 26.10.3)", "mlx 0.32.3", "mlx-c 2038db3ca670", "nax off (requires M5-class GPU)")
+    LESTO_TAGGED = ("lesto 0.21.0 (base mlx-serve 26.10.3)",)
+    LESTO_NAMED = ("lesto 0.30.0-70a19141 (base mlx-serve 26.10.3)", "mlx 0.32.3", "mlx-c 2038db3ca670", "nax off (requires M5-class GPU)")
+
+    def prefix_spec(self, lines, prefix="mlx-serve ", command="mlx-serve serve --model {model}"):
+        return {"command": command, "version": self.version_command(lines), "version_prefix": prefix}
+
+    def fake_python(self, stdout, rc=0):
+        """An absolute 'python' that records its arguments and environment and prints stdout, as the venv's python printed it."""
+        folder = self.dir / f"venv-{len(list(self.dir.glob('venv-*')))}"
+        folder.mkdir()
+        (folder / "out.txt").write_text(stdout)
+        script = folder / "python"
+        script.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {shlex.quote(str(folder / 'argv.txt'))}\n"
+                          f"/usr/bin/env > {shlex.quote(str(folder / 'env.txt'))}\n/bin/cat {shlex.quote(str(folder / 'out.txt'))}\nexit {rc}\n")
+        script.chmod(0o755)
+        return script
+
+    def package_spec(self, dist, python):
+        return {"command": "x serve --model {model}", "version_package": {"python": str(python), "dist": dist}}
+
+    def test_the_six_engines_real_outputs_are_read_by_their_rules(self):
+        for lines in (self.MLX_SERVE_STDOUT, self.MLX_SERVE_BOTH):
+            self.assertEqual(bench.read_engine_version(self.prefix_spec(lines), {}), ("mlx-serve 26.12.2 (fast)", None))
+        for dist, stdout in self.PACKAGE_STDOUT.items():
+            python = self.fake_python(stdout)
+            self.assertEqual(bench.read_engine_version(self.package_spec(dist, python), {}), (f"{dist} {stdout[:-1]}", None))
+            self.assertEqual((python.parent / "argv.txt").read_text().split("\n")[:-1], ["-I", "-c", bench.PACKAGE_VERSION_CODE, dist])
+            env = [line for line in (python.parent / "env.txt").read_text().split("\n") if line and not line.startswith(("__CF_USER_TEXT_ENCODING=", "PWD=", "SHLVL=", "_="))]
+            self.assertEqual(env, [])  # an empty environment: no PATH, no PYTHONPATH
+        named = self.prefix_spec(self.LESTO_NAMED, "lesto ", "{lesto} serve --model {model}")
+        self.assertEqual(bench.read_engine_version(named, {}), ("lesto 0.30.0-70a19141 (base mlx-serve 26.10.3)", "70a19141"))
+        previous = dict(named, command="{previous} serve --model {model}")
+        self.assertEqual(bench.read_engine_version(previous, {})[1], "70a19141")
+
+    def test_a_lesto_build_that_names_no_commit_is_refused_and_only_lesto_takes_a_sha(self):
+        for lines in (self.LESTO_UNNAMED, self.LESTO_TAGGED):
+            for command in ("{lesto} serve --model {model}", "{previous} serve --model {model}"):
+                with self.assertRaises(bench.CouldNotMeasure, msg=(lines[0], command)):
+                    bench.read_engine_version(self.prefix_spec(lines, "lesto ", command), {})
+        for word in ("0.29.0-C074BB80", "0.29.0-c074bb8x", "0.29.0-c07", "0.29.0-20261213-c074bb80", "0.29-c074bb80", "0.29.0c074bb80"):
+            with self.assertRaises(bench.CouldNotMeasure, msg=word):
+                bench.read_engine_version(self.prefix_spec((f"lesto {word} (base mlx-serve 26.10.3)",), "lesto ", "{lesto} serve"), {})
+        with self.assertRaises(bench.CouldNotMeasure, msg="a sha on another engine"):
+            bench.read_engine_version(self.prefix_spec(("mlx-serve 26.12.2-9139e2a (fast)",)), {})
+        with self.assertRaises(bench.CouldNotMeasure, msg="a sha in package metadata"):
+            bench.read_engine_version(self.package_spec("mlx-lm", self.fake_python("0.32.2-c074bb80\n")), {})
+
+    def test_the_release_word_is_three_or_four_numbers_and_nothing_else(self):
+        for word in ("26.12.2", "0.8.5", "1.2.3.4", "10.0.0"):
+            self.assertEqual(bench.read_engine_version(self.prefix_spec((f"mlx-serve {word} (fast)",)), {})[0], f"mlx-serve {word} (fast)")
+        for word in ("1.0", "1", "1.2.3.4.5", "0.8.5.dev1", "1.0rc1", "v1.2.3", "1..2.3", "1.2.3.", ".1.2.3", "1.2.3+local", "unknown", "", "(fast)"):
+            with self.assertRaises(bench.CouldNotMeasure, msg=word):
+                bench.read_engine_version(self.prefix_spec((f"mlx-serve {word} (fast)",)), {})
+        start = time.monotonic()
+        with self.assertRaises(bench.CouldNotMeasure):  # an anchored pattern with no ambiguous repeat: a long near-miss is refused at once
+            bench.release_and_sha("1." * 20000 + "x", False)
+        self.assertLess(time.monotonic() - start, 1.0)
+
+    def test_an_empty_or_unrecognised_version_output_is_refused(self):
+        cases = ((),  # empty output
+                 ("mlx 0.33.0", "mlx-c a26f2d584a14"),  # no line with the prefix
+                 ("  mlx-serve 26.12.2 (fast)",),  # not at column 0
+                 ("mlx-serve 26.12.2 (fast)", "mlx-serve 26.12.3 (fast)"))  # two version lines
+        for lines in cases:
+            with self.assertRaises(bench.CouldNotMeasure, msg=repr(lines)):
+                bench.read_engine_version(self.prefix_spec(lines), {})
+        failing = dict(self.prefix_spec(self.MLX_SERVE_STDOUT), version=f"{sys.executable} -c \"print('mlx-serve 26.12.2'); raise SystemExit(1)\"")
+        with self.assertRaises(bench.CouldNotMeasure, msg="non-zero exit"):
+            bench.read_engine_version(failing, {})
+        for stdout in ("", "\n", "unknown\n", "0.32.2 extra\n", "0.32.2", "0.32.2\n0.32.3\n"):
+            with self.assertRaises(bench.CouldNotMeasure, msg=repr(stdout)):
+                bench.read_engine_version(self.package_spec("mlx-lm", self.fake_python(stdout)), {})
+        with self.assertRaises(bench.CouldNotMeasure, msg="not installed: the python exits 1"):
+            bench.read_engine_version(self.package_spec("mlx-lm", self.fake_python("", rc=1)), {})
+        with self.assertRaises(bench.CouldNotMeasure, msg="no python"):
+            bench.read_engine_version(self.package_spec("mlx-lm", self.dir / "no-python"), {})
+
+    def test_package_metadata_is_read_in_the_venv_alone(self):
+        """A real venv: its own metadata is read, and a PYTHONPATH in the bench's environment never reaches the reading."""
+        venv = self.dir / "real venv's dir"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, timeout=120)
+        site = next(venv.glob("lib/python*/site-packages"))
+        stray = self.dir / "stray-site"
+
+        def dist(where, name, version):
+            info = where / f"{name.replace('-', '_')}-{version}.dist-info"
+            info.mkdir(parents=True)
+            (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+        dist(site, "fake-engine", "0.32.2")
+        dist(stray, "fake-engine", "9.9.9")
+        dist(stray, "only-stray", "1.2.3")
+        with mock.patch.dict(os.environ, {"PYTHONPATH": str(stray)}):
+            self.assertEqual(bench.read_engine_version(self.package_spec("fake-engine", venv / "bin" / "python"), {}), ("fake-engine 0.32.2", None))
+            with self.assertRaises(bench.CouldNotMeasure):
+                bench.read_engine_version(self.package_spec("only-stray", venv / "bin" / "python"), {})
+
+    def test_an_engine_without_exactly_one_version_rule_is_refused(self):
+        python = self.fake_python("0.32.2\n")
+        base = {"command": "x serve", "version": "/bin/echo x 1.0.0"}
+        lesto = {"command": "{lesto} serve", "version": self.version_command(self.LESTO_NAMED)}
+        for spec in (base, dict(base, version_prefix="x ", version_package={"python": str(python), "dist": "x"}),
+                     dict(base, version_package={"python": str(python)}), dict(base, version_prefix=""), dict(base, version_prefix="x"),
+                     dict(base, version_package={"python": "python3", "dist": "x"}),  # not an absolute path
+                     lesto, dict(lesto, version_prefix="lesto ", version_package={"python": str(python), "dist": "lesto"}),
+                     dict(lesto, version_package={"python": str(python), "dist": "lesto"})):
+            with self.assertRaises(bench.CouldNotMeasure, msg=repr(spec)):
+                bench.read_engine_version(spec, {})
+
+    def test_a_run_records_another_engines_version_by_its_rule(self):
+        self.engine("e0", version=self.version_command(self.MLX_SERVE_BOTH), version_prefix="mlx-serve ")
+        rc, out, run, starts = self.go_counting_starts(self.release(("S0", "e0")))
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(starts)
+        meta = json.loads((run / "meta.json").read_text())
+        self.assertEqual(meta["engines"]["e0"]["version"], "mlx-serve 26.12.2 (fast)")
+        self.assertEqual(meta["cells"][0]["engine_version"], "mlx-serve 26.12.2 (fast)")
+        self.assertEqual(meta["lesto_versions"], {})
+
+    def test_a_run_whose_engine_version_is_unrecognised_or_unruled_is_refused(self):
+        bad = {"version": self.version_command(("mlx-serve (fast)",)), "version_prefix": "mlx-serve "}
+        for i, extra in enumerate((bad, {"version_prefix": None})):
+            self.engine(f"e{i}", **extra)
+            if extra.get("version_prefix", "") is None:
+                del self.engines[f"e{i}"]["version_prefix"]  # the fixture's own rule removed: no rule at all
+            rc, out, run, starts = self.go_counting_starts(self.release(("S0", f"e{i}")), out=f"run{i}")
+            self.assertEqual(rc, 2, out)
+            self.assertIn(f"refused: e{i}: ", out)
+            self.assertEqual(starts, [])
+
+    def test_a_missing_engine_binary_is_refused_before_any_server_starts(self):
+        self.engine("e0")
+        self.engines["e1"] = dict(self.engines["e0"], command="/no/such/folder/engine --port {port}")
+        rc, out, run, starts = self.go_counting_starts(self.release(("S0", "e0"), ("S1", "e1")))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("refused: e1: '/no/such/folder/engine' is not an executable file", out)
+        self.assertEqual(starts, [])
+        self.lesto_engine("e2")
+        rc, out, run, starts = self.go_counting_starts(self.release(("S0", "e2")), "--lesto", str(self.dir / "no-lesto"), out="run-lesto")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("is not an executable file", out)
+        self.assertEqual(starts, [])
+
+    def test_paths_with_spaces_and_an_apostrophe_stay_one_argument(self):
+        folder = self.dir / "Federico's builds" / "lesto build"
+        folder.mkdir(parents=True)
+        vfile = folder / "version out.txt"
+        vfile.write_text("".join(line + "\n" for line in self.LESTO_NAMED))
+        lesto = folder / "lesto"
+        lesto.write_text(f"#!/bin/sh\nif [ \"$1\" = --version ]; then /bin/cat {shlex.quote(str(vfile))}; exit 0; fi\n"
+                         f"exec {shlex.quote(sys.executable)} {shlex.quote(str(FAKE))} \"$@\"\n")
+        lesto.chmod(0o755)
+        env_file = self.dir / "env-e0.json"
+        self.engines["e0"] = {"command": f"{{lesto}} --port {{port}} --record {self.dir / 'rec-e0.jsonl'} --general --reply-tokens 30 --env-file {env_file} "
+                                         f"--log-line {shlex.quote(HOT_CACHE_2GB)}",
+                              "env": {"MLX_SERVE_LATIN_HEAD_OFF": "1"}, "version": "{lesto} --version", "version_prefix": "lesto "}
+        rc, out, run, starts = self.go_counting_starts(self.release(("S0", "e0")), "--lesto", str(lesto))
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(starts)
+        self.assertEqual(json.loads((run / "meta.json").read_text())["lesto_sha"], "70a19141")
+
+    def test_a_lesto_cell_records_its_logged_prefix_cache_budget(self):
+        self.lesto_engine("e0")
+        self.lesto_engine("e1")
+        rc, out, run = self.go(self.release(("S0", "e0"), ("S1", "e1")), "--lesto", sys.executable)
+        self.assertEqual(rc, 0, out)
+        meta = json.loads((run / "meta.json").read_text())
+        budget = "capacity=32, mem-cap=2048.0 MB"
+        self.assertEqual(meta["prefix_cache"], {"S0": {"1": budget, "2": budget}, "S1": {"1": budget, "2": budget}})
+
+    def test_a_lesto_cell_whose_budget_differs_from_the_reference_is_dropped(self):
+        self.lesto_engine("e0")
+        self.lesto_engine("e1", cache_line="Hot prefix cache: ENABLED (capacity=32, mem-cap=1536.0 MB)")  # a clamped ask
+        rc, out, run = self.go(self.release(("S0", "e0"), ("S1", "e1")), "--lesto", sys.executable)
+        self.assertEqual(rc, 2, out)
+        meta = json.loads((run / "meta.json").read_text())
+        self.assertEqual(meta["dropped"], {"S1": "S1 block 1: prefix cache capacity=32, mem-cap=1536.0 MB, the reference cell S0 logged capacity=32, mem-cap=2048.0 MB"})
+        self.assertEqual({t["block"] for t in jsonl(run / "turns.jsonl") if t["cell"] == "S1"}, {1})  # dropped whole: no second round
+
+    def test_a_lesto_cell_with_no_ram_budget_line_is_dropped(self):
+        for i, line in enumerate((None, "Prefix cache: SSD ONLY (RAM retention disabled, disk cap=100.0 MB)", "  " + HOT_CACHE_2GB)):
+            self.lesto_engine("e0", cache_line=line)
+            rc, out, run = self.go(self.release(("S0", "e0")), "--lesto", sys.executable, out=f"run{i}")
+            self.assertEqual(rc, 2, (line, out))
+            self.assertIn("prefix cache", json.loads((run / "meta.json").read_text())["dropped"]["S0"], line)
+
+    def test_logged_cache_budget_reads_one_whole_line(self):
+        log = self.dir / "cache.log"
+        log.write_text(f"[args] x\n  > \"{HOT_CACHE_2GB}\"\n{HOT_CACHE_2GB}\n")
+        self.assertEqual(bench.logged_cache_budget(log, 0), "capacity=32, mem-cap=2048.0 MB")  # the indented preview does not count
+        log.write_text("Hot prefix cache: ENABLED (capacity=32, mem-cap=unlimited)\n")
+        self.assertEqual(bench.logged_cache_budget(log, 0), "capacity=32, mem-cap=unlimited")
+        for text in ("", f"{HOT_CACHE_2GB}\n{HOT_CACHE_2GB}\n", "Hot prefix cache: requested capacity=32 but disabled by scheduler\n",
+                     "Hot prefix cache: ENABLED (capacity=32, mem-cap=2048.0 MB) extra\n"):
+            log.write_text(text)
+            with self.assertRaises(bench.CouldNotMeasure, msg=text):
+                bench.logged_cache_budget(log, 0)
+        log.write_text(f"{HOT_CACHE_2GB}\n[x]\n")
+        with self.assertRaises(bench.CouldNotMeasure):
+            bench.logged_cache_budget(log, len(HOT_CACHE_2GB) + 1)  # a line before the start offset is another block's server
+
+    def test_every_lesto_engine_pins_the_release_default_prefix_cache(self):
+        """Every Lesto engine in bench-config.json, the reference included, ends with the same explicit --prefix-cache-mem: the
+        release's default (PREFIX_CACHE_MEM_DEFAULT in src/server.zig) written out, so no cell takes a grown or other budget."""
+        m = re.search(r"pub const PREFIX_CACHE_MEM_DEFAULT: u64 = ([0-9]+) \* 1024 \* 1024 \* 1024;", (ROOT / "src" / "server.zig").read_text())
+        self.assertIsNotNone(m)
+        want = f"--prefix-cache-mem {m.group(1)}GB"
+        config = json.loads((ROOT / "scripts" / "bench-config.json").read_text())
+        lesto = {n: s for n, s in config["engines"].items() if bench.is_lesto_engine(s)}
+        self.assertIn("lesto-ref", lesto)
+        self.assertIn("lesto-previous", lesto)
+        for name, spec in lesto.items():
+            self.assertTrue(spec["command"].endswith(" " + want), name)
+            self.assertEqual(spec["command"].count("--prefix-cache-mem"), 1, name)
+        for name, spec in config["engines"].items():
+            if name not in lesto:
+                self.assertNotIn("--prefix-cache-mem", spec["command"], name)
 
     def test_closed_env_drops_shell_switches(self):
         env_file = self.lesto_engine("e0")
@@ -493,10 +770,51 @@ class GuardTests(Setup):
         self.assertEqual(rc, 0, out)
         env = json.loads(env_file.read_text())
         for k in ("MLX_SERVE_HEAD_SHORTLIST", "SPEC_GATE_WARMUP", "MLX_LESTO_X", "MLX_MAX_OPS_PER_BUFFER"):
-            self.assertNotIn(k, env)
+            self.assertNotIn(k, set(env))  # names only: a failure never prints a value
         self.assertEqual((env["MLX_SERVE_KERNEL_TABLE"], env["LC_ALL"], env["MLX_SERVE_LATIN_HEAD_OFF"]), ("off", "C", "1"))
         env.pop("__CF_USER_TEXT_ENCODING", None)  # macOS adds this one to every process itself
         self.assertTrue(set(env) <= {"PATH", "HOME", "TMPDIR", "USER", "LC_ALL", "MLX_SERVE_KERNEL_TABLE", "MLX_SERVE_LATIN_HEAD_OFF"}, sorted(env))
+
+    def test_a_previous_release_is_a_lesto_engine_by_its_rule(self):
+        """{previous} served in method 3: the closed environment, and its line and sha under lesto_versions."""
+        env_file = self.lesto_engine("e0")
+        self.engines["e0"]["command"] = self.engines["e0"]["command"].replace("{lesto}", "{previous}", 1)
+        # a controlled shell: the four kept variables at known values, plus switches that must never reach the server
+        path = "/usr/sbin:/usr/bin:/bin"  # values unlike the real shell's, so a kept variable can only come from the controlled one
+        shell = {"PATH": path, "HOME": "/controlled/home", "TMPDIR": "/controlled/tmp", "USER": "bench-test", "MLX_SERVE_HEAD_SHORTLIST": "1",
+                 "SPEC_GATE_WARMUP": "3", "MLX_LESTO_X": "1", "MLX_MAX_OPS_PER_BUFFER": "0", "LC_ALL": "en_US.UTF-8"}
+        with mock.patch.dict(os.environ, shell, clear=True):  # only the controlled shell: nothing else can reach a server
+            rc, out, run = self.go(self.release(("S0", "e0")), "--previous", sys.executable)
+        self.assertEqual(rc, 0, out)
+        env = json.loads(env_file.read_text())  # what the server process itself saw, written by the fake server
+        env.pop("__CF_USER_TEXT_ENCODING", None)  # macOS adds this one to every process itself
+        assert_env_is(self, env, {"PATH": path, "HOME": "/controlled/home", "TMPDIR": "/controlled/tmp", "USER": "bench-test", "LC_ALL": "C",
+                               "MLX_SERVE_KERNEL_TABLE": "off", "MLX_SERVE_LATIN_HEAD_OFF": "1"})
+        meta = json.loads((run / "meta.json").read_text())
+        self.assertEqual(meta["lesto_versions"], {"e0": {"version": "lesto 0.29.0-c074bb80 (base mlx-serve 26.10.3)", "sha": "c074bb80"}})
+        self.assertEqual((meta["lesto_version"], meta["lesto_sha"]), (None, None))  # a previous release is not the build under test
+        self.lesto_engine("e1", version_lines=("lesto 0.21.0 (base mlx-serve 26.10.3)",))  # a published release built without -Dversion
+        self.engines["e1"]["command"] = self.engines["e1"]["command"].replace("{lesto}", "{previous}", 1)
+        rc, out, run = self.go(self.release(("S0", "e1")), "--previous", sys.executable, out="run-e1")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("refused: e1: the version '0.21.0' carries no commit sha", out)
+
+    def test_the_lesto_rule_decides_not_the_command_text(self):
+        # an engine reading 'lesto ' is a Lesto engine whatever its command: closed environment, sha required
+        env_file = self.lesto_engine("e0")
+        self.engines["e0"]["command"] = self.engines["e0"]["command"].replace("{lesto}", shlex.quote(sys.executable), 1)
+        with mock.patch.dict(os.environ, {"MLX_SERVE_HEAD_SHORTLIST": "1"}):
+            rc, out, run = self.go(self.release(("S0", "e0")))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("MLX_SERVE_HEAD_SHORTLIST", set(json.loads(env_file.read_text())))  # names only
+        meta = json.loads((run / "meta.json").read_text())
+        self.assertEqual((meta["lesto_versions"]["e0"]["sha"], meta["lesto_sha"]), ("c074bb80", None))  # no build under test here
+        # an engine served from {lesto} or {previous} with any other rule is refused
+        for command in ("{lesto} serve", "{previous} serve"):
+            for rule in ({"version_prefix": "fake ", "version": "/bin/echo fake 1.0.0"},
+                         {"version_package": {"python": sys.executable, "dist": "x"}}):
+                with self.assertRaisesRegex(bench.CouldNotMeasure, "must state version_prefix 'lesto '", msg=(command, rule)):
+                    bench.version_rule(dict(rule, command=command))
 
     def test_method2_env_unchanged(self):
         """Method 2's Server, and a method 3 engine that is not a Lesto one, keep inheriting the parent's environment."""
@@ -504,7 +822,7 @@ class GuardTests(Setup):
         port = free_port()
         with mock.patch.dict(os.environ, {"MLX_SERVE_HEAD_SHORTLIST": "1"}):
             command = f"{sys.executable} {FAKE} --port {port} --record {self.dir / 'r.jsonl'} --env-file {env_file}"
-            with bench.Server("e", command, port, self.dir / "s.log"):
+            with bench.Server("e", shlex.split(command), port, self.dir / "s.log"):
                 pass
             self.assertEqual(json.loads(env_file.read_text())["MLX_SERVE_HEAD_SHORTLIST"], "1")
             other = self.dir / "env-other.json"
@@ -852,14 +1170,14 @@ class VerdictTests(unittest.TestCase):
         lines, _ = self.verdicts({"S0": 100.0, "S1": 106.0, "S0-again": 100.0})
         self.assertIn("EXACT PASS S1", lines)
         lines, _ = self.verdicts({"S0": 100.0, "S1": 106.0, "S0-again": 100.0}, differ={("S1", "c3-04", 2)})
-        self.assertIn("EXACT FAIL S1 (1 of 210 differ, first at c3-04 turn 2)", lines)
+        self.assertIn("EXACT FAIL S1 (1 of 210 differ, first at c3-04 turn 2; 0 of them with cached tokens unlike the reference's)", lines)
         self.assertIn("HEADLINE NO (not exact S1)", lines)
 
     def test_exact_pass_carries_its_scope_line(self):
         lines, _ = self.verdicts({"S0": 100.0, "S1": 106.0, "S0-again": 100.0})
         at = lines.index("EXACT PASS S1")
         self.assertEqual(lines[at + 1], f"SCOPE S1 {bench.EXACT_SCOPE}")
-        self.assertEqual(bench.EXACT_SCOPE, "byte-identical on general-70 (English and Italian, 1k to 16k) on this machine")
+        self.assertEqual(bench.EXACT_SCOPE, "byte-identical on general-70 (English and Italian, 1k to 16k) on this machine, for this request order and prefix-cache budget")
         lines, _ = self.verdicts({"S0": 100.0, "S1": 106.0, "S0-again": 100.0}, differ={("S1", "c3-04", 2)})
         self.assertFalse(any(l.startswith("SCOPE S1") for l in lines))  # a failed row has no scope to state
         # the Lesto checkpoint with its Latin head on adds the head's scope; with MLX_SERVE_LATIN_HEAD_OFF=1 it does not
@@ -874,11 +1192,26 @@ class VerdictTests(unittest.TestCase):
         self.assertIn(f"SCOPE L0 {bench.EXACT_SCOPE}", lines)
         self.assertIn(f"SCOPE L1 {bench.EXACT_SCOPE}; {bench.EXACT_SCOPE_LATIN_HEAD}", lines)
 
+    def test_exact_fail_counts_differing_turns_with_other_cached_tokens(self):
+        keys = [("c", 1), ("c", 2), ("c", 3)]
+        hashes = {"S0": {k: "a" for k in keys}, "S1": {("c", 1): "a", ("c", 2): "b", ("c", 3): "b"}}
+        cached = {"S0": {("c", 1): 0, ("c", 2): 400, ("c", 3): 900}, "S1": {("c", 1): 0, ("c", 2): 400, ("c", 3): 512}}
+        self.assertEqual(bench.exact_line("S1", "S0", keys, hashes, {}, cached),
+                         "EXACT FAIL S1 (2 of 3 differ, first at c turn 2; 1 of them with cached tokens unlike the reference's)")
+        cached["S1"][("c", 1)] = 7  # a matching turn with other cached tokens is not counted: only differing turns are
+        self.assertEqual(bench.exact_line("S1", "S0", keys, hashes, {}, cached),
+                         "EXACT FAIL S1 (2 of 3 differ, first at c turn 2; 1 of them with cached tokens unlike the reference's)")
+        turns = [{"cell": c, "block": 1, "conv": "c", "turn": t, "sha256": hashes[c][("c", t)], "cached_tokens": cached[c][("c", t)], "decode_tok_s": 100.0}
+                 for c in ("S0", "S1") for t in (1, 2, 3)]
+        convs = [{"id": "c", "block": 1, "followups": ["x", "y"]}]
+        lines, _ = bench.general_verdicts(synth_meta(["S0", "S1"], noise_gap_pct=0.5, noise_from="x"), turns, convs)
+        self.assertIn("EXACT FAIL S1 (2 of 3 differ, first at c turn 2; 1 of them with cached tokens unlike the reference's)", lines)
+
     def test_a_set_with_no_turns_is_never_exact(self):
-        self.assertEqual(bench.exact_line("S1", "S0", [], {}, {}), "EXACT NONE S1 (the set has no turns, so no hash was compared)")
+        self.assertEqual(bench.exact_line("S1", "S0", [], {}, {}, {}), "EXACT NONE S1 (the set has no turns, so no hash was compared)")
         keys = [("c", 1)]
         hashes = {"S0": {("c", 1): "a"}, "S1": {("c", 1): "a"}}
-        self.assertEqual(bench.exact_line("S1", "S0", keys, hashes, {}), "EXACT PASS S1")  # the complement
+        self.assertEqual(bench.exact_line("S1", "S0", keys, hashes, {}, {}), "EXACT PASS S1")  # the complement
         lines, _ = bench.general_verdicts(synth_meta(self.NAMES), synth_turns([], {"S0": 1.0, "S1": 1.0, "S0-again": 1.0}), [], "DETERMINISM PASS")
         self.assertFalse(any(l.startswith("EXACT PASS") or l.startswith("SCOPE") for l in lines), lines)
         self.assertIn("EXACT NONE S1 (the set has no turns, so no hash was compared)", lines)
@@ -890,7 +1223,7 @@ class VerdictTests(unittest.TestCase):
         speeds = {"S0": 100.0, "S1": 106.0, "S0-again": 100.0}
         edited = {"name": "general-70", "sha256": hashlib.sha256(b"a file with other bytes").hexdigest(), "conversations": 70}
         lines, _ = self.verdicts(speeds, set=edited)  # a repository file with other bytes is not the published set, whatever it is called
-        self.assertIn("SCOPE S1 byte-identical on the set 'general-70' (sha256 " + edited["sha256"][:12] + ", 70 conversations), not the published general-70, on this machine", lines)
+        self.assertIn("SCOPE S1 byte-identical on the set 'general-70' (sha256 " + edited["sha256"][:12] + ", 70 conversations), not the published general-70, on this machine, for this request order and prefix-cache budget", lines)
         self.assertNotIn(f"SCOPE S1 {bench.EXACT_SCOPE}", lines)
 
     def test_the_scope_names_a_set_that_is_not_the_published_one(self):
@@ -898,9 +1231,9 @@ class VerdictTests(unittest.TestCase):
         other = {"name": "tiny", "sha256": "ab" * 32, "conversations": 4}
         lines, _ = self.verdicts(speeds, set=other)
         scope = lines[lines.index("EXACT PASS S1") + 1]
-        self.assertEqual(scope, "SCOPE S1 byte-identical on the set 'tiny' (sha256 abababababab, 4 conversations), not the published general-70, on this machine")
+        self.assertEqual(scope, "SCOPE S1 byte-identical on the set 'tiny' (sha256 abababababab, 4 conversations), not the published general-70, on this machine, for this request order and prefix-cache budget")
         lines, _ = self.verdicts(speeds, set=None)  # no recorded set: the claim is not made either
-        self.assertIn("SCOPE S1 byte-identical on a set that was not recorded, not the published general-70, on this machine", lines)
+        self.assertIn("SCOPE S1 byte-identical on a set that was not recorded, not the published general-70, on this machine, for this request order and prefix-cache budget", lines)
         lines, _ = self.verdicts(speeds)  # the published set: the pinned text
         self.assertIn(f"SCOPE S1 {bench.EXACT_SCOPE}", lines)
 
@@ -1060,7 +1393,7 @@ class RunVerdictTests(Setup):
         lines = out.splitlines()
         self.assertIn("DETERMINISM PASS", lines)
         self.assertIn("EXACT PASS S0-again", lines)
-        self.assertIn("EXACT FAIL S1 (3 of 12 differ, first at it-1k-b2-01 turn 1)", lines)
+        self.assertIn("EXACT FAIL S1 (3 of 12 differ, first at it-1k-b2-01 turn 1; 0 of them with cached tokens unlike the reference's)", lines)
         self.assertTrue(any(l.startswith("SPEED S1 vs S0 ") for l in lines))
         self.assertFalse(any(l.startswith("SPEED S0-again") for l in lines))
         self.assertTrue(any(l.startswith("HEADLINE NO (") for l in lines))

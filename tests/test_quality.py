@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import shlex
 import random
 import re
@@ -39,6 +40,13 @@ def free_port():
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def assert_env_is(case, env, expected):
+    """env equals expected, compared so that a failure prints key names and the expected keys' values only: an environment
+    can hold the shell's secrets, and a test's failure message must never print them."""
+    case.assertEqual(sorted(env), sorted(expected), "the environment's variable names differ")
+    case.assertEqual({k: env[k] for k in expected}, expected)
 
 
 class Cache(unittest.TestCase):
@@ -245,11 +253,11 @@ class RunTests(Cache):
         """The config with one engine, fake. With version_lines it is a Lesto engine ({lesto} first, --lesto names python) whose
         version command prints those lines."""
         engine = {"command": f"{sys.executable} {FAKE} --port {{port}} --record {self.record} --script {self.script} {flags}",
-                  "version": f"{sys.executable} -c \"print('fake 1.0')\"", "log_must": log_must or []}
+                  "version": f"{sys.executable} -c \"print('fake 1.0.0')\"", "version_prefix": "fake ", "log_must": log_must or []}
         if version_lines is not None:
             vfile = self.dir / "version.txt"
             vfile.write_text("".join(line + "\n" for line in version_lines))
-            engine.update(command=f"{{lesto}} {FAKE} --port {{port}} --record {self.record} --script {self.script} {flags}", version=f"/bin/cat {shlex.quote(str(vfile))}")
+            engine.update(command=f"{{lesto}} {FAKE} --port {{port}} --record {self.record} --script {self.script} {flags}", version=f"/bin/cat {shlex.quote(str(vfile))}", version_prefix="lesto ")
         path = self.dir / "config.json"
         path.write_text(json.dumps({"checkpoints": {"c": str(self.ckpt)}, "engines": {"fake": engine}}))
         return path
@@ -351,21 +359,155 @@ class RunTests(Cache):
     def test_a_cool_temperature_rests_before_no_server(self):
         self.assertEqual(self.rests_and_starts(50.0), [("rest", 0), "start"] * 3)
 
+    def counting_starts(self, *args, **kw):
+        """run_quality with every server start recorded: returns (process, folder, the started servers' names)."""
+        bench = quality.load_bench()
+        real_enter, starts = bench.Server.__enter__, []
+
+        def enter(server):
+            starts.append(server.name)
+            return real_enter(server)
+        with mock.patch.object(bench.Server, "__enter__", enter):
+            p, out = self.run_quality(*args, **kw)
+        return p, out, starts
+
     def test_a_lesto_version_line_after_a_mem_line_is_recorded(self):
         lines = ("[mem] MLX buffer-pool cap 1024 MB (was 0 MB)", "lesto 0.29.0-c074bb80 (base mlx-serve 26.10.3)", "mlx-c 0123456789abcdef0123456789abcdef01234567")
-        p, out = self.run_quality("--n", "math=1,know=1", "--lesto", sys.executable, version_lines=lines)
+        p, out, starts = self.counting_starts("--n", "math=1,know=1", "--lesto", sys.executable, version_lines=lines)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(starts, ["S0"] * 3)  # the start record sees every server, so an empty one below means none started
         meta = json.loads((out / "meta.json").read_text())
         self.assertEqual((meta["lesto_version"], meta["lesto_sha"]), ("lesto 0.29.0-c074bb80 (base mlx-serve 26.10.3)", "c074bb80"))
+
+    def test_a_previous_release_is_a_lesto_engine_by_its_rule(self):
+        """{previous}: its line and sha recorded as lesto_version and lesto_sha, and its server given the closed environment."""
+        lines = ("lesto 0.29.0-c074bb80 (base mlx-serve 26.10.3)",)
+        real_config, bench = self.config, quality.load_bench()
+
+        def config(*a, **kw):
+            path = real_config(*a, **kw)
+            data = json.loads(path.read_text())
+            data["engines"]["fake"]["command"] = data["engines"]["fake"]["command"].replace("{lesto}", "{previous}", 1)
+            path.write_text(json.dumps(data))
+            return path
+        real_popen, launches = subprocess.Popen, []
+
+        def popen(argv, *a, **kw):  # the launch seam: the env each server process is actually given
+            if str(FAKE) in argv:
+                launches.append(dict(kw["env"]) if kw.get("env") is not None else None)
+            return real_popen(argv, *a, **kw)
+        # a controlled shell: the four kept variables at known values, plus switches that must never reach the server
+        path = "/usr/sbin:/usr/bin:/bin"  # values unlike the real shell's, so a kept variable can only come from the controlled one
+        shell = {"PATH": path, "HOME": "/controlled/home", "TMPDIR": "/controlled/tmp", "USER": "quality-test",
+                 "MLX_SERVE_HEAD_SHORTLIST": "1", "SPEC_GATE_WARMUP": "3", "MLX_LESTO_X": "1", "MLX_MAX_OPS_PER_BUFFER": "0",
+                 "LC_ALL": "en_US.UTF-8"}
+        expected = {"PATH": path, "HOME": "/controlled/home", "TMPDIR": "/controlled/tmp", "USER": "quality-test",
+                    "LC_ALL": "C", "MLX_SERVE_KERNEL_TABLE": "off"}
+        with mock.patch.object(self, "config", config), mock.patch.object(subprocess, "Popen", popen), \
+                mock.patch.dict(os.environ, shell, clear=True):  # only the controlled shell: nothing else can reach a server
+            p, out, starts = self.counting_starts("--n", "math=1,know=1", "--previous", sys.executable, version_lines=lines)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        meta = json.loads((out / "meta.json").read_text())
+        self.assertEqual((meta["lesto_version"], meta["lesto_sha"]), (lines[0], "c074bb80"))
+        self.assertEqual(len(launches), 3)  # one server per part, each launched with exactly the closed environment
+        for env in launches:
+            assert_env_is(self, env, expected)
+
+        unnamed = (self.dir / "run-unnamed").resolve()
+        real_mkdir, real_makedirs, made = Path.mkdir, os.makedirs, []
+
+        def mkdir(path, *a, **kw):
+            made.append(Path(path).resolve())
+            return real_mkdir(path, *a, **kw)
+
+        def makedirs(path, *a, **kw):
+            made.append(Path(path).resolve())
+            return real_makedirs(path, *a, **kw)
+        with mock.patch.object(self, "config", config), mock.patch.object(Path, "mkdir", mkdir), mock.patch.object(os, "makedirs", makedirs):
+            p, out, starts = self.counting_starts("--n", "math=1,know=1", "--previous", sys.executable, out="run-unnamed",
+                                                  version_lines=("lesto 0.21.0 (base mlx-serve 26.10.3)",))
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertIn("refused: the version '0.21.0' carries no commit sha", p.stdout)
+        self.assertEqual(starts, [])
+        self.assertEqual([m for m in made if m == unnamed or unnamed in m.parents], [])  # the run folder was never made
 
     def test_a_missing_or_sha_less_lesto_version_line_refuses_the_run(self):
         for i, lines in enumerate((("[mem] MLX buffer-pool cap 1024 MB (was 0 MB)", "mlx-c 0123456789abcdef0123456789abcdef01234567"),
                                    ("lesto 0.29.0 (base mlx-serve 26.10.3)", "mlx-c 0123456789abcdef0123456789abcdef01234567"))):
-            p, out = self.run_quality("--n", "math=1,know=1", "--lesto", sys.executable, version_lines=lines, out=f"run{i}")
+            p, out, starts = self.counting_starts("--n", "math=1,know=1", "--lesto", sys.executable, version_lines=lines, out=f"run{i}")
             self.assertEqual(p.returncode, 2, p.stdout)
             self.assertIn("refused: ", p.stdout)
             self.assertFalse(out.exists())  # refused before the folder is made
-            self.assertEqual(self.requests(), [])  # and before any server starts
+            self.assertEqual(starts, [])  # and before any server starts
+
+    def test_another_engines_version_is_read_by_its_rule_or_the_run_is_refused(self):
+        p, out, starts = self.counting_starts("--n", "math=1,know=1")  # the fake engine: version_prefix "fake ", prints "fake 1.0.0"
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(json.loads((out / "meta.json").read_text())["engine_version"], "fake 1.0.0")
+        real_config = self.config
+        for i, change in enumerate(({"version_prefix": "other "}, {"version": f"{sys.executable} -c \"print('fake')\""}, {"version_prefix": None})):
+            def config(*a, change=change, **kw):
+                path = real_config(*a, **kw)
+                data = json.loads(path.read_text())
+                data["engines"]["fake"].update(change)
+                data["engines"]["fake"] = {k: v for k, v in data["engines"]["fake"].items() if v is not None}
+                path.write_text(json.dumps(data))
+                return path
+            with mock.patch.object(self, "config", config):
+                p, out, starts = self.counting_starts("--n", "math=1,know=1", out=f"run{i}")
+            self.assertEqual(p.returncode, 2, p.stdout)
+            self.assertIn("refused: ", p.stdout)
+            self.assertFalse(out.exists())
+            self.assertEqual(starts, [])
+
+    def test_a_version_that_changes_after_the_rest_drops_the_run(self):
+        """The version is read again after each part's rest, right before its server, as bench does per cell."""
+        lines = ("lesto 0.29.0-c074bb80 (base mlx-serve 26.10.3)",)
+        bench = quality.load_bench()
+        real_enter, real_cooldown, starts, rests = bench.Server.__enter__, bench.cooldown, [], []
+
+        def enter(server):
+            starts.append(server.name)
+            return real_enter(server)
+
+        def cooldown(*args, **kw):  # the build on disk changes during the rest between the two parts, after part 1 served
+            rests.append(len(starts))
+            if len(rests) == 2:
+                (self.dir / "version.txt").write_text("lesto 0.29.0-d5821e63 (base mlx-serve 26.10.3)\n")
+            return real_cooldown(*args, **kw)
+        with mock.patch.object(bench.Server, "__enter__", enter), mock.patch.object(bench, "cooldown", cooldown):
+            p, out = self.run_quality("--n", "math=1,know=1", "--lesto", sys.executable, version_lines=lines)
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertEqual(rests, [0, 1])  # the swap came in the second rest, once part 1's server had served
+        self.assertEqual(starts, ["S0"])  # the second part's server never started
+        meta = json.loads((out / "meta.json").read_text())
+        self.assertIn("the version now reads 'lesto 0.29.0-d5821e63", meta["dropped"]["S0"])
+        self.assertEqual(meta["lesto_sha"], "c074bb80")
+
+    def test_a_missing_engine_binary_is_refused_before_any_server_starts(self):
+        real_config = self.config
+
+        def config(*a, **kw):
+            path = real_config(*a, **kw)
+            data = json.loads(path.read_text())
+            data["engines"]["fake"]["command"] = "/no/such/folder/engine --port {port}"
+            path.write_text(json.dumps(data))
+            return path
+        with mock.patch.object(self, "config", config):
+            p, out, starts = self.counting_starts("--n", "math=1,know=1")
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertIn("refused: '/no/such/folder/engine' is not an executable file", p.stdout)
+        self.assertFalse(out.exists())
+        self.assertEqual(starts, [])
+
+    def test_a_server_that_fails_to_start_drops_the_run_with_exit_2(self):
+        p, out = self.run_quality("--n", "math=1,know=1", flags="--no-such-flag")  # the fake server exits on the unknown flag
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertIn("dropped: S0: S0 exited with 2 before answering", p.stdout)
+        meta = json.loads((out / "meta.json").read_text())
+        self.assertIn("before answering", meta["dropped"]["S0"])
+        self.assertIn("finished_utc", meta)
+        self.assertFalse((out / "quality-items.json").exists())
 
     def test_the_command_line_runs(self):
         p, out = self.run_quality("--smoke", "2", cli=True)
@@ -452,7 +594,7 @@ class PairTests(unittest.TestCase):
         folder.mkdir()
         (folder / "quality-items.json").write_text(json.dumps({"run_id": name, "smoke": smoke, "items": items}))
         if meta is not None:
-            keys = {"engine": "lesto-ref", "prompts_sha256": "p" * 64, "tool_sha256": "t" * 64, "sets_sha256": "s" * 64, "checkpoint": "standard", "checkpoint_fingerprint": "f" * 64}
+            keys = {"engine": "lesto-ref", "engine_command": "{lesto} serve --model {model} --port {port}", "lesto_sha": "c074bb80", "prompts_sha256": "p" * 64, "tool_sha256": "t" * 64, "sets_sha256": "s" * 64, "checkpoint": "standard", "checkpoint_fingerprint": "f" * 64}
             keys.update({} if meta is True else meta)
             (folder / "meta.json").write_text(json.dumps({k: v for k, v in keys.items() if v is not None}))
         return folder
@@ -648,6 +790,26 @@ class PairTests(unittest.TestCase):
         self.assertEqual(p.returncode, 2, p.stdout)
         self.assertIn("the reference's meta.json has no engine", p.stdout)
         self.assertNotIn("PASS", p.stdout)
+
+    def test_a_candidate_that_is_not_a_named_lesto_build_gets_no_label(self):
+        cand, ref = self.equal_sides()
+        cases = ({"engine": "mlx-lm", "engine_command": "mlx_lm.server --model {model} --port {port}", "lesto_sha": None},  # another engine
+                 {"engine": "lesto-previous", "engine_command": "{previous} serve --model {model}", "lesto_sha": "c074bb80"},  # a named previous release: not the build under test
+                 {"engine": "lesto", "lesto_sha": None},  # a Lesto command with no named commit
+                 {"engine": "mlx-lm", "engine_command": None})  # no command recorded
+        for i, meta in enumerate(cases):
+            c, r = self.side(f"c{i}", cand, meta=meta), self.side(f"r{i}", ref)
+            p = self.pair(c, r)
+            self.assertEqual(p.returncode, 2, p.stdout)
+            self.assertEqual(p.stdout, f"SAME QUALITY NONE (the candidate ran the engine '{meta['engine']}', not the Lesto build under test with a named commit: "
+                                       "another engine is paired with --no-verdict)\n")
+            p = self.pair(c, r, "--no-verdict")  # the same pair, unlabelled, is allowed
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertFalse([l for l in p.stdout.splitlines() if l.startswith("SAME QUALITY")], p.stdout)
+            self.assertIn("pooled difference +0.0000 points", p.stdout)
+        p = self.pair(self.side("c-lesto", cand, meta={"engine": "lesto"}), self.side("r-lesto", ref))  # the default meta: {lesto} with a sha
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("SAME QUALITY PASS", p.stdout.splitlines())
 
     def test_a_folder_name_with_a_control_character_is_refused_and_not_printed(self):
         cand, ref = self.equal_sides()

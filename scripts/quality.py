@@ -419,21 +419,22 @@ def run_quality(args):
         print(f"{out_dir} already exists: a run never overwrites another", flush=True)
         return 2
     values = {"lesto": os.path.abspath(args.lesto) if args.lesto else "", "previous": os.path.abspath(args.previous) if args.previous else ""}
-    is_lesto = spec["command"].lstrip().startswith("{lesto}")
-    version_text = bench.shell_output(bench.fill(spec["version"], values), keep=None if is_lesto else 3) if spec.get("version") else "(not stated)"
-    lesto_version = lesto_sha = None
-    if is_lesto:
-        try:  # a run that cannot name the Lesto commit it served is refused before its folder is made
-            lesto_version, lesto_sha = bench.lesto_version_line(version_text)
-        except bench.CouldNotMeasure as e:
-            print(f"refused: {e}", flush=True)
-            return 2
+    is_lesto = bench.is_lesto_engine(spec)  # the closed rule decides: a previous release is a Lesto engine too
+    model_dir = out_dir / "model-dirs" / args.checkpoint
+    # Refused before its folder is made: a server program that is not an executable file, or a version that fails the engine's
+    # one closed rule (a Lesto build with no named commit included).
+    try:
+        command = bench.fill_argv(spec["command"], dict(values, model=checkpoint_path, model_dir=model_dir, drafter=drafter_path, port=args.port))
+        bench.check_executable(command[0])
+        version_text, lesto_sha = bench.read_engine_version(spec, values)
+    except bench.CouldNotMeasure as e:
+        print(f"refused: {e}", flush=True)
+        return 2
+    lesto_version = version_text if is_lesto else None
     out_dir.mkdir(parents=True)
     machine = bench.machine_state()
-    model_dir = out_dir / "model-dirs" / args.checkpoint
     model_dir.mkdir(parents=True)
     (model_dir / Path(checkpoint_path).name).symlink_to(checkpoint_path)
-    command = bench.fill(spec["command"], dict(values, model=checkpoint_path, model_dir=model_dir, drafter=drafter_path, port=args.port))
     env = bench.closed_env(spec.get("env")) if is_lesto else dict(os.environ, **(spec.get("env") or {}))
     macmon_path = args.macmon or bench.find_macmon()
     meta = {"method": bench.GENERAL_METHOD_VERSION, "kind": "quality", "mode": "quality", "run_id": run_id, "cell": args.cell, "engine": args.engine,
@@ -449,7 +450,7 @@ def run_quality(args):
             "macmon": bool(macmon_path), "cooldown": [], "timing": {}, "dropped": {}}
     write_meta = lambda: (out_dir / "meta.json").write_text(json.dumps(bench.scrub_home(meta), indent=1) + "\n")
     write_meta()
-    print(f"{args.cell}: {command}", flush=True)
+    print(f"{args.cell}: {bench.shlex.join(command)}", flush=True)
     results, replies = [], open(out_dir / "replies.local.jsonl", "w")
     log_path = out_dir / f"server-{args.cell}.log"
     try:
@@ -457,6 +458,10 @@ def run_quality(args):
             cool = bench.cooldown(macmon_path, rest_s=args.rest)  # the rest applies only when no GPU temperature is read, the first start too
             if macmon_path:
                 meta["cooldown"].append(dict(part=part, **cool))
+            # read again after the rest, right before this part's server, as bench does per cell: a changed version drops the run
+            now_reads = bench.read_engine_version(spec, values)[0]
+            if now_reads != version_text:
+                raise CouldNotMeasure(f"the version now reads '{now_reads}', the run started with '{version_text}'")
             log_start = log_path.stat().st_size if log_path.exists() else 0
             total_s = tokens = 0
             with bench.Server(args.cell, command, args.port, log_path, env=env) as server:
@@ -481,7 +486,7 @@ def run_quality(args):
             if missing:
                 raise CouldNotMeasure(f"mode did not run: the server log lacks the line '{missing[0]}'")
             print(f"{args.cell}: {part}: {sum(1 for x in results if x['part'] == part and x['correct'])} of {len(items[part])} right", flush=True)
-    except CouldNotMeasure as e:
+    except (CouldNotMeasure, bench.CouldNotMeasure) as e:  # bench's: a server that fails to start, a port in use
         meta["dropped"][args.cell] = str(e)
         print(f"dropped: {args.cell}: {e}", flush=True)
     finally:
@@ -560,10 +565,12 @@ def has_control_character(text):
     return any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in text)
 
 
-def same_method_problem(candidate, reference, across_checkpoints=False):
+def same_method_problem(candidate, reference, across_checkpoints=False, verdict=True):
     """A reason the two runs were not made with the same prompts and the same tool, or None. meta.json of each side must hold
     prompts_sha256 and tool_sha256, and they must be equal: a side without one (a run from before it was recorded, or no
-    meta.json) is refused, since its method cannot be shown to be the same."""
+    meta.json) is refused, since its method cannot be shown to be the same. With verdict (no --no-verdict), the candidate must
+    be the Lesto build under test ({lesto}) with a named commit: another engine, a previous release included, is paired with
+    --no-verdict."""
     metas = {}
     for name, folder in (("candidate", candidate), ("reference", reference)):
         try:
@@ -575,6 +582,12 @@ def same_method_problem(candidate, reference, across_checkpoints=False):
             return f"the {name}'s meta.json has no engine"
     if metas["reference"]["engine"] != REFERENCE_ENGINE:
         return f"the reference ran the engine '{metas['reference']['engine']}', not the reference engine {REFERENCE_ENGINE}"
+    # The label is for the build under test ({lesto}) only: a previous release is a Lesto engine with a named commit, and is paired
+    # with --no-verdict like any other engine.
+    if verdict and not (isinstance(metas["candidate"].get("engine_command"), str) and load_bench().is_lesto_command(metas["candidate"]["engine_command"])
+                        and metas["candidate"].get("lesto_sha")):
+        return (f"the candidate ran the engine '{metas['candidate']['engine']}', not the Lesto build under test with a named commit: "
+                "another engine is paired with --no-verdict")
     for key in ("prompts_sha256", "tool_sha256", "sets_sha256"):
         for name in ("candidate", "reference"):
             if not metas[name].get(key):
@@ -609,7 +622,7 @@ def pair_command(args):
     except CouldNotMeasure as e:
         print(f"{label} ({e})", flush=True)
         return 2
-    problem = same_method_problem(args.candidate, args.reference, args.across_checkpoints)
+    problem = same_method_problem(args.candidate, args.reference, args.across_checkpoints, verdict=not args.no_verdict)
     if problem:
         print(f"{label} ({problem})", flush=True)
         return 2

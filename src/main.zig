@@ -130,7 +130,7 @@ fn printUsage(io: std.Io) void {
         \\                        drafter > PLD > regular).
         \\  --draft-block-size <n>  Tokens per drafter round. Gemma default is
         \\                        auto-detected per target (E2B=2, E4B=4,
-        \\                        26B-A4B=2, 31B=8); DFlash uses its config's
+        \\                        26B-A4B=3, 31B=8); DFlash uses its config's
         \\                        block_size (an explicit value only clamps
         \\                        it DOWN). Pass to override.
         \\  --no-drafter        Never load a speculative-decoding drafter, including

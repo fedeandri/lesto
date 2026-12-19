@@ -49,7 +49,7 @@ pub const DEFAULT_BLOCK_SIZE: u32 = 4;
 ///
 ///   E2B    (dense, ~30 layers):    2
 ///   E4B    (dense, ~42 layers):    4
-///   26B-A4B (MoE,   ~30 layers):   2   (the drafter's measured best on this target with the default verify)
+///   26B-A4B (MoE,   ~30 layers):   3   (the drafter's measured best on this target, with the gate off)
 ///   31B    (dense, ~60 layers):    8   ← bigger model amortizes verify cost
 ///   default Gemma 4:                4
 ///   non-Gemma 4:                    4   (drafter rejects non-Gemma4 anyway)
@@ -71,10 +71,12 @@ pub const DEFAULT_BLOCK_SIZE: u32 = 4;
 /// disable drafter cleanly.
 ///
 /// That measurement predates the row-exact verify that is now the default on
-/// the MoE target. With it, block 2 (one draft a round, a 2-row verify) decodes
-/// faster than block 3 with identical replies: +2.82% per turn on general text
-/// (lab row c17b2, interval +2.14 to +4.35), so the MoE default is 2 (lab row
-/// c20rel). `--draft-block-size` still overrides it.
+/// the MoE target. With it, block 2 (one draft a round) beat block 3 only while
+/// the runtime gate stayed on: at two drafts a round the gate's 5-round warm-up
+/// stops drafting on requests that later accept well. With the gate off by
+/// default at two or more drafts a round (`drafterNoGate`), block 3 decodes
+/// faster than block 2 with identical replies, so the MoE default is 3.
+/// `--draft-block-size` still overrides it.
 ///
 /// `target_config.num_hidden_layers` is the actual decoder depth; the
 /// model-size proxy is more reliable than parsing nominal parameter counts
@@ -84,10 +86,9 @@ pub fn recommendedBlockSize(target_config: *const ModelConfig) u32 {
     if (!is_gemma4) return DEFAULT_BLOCK_SIZE;
 
     if (target_config.isMoe()) {
-        // 26B-A4B (the only Gemma 4 MoE today). 2 is the drafter's measured best on this target with the
-        // row-exact verify (lab row c17b2, see doc-comment above); bigger blocks do not pay off when expert
-        // routing fragments the draft path.
-        return 2;
+        // 26B-A4B (the only Gemma 4 MoE today). 3 (two drafts a round, gate off) is the drafter's measured
+        // best on this target with the row-exact verify (see doc-comment above).
+        return 3;
     }
 
     // Dense Gemma 4: pick based on depth. E2B has ~30 layers, E4B ~42, 31B ~60.
@@ -1546,7 +1547,7 @@ fn logFusedSeamsOnce(seam: []const u8) void {
 // MLX_SERVE_DRAFTER_CACHE_VIEW_OFF=1 restores both old behaviours.
 
 var drafter_cache_view_off_cached: ?bool = null;
-var drafter_no_gate_cached: ?bool = null;
+var drafter_no_gate_cached: ?EnvValue = null;
 var drafts_early_submit_off_cached: ?bool = null;
 var drafter_round_log_cached: ?bool = null;
 
@@ -1645,16 +1646,16 @@ test "drafter-defaults: the call sites pass the target" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, @embedFile("scheduler.zig"), "\n        d.* = drafter_mod.loadDrafter(sch.io, sch.allocator, mlx.gpuStream(), drafter_dir, xfm_ptr.config" ++ ".isMoe()) catch |err| {\n"));
 }
 
-test "drafter-defaults: recommendedBlockSize gives 2 on the MoE target" {
+test "drafter-defaults: recommendedBlockSize gives 3 on the MoE target" {
     var moe = ModelConfig{};
     moe.model_type = "gemma4";
     moe.num_hidden_layers = 30;
     moe.num_experts = 128;
-    try std.testing.expectEqual(@as(u32, 2), recommendedBlockSize(&moe));
-    // the MoE branch decides it, not depth: a dense 30-layer target also gets 2, so a deep MoE fixture shows the branch
+    try std.testing.expectEqual(@as(u32, 3), recommendedBlockSize(&moe));
+    // the MoE branch decides it, not depth: a dense 60-layer target gets 8, so a deep MoE fixture shows the branch
     var moe_deep = moe;
     moe_deep.num_hidden_layers = 60;
-    try std.testing.expectEqual(@as(u32, 2), recommendedBlockSize(&moe_deep));
+    try std.testing.expectEqual(@as(u32, 3), recommendedBlockSize(&moe_deep));
     // the dense rows are unchanged
     var dense = ModelConfig{};
     dense.model_type = "gemma4";
@@ -1662,17 +1663,17 @@ test "drafter-defaults: recommendedBlockSize gives 2 on the MoE target" {
     try std.testing.expectEqual(@as(u32, 8), recommendedBlockSize(&dense));
 }
 
-test "drafter-defaults: resolveBlockSize takes block 2 on the MoE target unless the block is explicit" {
+test "drafter-defaults: resolveBlockSize takes block 3 on the MoE target unless the block is explicit" {
     var moe = ModelConfig{};
     moe.model_type = "gemma4";
     moe.num_hidden_layers = 30;
     moe.num_experts = 128;
-    // unset: main.zig passes DEFAULT_BLOCK_SIZE with explicit = false, and the MoE default is 2
-    try std.testing.expectEqual(@as(u32, 2), resolveBlockSize(&moe, DEFAULT_BLOCK_SIZE, false));
+    // unset: main.zig passes DEFAULT_BLOCK_SIZE with explicit = false, and the MoE default is 3
+    try std.testing.expectEqual(@as(u32, 3), resolveBlockSize(&moe, DEFAULT_BLOCK_SIZE, false));
     var moe_deep = moe;
-    moe_deep.num_hidden_layers = 60; // a dense target this deep gets 8: the MoE branch gives 2
-    try std.testing.expectEqual(@as(u32, 2), resolveBlockSize(&moe_deep, DEFAULT_BLOCK_SIZE, false));
-    // an explicit --draft-block-size wins as given, 3 (the old default) and 2 alike
+    moe_deep.num_hidden_layers = 60; // a dense target this deep gets 8: the MoE branch gives 3
+    try std.testing.expectEqual(@as(u32, 3), resolveBlockSize(&moe_deep, DEFAULT_BLOCK_SIZE, false));
+    // an explicit --draft-block-size wins as given, 2 (the old default) and 3 alike
     try std.testing.expectEqual(@as(u32, 3), resolveBlockSize(&moe, 3, true));
     try std.testing.expectEqual(@as(u32, 2), resolveBlockSize(&moe, 2, true));
     try std.testing.expectEqual(@as(u32, 4), resolveBlockSize(&moe, 4, true));
@@ -1732,11 +1733,33 @@ pub fn draftsEarlySubmitOff() bool {
     return off;
 }
 
-pub fn drafterNoGate() bool {
-    if (drafter_no_gate_cached) |v| return v;
-    const on = envIsOne("MLX_SERVE_DRAFTER_NO_GATE");
-    drafter_no_gate_cached = on;
-    return on;
+/// Whether the drafter's runtime gate is skipped. Unset, it follows `default_off`: skipped on the MoE target at two or
+/// more drafts a round, where its 5-round warm-up stops drafting on requests that later accept well; at one draft a
+/// round the gate stays. MLX_SERVE_DRAFTER_NO_GATE=1 skips it everywhere, =0 keeps it everywhere.
+pub fn drafterNoGate(default_off: bool) bool {
+    const env = drafter_no_gate_cached orelse blk: {
+        const e = envValue("MLX_SERVE_DRAFTER_NO_GATE");
+        drafter_no_gate_cached = e;
+        break :blk e;
+    };
+    return switchOn(env, default_off);
+}
+
+/// The gate's default: off on the MoE target at two or more drafts a round.
+pub fn drafterGateDefaultOff(target_is_moe: bool, drafts_per_round: u32) bool {
+    return target_is_moe and drafts_per_round >= 2;
+}
+
+test "drafter-defaults: the runtime gate defaults off on the MoE target at two or more drafts a round" {
+    try std.testing.expect(drafterGateDefaultOff(true, 2));
+    try std.testing.expect(drafterGateDefaultOff(true, 3));
+    try std.testing.expect(!drafterGateDefaultOff(true, 1));
+    try std.testing.expect(!drafterGateDefaultOff(false, 2));
+    // the environment overrides the default both ways
+    try std.testing.expect(switchOn(.on, false));
+    try std.testing.expect(!switchOn(.off, true));
+    // the gate reads its default through this function, once, as a whole line
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, @embedFile("generate.zig"), "if (drafter_mod.drafterNoGate(drafter_mod.drafterGateDefaultOff(self.xfm.config" ++ ".isMoe(), drafts_per_round))) return;"));
 }
 
 /// Measurement aid: MLX_SERVE_DRAFTER_ROUND_LOG=1 logs one `[drafter-round]` line per drafter round.
@@ -2910,16 +2933,16 @@ test "recommendedBlockSize per-target table (Gemma 4 family)" {
     c_31b.num_experts = 0;
     try testing.expectEqual(@as(u32, 8), recommendedBlockSize(&c_31b));
 
-    // 26B-A4B MoE pins to 2 (its measured best with the row-exact verify, lab row c17b2); its 30 layers would
-    // also give 2 by depth, so a 60-layer MoE fixture (8 by depth) shows the MoE branch decides.
+    // 26B-A4B MoE pins to 3 (its measured best with the gate off); its 30 layers would give 2 by depth and a
+    // 60-layer MoE fixture 8, so both show the MoE branch decides.
     var c_26b_moe = ModelConfig{};
     c_26b_moe.model_type = "gemma4";
     c_26b_moe.num_hidden_layers = 30;
     c_26b_moe.num_experts = 128;
-    try testing.expectEqual(@as(u32, 2), recommendedBlockSize(&c_26b_moe));
+    try testing.expectEqual(@as(u32, 3), recommendedBlockSize(&c_26b_moe));
     var c_deep_moe = c_26b_moe;
     c_deep_moe.num_hidden_layers = 60;
-    try testing.expectEqual(@as(u32, 2), recommendedBlockSize(&c_deep_moe));
+    try testing.expectEqual(@as(u32, 3), recommendedBlockSize(&c_deep_moe));
 
     // Edge: cutoff boundaries.
     var c_55 = ModelConfig{};

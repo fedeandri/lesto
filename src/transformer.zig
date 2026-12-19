@@ -19102,8 +19102,9 @@ fn verifyRowHeadFor(x: mlx.mlx_array) bool {
     return on;
 }
 
-/// Set only around a model drafter's verify forward and its accepted-prefix replay (Generator.nextDrafter) and the row
-/// probe's k-row forward: the row-exact switches serve those and nothing else (no prompt chunk, batched decode, PLD,
+/// Set only around a model drafter's verify forward and its accepted-prefix replay (Generator.nextDrafter), a PLD verify
+/// and its rollback re-forward under MLX_SERVE_PLD_ROW_EXACT=1 (Generator.nextPld), and the row probe's k-row forward:
+/// the row-exact switches serve those and nothing else (no prompt chunk, batched decode, PLD with the switch off,
 /// forced-token commit or embedding).
 pub var row_exact_verify: bool = false;
 

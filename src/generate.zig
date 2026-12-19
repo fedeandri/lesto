@@ -628,6 +628,37 @@ pub fn suppressionDisabled() bool {
     return v[0] == '0';
 }
 
+var pld_row_exact_cached: ?drafter_mod.EnvValue = null;
+var pld_row_exact_logged: bool = false;
+
+/// MLX_SERVE_PLD_ROW_EXACT: off unless exactly "1". On, a PLD verify forward and its rollback re-forward run under
+/// `row_exact_verify` (and `row_exact_verify_moe` on a MoE target), the switches a drafter's verify uses, so the
+/// committed tokens match one-row decode's rounding. Off, PLD verifies through the multi-row kernels as before.
+pub fn pldRowExactOn() bool {
+    const env = pld_row_exact_cached orelse blk: {
+        const e = drafter_mod.parseEnv(std.c.getenv("MLX_SERVE_PLD_ROW_EXACT"));
+        pld_row_exact_cached = e;
+        break :blk e;
+    };
+    const on = drafter_mod.switchOn(env, false);
+    if (on and !pld_row_exact_logged) {
+        pld_row_exact_logged = true;
+        log.info("[pld-row-exact] PLD verify and rollback forwards run under the row-exact verify switches (MLX_SERVE_PLD_ROW_EXACT=1)\n", .{});
+    }
+    return on;
+}
+
+var pld_round_log_cached: ?bool = null;
+
+/// MLX_SERVE_PLD_ROUND_LOG: a diagnostic, off unless exactly "1". On, each PLD verify round logs one `[pld-round]` record
+/// (its place among the generated tokens, drafted and accepted counts); it changes no computation.
+pub fn pldRoundLogOn() bool {
+    if (pld_round_log_cached) |v| return v;
+    const v = drafter_mod.switchOn(drafter_mod.parseEnv(std.c.getenv("MLX_SERVE_PLD_ROUND_LOG")), false);
+    pld_round_log_cached = v;
+    return v;
+}
+
 pub fn installSuppressMask(xfm: *Transformer, tok: *const Tokenizer, chat_template: []const u8, eos_ids: []const u32) void {
     if (suppressionDisabled()) {
         log.info("[suppress] reserved-token suppression disabled by env\n", .{});
@@ -3134,7 +3165,8 @@ pub const Generator = struct {
             // Spec exit: `next_token_id` is decided but not in the cache.
             // MLX_SERVE_DRAFTER_LOOP_GUARD_PER_TOKEN=1: judge it as the branch above does, so a stop it carries (an EOS,
             // a third pad) wins over the forced tokens, as in one-row decode (a round cut can leave either pending).
-            if (drafter_mod.drafterLoopGuardPerToken(self.xfm.config.isMoe()) and try self.checkStop()) return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = true };
+            // MLX_SERVE_PLD_ROW_EXACT=1 does the same for nextPld's stop cut.
+            if ((drafter_mod.drafterLoopGuardPerToken(self.xfm.config.isMoe()) or pldRowExactOn()) and try self.checkStop()) return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = true };
             try input.append(allocator, self.next_token_id);
             try self.generated_ids.append(allocator, self.next_token_id);
             try emitted.append(allocator, self.next_token_id);
@@ -3419,7 +3451,17 @@ pub const Generator = struct {
         const verify_input = mlx.mlx_array_new_data(verify_input_buf.ptr, &verify_shape, 2, .int32);
         defer _ = mlx.mlx_array_free(verify_input);
 
-        var verify_logits = try xfm.forwardWith(&self.ctx, verify_input);
+        // MLX_SERVE_PLD_ROW_EXACT=1: the verify and the rollback re-forward run under the row-exact switches, as the
+        // drafter's verify and accepted-prefix replay do, so each row rounds as one-row decode would.
+        const pld_row_exact = pldRowExactOn();
+        if (pld_row_exact) {
+            transformer_mod.row_exact_verify = true;
+            transformer_mod.row_exact_verify_moe = xfm.config.isMoe();
+        }
+        const verify_out = xfm.forwardWith(&self.ctx, verify_input);
+        transformer_mod.row_exact_verify = false;
+        transformer_mod.row_exact_verify_moe = false;
+        var verify_logits = try verify_out;
         errdefer _ = mlx.mlx_array_free(verify_logits);
         // verify_logits shape [1, 1+m, V]. Sliced and freed below.
         self.pld_attempted += 1;
@@ -3481,7 +3523,44 @@ pub const Generator = struct {
             self.completion_tokens,
             self.max_tokens,
         );
+        // The drafts the verify matched, for the yield and runtime gates: a stop cut keeps fewer, not by a mismatch.
+        const verify_matched = accepted;
+        // MLX_SERVE_PLD_ROW_EXACT=1: end the round where one-row decode's per-tick stops would end it (the loop
+        // guard, the thinking budget, a forced tool call, an EOS or a third pad), as nextDrafter's per-token loop
+        // guard does. A cut round takes the partial-accept rollback below; under greedy the rejected slot's argmax
+        // is the matched draft[accepted], so the next t1 is one-row decode's next token and the next tick stops
+        // where one-row decode stops.
+        if (pld_row_exact and accepted > 0) {
+            const history_len = self.generated_ids.items.len;
+            try self.generated_ids.ensureUnusedCapacity(allocator, 1 + accepted);
+            self.generated_ids.appendAssumeCapacity(t1);
+            for (draft[0..accepted]) |d| self.generated_ids.appendAssumeCapacity(d);
+            const cut = roundStopCut(
+                self.generated_ids.items,
+                self.loopGuardStart(),
+                history_len,
+                accepted,
+                self.eos_token_ids,
+                self.consecutive_pad,
+                if (self.sampling.think_bound) |b| b.* else null,
+                if (self.sampling.tool_force) |f| f.* else null,
+                self.completion_tokens,
+                self.max_tokens,
+            );
+            self.generated_ids.shrinkRetainingCapacity(history_len);
+            // The kept drafts count toward checkStop's pad run, as one-row decode counts each pending token.
+            self.consecutive_pad = cut.pad_run;
+            if (cut.kept < accepted) {
+                log.info("[pld-stop-cut] round cut at {d} generated tokens ({s}): {d} of {d} accepted drafts kept\n", .{ history_len + 1 + cut.kept, cut.reason, cut.kept, accepted });
+                accepted = cut.kept;
+            }
+        }
         const full_accept = accepted == m;
+        // MLX_SERVE_PLD_ROUND_LOG=1: one record a verify round. t1_at is t1's index among the request's generated tokens;
+        // this round's forward chose the tokens at t1_at + 1 to t1_at + 1 + accepted (the accepted drafts and the next t1).
+        if (pldRoundLogOn()) log.info("[pld-round] t1_at={d} drafted={d} accepted={d} row_exact={d}\n", .{
+            self.generated_ids.items.len, m, accepted, @intFromBool(pld_row_exact),
+        });
 
         // ── Phase 6: Sample new_t1 from per_pos_logits[accepted] ──
         //   - full accept (accepted == m): per_pos_logits[m] predicts the slot
@@ -3543,7 +3622,15 @@ pub const Generator = struct {
             const re_shape = [_]c_int{ 1, re_seq_len };
             const re_input = mlx.mlx_array_new_data(re_input_buf.ptr, &re_shape, 2, .int32);
             defer _ = mlx.mlx_array_free(re_input);
-            const re_logits = try xfm.forwardWith(&self.ctx, re_input);
+            // The accepted prefix rebuilds the cache one-row decode would hold: under the switch, row-exact too.
+            if (pld_row_exact) {
+                transformer_mod.row_exact_verify = true;
+                transformer_mod.row_exact_verify_moe = xfm.config.isMoe();
+            }
+            const re_logits_r = xfm.forwardWith(&self.ctx, re_input);
+            transformer_mod.row_exact_verify = false;
+            transformer_mod.row_exact_verify_moe = false;
+            const re_logits = try re_logits_r;
             _ = mlx.mlx_array_free(re_logits);
         }
 
@@ -3557,7 +3644,7 @@ pub const Generator = struct {
         try self.generated_ids.append(allocator, t1);
         for (draft[0..accepted]) |d| try self.generated_ids.append(allocator, d);
 
-        self.pld_accepted_tokens += accepted;
+        self.pld_accepted_tokens += verify_matched;
         self.advanceStep(num_emit);
 
         // No post-step forward — `next_token_id = new_t1` and exit. The next
@@ -3567,7 +3654,7 @@ pub const Generator = struct {
         // Yield-gate accounting for verify steps (cold steps update in their
         // own branch above).
         self.yield_steps += 1;
-        self.yield_accepted += accepted;
+        self.yield_accepted += verify_matched;
 
         // Runtime acceptance gate: after warmup, if the per-draft acceptance
         // probability is below the threshold, disable speculation for the rest
@@ -5510,9 +5597,9 @@ pub const Generator = struct {
     /// of the generation.
     fn checkDrafterRuntimeGate(self: *Generator) void {
         if (self.spec_disabled_runtime) return;
-        // Acceptance measurement: MLX_SERVE_DRAFTER_NO_GATE=1 keeps drafting on.
-        if (drafter_mod.drafterNoGate()) return;
         const drafts_per_round: u32 = if (self.drafter_block_size >= 1) self.drafter_block_size - 1 else 0;
+        // Off by default on the MoE target at two or more drafts a round; MLX_SERVE_DRAFTER_NO_GATE overrides it.
+        if (drafter_mod.drafterNoGate(drafter_mod.drafterGateDefaultOff(self.xfm.config.isMoe(), drafts_per_round))) return;
         if (!runtimeGateDrafterShouldDisable(self.drafter_attempted, self.drafter_accepted_tokens, drafts_per_round)) return;
         const drafts_proposed: u64 = self.drafter_attempted * @as(u64, drafts_per_round);
         const rate: f32 = if (drafts_proposed > 0)
@@ -9944,6 +10031,188 @@ test "Generator.runtimeGate call sites wire drafter and PLD to their own gates" 
     const pld_body = src[pld_start..pld_end];
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, pld_body, "runtimeGate" ++ "ShouldDisable("));
     try testing.expectEqual(@as(usize, 0), std.mem.count(u8, pld_body, "runtimeGateDrafter" ++ "ShouldDisable("));
+}
+
+test "pldRowExact: the switch is off unless MLX_SERVE_PLD_ROW_EXACT is exactly 1" {
+    // the getter's own path from the parsed value: the test sets the cache the getter fills from the environment
+    const saved = pld_row_exact_cached;
+    defer pld_row_exact_cached = saved;
+    const Case = struct { raw: ?[*:0]const u8, on: bool };
+    const cases = [_]Case{
+        .{ .raw = null, .on = false }, .{ .raw = "1", .on = true }, .{ .raw = "0", .on = false },
+        .{ .raw = "true", .on = false }, .{ .raw = "", .on = false },
+    };
+    for (cases) |c| {
+        pld_row_exact_cached = drafter_mod.parseEnv(c.raw);
+        try testing.expectEqual(c.on, pldRowExactOn());
+    }
+    // the getter fills that cache from this variable and no other
+    const src = @embedFile("generate.zig");
+    const lo = std.mem.indexOf(u8, src, "pub fn pldRowExact" ++ "On() bool {") orelse return error.MissingGetter;
+    const hi = std.mem.indexOfPos(u8, src, lo, "\n}\n") orelse return error.MissingGetterEnd;
+    const getter = src[lo..hi];
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, getter, "\n        const e = drafter_mod.parseEnv(std.c.getenv(\"MLX_SERVE_PLD_ROW_" ++
+        "EXACT\"));\n        pld_row_exact_cached = e;\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, getter, "getenv("));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, getter, "\n    const on = drafter_mod.switchOn(env, " ++ "false);\n"));
+}
+
+test "pldRowExact: nextPld sets the row-exact flags only under the switch, around its two forwards, and always clears them" {
+    const src = @embedFile("generate.zig");
+    const lo = std.mem.indexOf(u8, src, "    pub fn next" ++ "Pld(") orelse return error.MissingNextPld;
+    const hi = std.mem.indexOfPos(u8, src, lo, "\n    pub fn next" ++ "Drafter(") orelse return error.MissingNextDrafter;
+    const body = src[lo..hi];
+    // each guarded forward as whole contiguous lines: the switch, both sets inside it, the forward bound without `try`,
+    // both resets, then the unwrap; a commented-out, moved or extra line breaks the match
+    const verify_block = "\n        const pld_row_exact = pldRowExact" ++ "On();\n" ++
+        "        if (pld_row_exact) {\n" ++
+        "            transformer_mod.row_exact_verify = true;\n" ++
+        "            transformer_mod.row_exact_verify_moe = xfm.config.isMoe();\n" ++
+        "        }\n" ++
+        "        const verify_out = xfm.forward" ++ "With(&self.ctx, verify_input);\n" ++
+        "        transformer_mod.row_exact_verify = false;\n" ++
+        "        transformer_mod.row_exact_verify_moe = false;\n" ++
+        "        var verify_logits = try verify_out;\n";
+    const rollback_block = "\n            if (pld_row_exact) {\n" ++
+        "                transformer_mod.row_exact_verify = true;\n" ++
+        "                transformer_mod.row_exact_verify_moe = xfm.config.isMoe();\n" ++
+        "            }\n" ++
+        "            const re_logits_r = xfm.forward" ++ "With(&self.ctx, re_input);\n" ++
+        "            transformer_mod.row_exact_verify = false;\n" ++
+        "            transformer_mod.row_exact_verify_moe = false;\n" ++
+        "            const re_logits = try re_logits_r;\n";
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, verify_block));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, rollback_block));
+    // the two blocks hold every write of either flag in nextPld, so the third forward (the cold path's one-row forward)
+    // runs with both flags as nextPld found them: cleared, since these blocks and nextDrafter clear them after each forward
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, body, "row_exact_verify = "));
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, body, "row_exact_verify_moe = "));
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, body, "xfm.forward" ++ "With(&self.ctx, "));
+}
+
+test "pldRowExact: greedy PLD rounds cut by roundStopCut stop at one-row decode's loop-guard length and trim" {
+    // The plain decode reply: a distinct opening, then a period-3 cycle the exact tier convicts.
+    var ids: [400]u32 = undefined;
+    for (ids[0..60], 0..) |*t, i| t.* = @intCast(1000 + i);
+    for (ids[60..], 0..) |*t, i| t.* = @intCast(7 + i % 3);
+    const eos = [_]u32{1};
+    const big: u32 = 1 << 30;
+    for ([_]usize{ 0, 30 }) |guard_start| {
+        var ref_len: usize = 0;
+        for (2..ids.len + 1) |len| {
+            if (degenerateTail(ids[@min(guard_start, len)..len]) != null) {
+                ref_len = len;
+                break;
+            }
+        }
+        try testing.expect(ref_len > 60);
+        const ref_start = degenerateTail(ids[guard_start..ref_len]).?.start;
+        // PLD round shapes as (drafted, of which the verify matches): the lookup proposes up to 5 drafts, the
+        // greedy verify accepts the prefix equal to plain decode's next tokens, and a mismatch ends it.
+        const Shape = struct { drafted: u32, matched: u32 };
+        const shapes = [_][]const Shape{
+            &.{.{ .drafted = 5, .matched = 5 }},
+            &.{ .{ .drafted = 5, .matched = 2 }, .{ .drafted = 3, .matched = 0 }, .{ .drafted = 4, .matched = 4 } },
+            &.{ .{ .drafted = 2, .matched = 1 }, .{ .drafted = 5, .matched = 3 } },
+        };
+        var uncut_misses: usize = 0;
+        for (shapes) |pat| {
+            for (0..6) |shift| {
+                for ([_]bool{ true, false }) |cut_on| {
+                    var len: usize = 1 + shift;
+                    var r: usize = 0;
+                    var pad: u32 = 0;
+                    const fired_at: usize = while (len + 1 < ids.len) : (r += 1) {
+                        // The tick's own guard (scheduler.loopGuardTick) on the round's starting length.
+                        if (degenerateTail(ids[@min(guard_start, len)..len]) != null) break len;
+                        const sh = pat[r % pat.len];
+                        const room: u32 = @intCast(ids.len - len - 2);
+                        // Matched drafts are plain decode's own next tokens, so the round's ids are ids[0 .. len + 1 + accepted].
+                        var accepted = capAcceptedForTokenBudget(@min(sh.matched, room), @intCast(len), big);
+                        if (cut_on and accepted > 0) {
+                            const c = roundStopCut(ids[0 .. len + 1 + accepted], guard_start, len, accepted, &eos, pad, null, null, @intCast(len), big);
+                            pad = c.pad_run;
+                            accepted = c.kept;
+                        }
+                        // Greedy: the rejected (or cut) slot's argmax is plain decode's next token, ids[len + 1 + accepted].
+                        len += 1 + accepted;
+                    } else ids.len;
+                    if (cut_on) {
+                        try testing.expectEqual(ref_len, fired_at);
+                        try testing.expectEqual(ref_start, degenerateTail(ids[guard_start..fired_at]).?.start);
+                    } else if (fired_at != ref_len) uncut_misses += 1;
+                }
+            }
+        }
+        // Without the cut the once-a-round cadence stops late on some shapes, so the equality above is the cut's doing.
+        try testing.expect(uncut_misses > 0);
+    }
+}
+
+test "pldRowExact: nextPld runs the stop cut only under the switch, after the token-budget cap and before the accept split" {
+    const src = @embedFile("generate.zig");
+    const lo = std.mem.indexOf(u8, src, "    pub fn next" ++ "Pld(") orelse return error.MissingNextPld;
+    const hi = std.mem.indexOfPos(u8, src, lo, "\n    pub fn next" ++ "Drafter(") orelse return error.MissingNextDrafter;
+    const body = src[lo..hi];
+    // the cap, the matched-count snapshot, the guarded cut and the accept split as whole contiguous lines: a moved,
+    // commented-out or extra line (the cut's assignment, the snapshot after the cut) breaks the match
+    const cut_block = "\n" ++
+        \\        accepted = capAcceptedForTokenBudget(
+        \\            accepted,
+        \\            self.completion_tokens,
+        \\            self.max_tokens,
+        \\        );
+        \\        // The drafts the verify matched, for the yield and runtime gates: a stop cut keeps fewer, not by a mismatch.
+        \\        const verify_matched = accepted;
+        \\        // MLX_SERVE_PLD_ROW_EXACT=1: end the round where one-row decode's per-tick stops would end it (the loop
+        \\        // guard, the thinking budget, a forced tool call, an EOS or a third pad), as nextDrafter's per-token loop
+        \\        // guard does. A cut round takes the partial-accept rollback below; under greedy the rejected slot's argmax
+        \\        // is the matched draft[accepted], so the next t1 is one-row decode's next token and the next tick stops
+        \\        // where one-row decode stops.
+        \\        if (pld_row_exact and accepted > 0) {
+        \\            const history_len = self.generated_ids.items.len;
+        \\            try self.generated_ids.ensureUnusedCapacity(allocator, 1 + accepted);
+        \\            self.generated_ids.appendAssumeCapacity(t1);
+        \\            for (draft[0..accepted]) |d| self.generated_ids.appendAssumeCapacity(d);
+        \\            const cut = roundStopCut(
+        \\                self.generated_ids.items,
+        \\                self.loopGuardStart(),
+        \\                history_len,
+        \\                accepted,
+        \\                self.eos_token_ids,
+        \\                self.consecutive_pad,
+        \\                if (self.sampling.think_bound) |b| b.* else null,
+        \\                if (self.sampling.tool_force) |f| f.* else null,
+        \\                self.completion_tokens,
+        \\                self.max_tokens,
+        \\            );
+        \\            self.generated_ids.shrinkRetainingCapacity(history_len);
+        \\            // The kept drafts count toward checkStop's pad run, as one-row decode counts each pending token.
+        \\            self.consecutive_pad = cut.pad_run;
+        \\            if (cut.kept < accepted) {
+        \\                log.info("[pld-stop-cut] round cut at {d} generated tokens ({s}): {d} of {d} accepted drafts kept\n", .{ history_len + 1 + cut.kept, cut.reason, cut.kept, accepted });
+        \\                accepted = cut.kept;
+        \\            }
+        \\        }
+        \\        const full_accept = accepted == m;
+    ++ "\n";
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, cut_block));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "roundStop" ++ "Cut("));
+    const split = std.mem.indexOf(u8, body, cut_block).? + cut_block.len;
+    const round_log = std.mem.indexOf(u8, body, "[pld-" ++ "round] t1_at=") orelse return error.MissingRoundLog;
+    try testing.expect(split < round_log);
+    // both gate counters take the matched count, each as its one whole line
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "pld_accepted_tokens " ++ "+= "));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\n        self.pld_accepted_tokens += verify_" ++ "matched;\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "yield_accepted " ++ "+= "));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\n        self.yield_accepted += verify_" ++ "matched;\n"));
+    // the spec-exit stop check, as its whole line inside commitForcedTokens, runs under the PLD switch too
+    const cf_lo = std.mem.indexOf(u8, src, "    pub fn commitForced" ++ "Tokens(") orelse return error.MissingCommitForced;
+    const cf_hi = std.mem.indexOfPos(u8, src, cf_lo, "\n    }\n") orelse return error.MissingCommitForcedEnd;
+    const spec_exit = "\n" ++
+        \\            if ((drafter_mod.drafterLoopGuardPerToken(self.xfm.config.isMoe()) or pldRowExactOn()) and try self.checkStop()) return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = true };
+    ++ "\n";
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src[cf_lo..cf_hi], spec_exit));
 }
 
 test "Generator.dflashGateShouldDisable uses accepted yield across block widths" {

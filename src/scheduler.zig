@@ -3138,7 +3138,7 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         };
         drafter_ptr = d;
 
-        // Auto-detect block_size unless the user pinned it explicitly (2 on the MoE target, lab row c20rel).
+        // Auto-detect block_size unless the user pinned it explicitly (3 on the MoE target).
         sch.drafter_block_size = drafter_mod.resolveBlockSize(params.config, params.draft_block_size, params.draft_block_size_explicit);
         if (!params.draft_block_size_explicit) {
             log.info(

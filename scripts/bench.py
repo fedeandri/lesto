@@ -156,8 +156,14 @@ class Server:
         with socket.socket() as s:
             if s.connect_ex(("127.0.0.1", self.port)) == 0:
                 raise CouldNotMeasure(f"port {self.port} is already in use")
+        if not isinstance(self.command, list):
+            raise CouldNotMeasure(f"{self.name}: the server command must be an argv list (fill_argv), never a shell string")
         self.log = open(self.log_path, "a")
-        self.proc = subprocess.Popen(shlex.split(self.command), stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True, env=self.env)
+        try:
+            self.proc = subprocess.Popen(self.command, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True, env=self.env)
+        except OSError as e:
+            self.log.close()
+            raise CouldNotMeasure(f"{self.name} could not start: {e}")
         deadline = time.monotonic() + START_TIMEOUT_S
         try:
             while True:
@@ -546,7 +552,8 @@ def cell_decode_valid(records):
 
 
 NOISE_MAX_AGE_S = 24 * 3600  # a noise source finished at most this long before the reading job started
-EXACT_SCOPE = "byte-identical on general-70 (English and Italian, 1k to 16k) on this machine"
+EXACT_SCOPE_ORDER = "for this request order and prefix-cache budget"  # Exact holds for one request sequence and one cache budget (docs/benchmark.md, Exact)
+EXACT_SCOPE = f"byte-identical on general-70 (English and Italian, 1k to 16k) on this machine, {EXACT_SCOPE_ORDER}"
 EXACT_SCOPE_LATIN_HEAD = "English and Italian; the Latin head changes other languages' output"
 LIMIT_LINE = ("LIMIT L0ref determinism not checked (no second reference cell); "
               "the S0 repeat covers the standard checkpoint only")
@@ -619,8 +626,10 @@ def reply_digest(hashes):
     return hashlib.sha256("\n".join(hashes).encode()).hexdigest()
 
 
-def exact_line(cell, ref, keys, hashes, dropped):
-    """EXACT PASS, FAIL or NONE for one cell against its reference cell (docs/benchmark.md, Exact). hashes: {cell: {(conv, turn): sha256}}."""
+def exact_line(cell, ref, keys, hashes, dropped, cached):
+    """EXACT PASS, FAIL or NONE for one cell against its reference cell (docs/benchmark.md, Exact). hashes: {cell: {(conv, turn): sha256}};
+    cached: {cell: {(conv, turn): cached tokens}}. A FAIL counts its differing turns whose cached tokens differ from the reference
+    cell's: those reused other prefix-cache rows (a cache-state difference), and they still fail."""
     if not keys:
         return f"EXACT NONE {cell} (the set has no turns, so no hash was compared)"
     if cell in dropped:
@@ -634,7 +643,10 @@ def exact_line(cell, ref, keys, hashes, dropped):
     differ = [k for k in keys if a[k] != b[k]]
     if not differ:
         return f"EXACT PASS {cell}"
-    return f"EXACT FAIL {cell} ({len(differ)} of {len(keys)} differ, first at {differ[0][0]} turn {differ[0][1]})"
+    ca, cb = cached.get(cell, {}), cached.get(ref, {})
+    unlike = sum(1 for k in differ if ca.get(k) != cb.get(k))
+    return (f"EXACT FAIL {cell} ({len(differ)} of {len(keys)} differ, first at {differ[0][0]} turn {differ[0][1]}; "
+            f"{unlike} of them with cached tokens unlike the reference's)")
 
 
 GENERAL_70_SHA256 = "82edd95dd87a6bf99c8b20f07118169c34f83d8d3bfa6538d16ef5c3116aa791"  # the published general-70 file, also in its SOURCES.md
@@ -656,9 +668,9 @@ def exact_scope(meta, name):
     if used.get("sha256") and used.get("sha256") == published:
         scope = EXACT_SCOPE
     elif used.get("sha256"):
-        scope = f"byte-identical on the set '{used.get('name')}' (sha256 {used['sha256'][:12]}, {used.get('conversations')} conversations), not the published general-70, on this machine"
+        scope = f"byte-identical on the set '{used.get('name')}' (sha256 {used['sha256'][:12]}, {used.get('conversations')} conversations), not the published general-70, on this machine, {EXACT_SCOPE_ORDER}"
     else:
-        scope = "byte-identical on a set that was not recorded, not the published general-70, on this machine"
+        scope = f"byte-identical on a set that was not recorded, not the published general-70, on this machine, {EXACT_SCOPE_ORDER}"
     if cell.get("checkpoint", meta.get("checkpoint")) == "lesto" and "MLX_SERVE_LATIN_HEAD_OFF" not in (cell.get("env") or {}):
         scope += "; " + EXACT_SCOPE_LATIN_HEAD
     return scope
@@ -733,13 +745,14 @@ def general_verdicts(meta, turns, convs, det_line=None):
     if meta.get("smoke"):
         return lines, None
     keys, blocks = turn_keys(convs), sorted({c["block"] for c in convs})
-    hashes = {}
+    hashes, cached = {}, {}
     for t in turns:
         hashes.setdefault(t["cell"], {})[(t["conv"], t["turn"])] = t["sha256"]
+        cached.setdefault(t["cell"], {})[(t["conv"], t["turn"])] = t.get("cached_tokens")
     exact = {}
     if mode != "general-field":
         for name in names[1:]:
-            line = exact_line(name, names[0], keys, hashes, dropped)
+            line = exact_line(name, names[0], keys, hashes, dropped, cached)
             exact[name] = line
             lines.append(line)
             if line.startswith("EXACT PASS"):
@@ -807,6 +820,27 @@ def missing_log_lines(log_path, start, must):
     return [m for m in must if m not in lines]
 
 
+HOT_CACHE_LINE = re.compile(r"Hot prefix cache: ENABLED \((capacity=[0-9]+, mem-cap=(?:[0-9]+\.[0-9] MB|unlimited))\)")
+
+
+def logged_cache_budget(log_path, start):
+    """The hot prefix cache budget a Lesto server logged after byte offset start: 'capacity=<n>, mem-cap=<MB> MB' from its whole
+    line `Hot prefix cache: ENABLED (capacity=<n>, mem-cap=<MB> MB)` (docs/benchmark.md, What a job serves). Lesto may clamp the
+    --prefix-cache-mem ask against free GPU memory (a cell with a drafter loads more weights), so the logged line, not the flag,
+    is the budget the cell served with. A line counts only at column 0 (a request preview quotes text indented). No such line,
+    more than one, or a cache that is off or SSD only raises CouldNotMeasure."""
+    with open(log_path, "rb") as f:
+        f.seek(start)
+        lines = [line.rstrip() for line in f.read().decode("utf-8", "replace").split("\n")]
+    hits = [line for line in lines if line.startswith("Hot prefix cache: ") or line.startswith("Prefix cache: ")]
+    if len(hits) != 1:
+        raise CouldNotMeasure(f"the server log has {len(hits)} prefix cache lines, not one 'Hot prefix cache: ENABLED (...)'")
+    m = HOT_CACHE_LINE.fullmatch(hits[0])
+    if not m:
+        raise CouldNotMeasure(f"the server's prefix cache is not a RAM budget: '{hits[0]}'")
+    return m.group(1)
+
+
 def run_general(args):
     config = json.loads(Path(args.config).read_text())
     problem = general_args_problem(args)
@@ -871,7 +905,8 @@ def run_general(args):
             "cells": cells, "reference_cell": cells[0]["name"],
             "checkpoints": {c: {"path": config["checkpoints"][c], "fingerprint": fingerprint(os.path.expanduser(config["checkpoints"][c]))} for c in sorted(used)},
             "drafters": {}, "engines": {}, "dropped": {}, "prompt_check_skipped": [],
-            "macmon": bool(macmon_path), "cooldown": [], "clock_mhz": {}, "clock_flags": [], "swap_flag": {}, "cell_state": {}}
+            "macmon": bool(macmon_path), "cooldown": [], "clock_mhz": {}, "clock_flags": [], "swap_flag": {}, "cell_state": {},
+            "prefix_cache": {}}  # per Lesto cell and block, the budget its server logged (logged_cache_budget)
     if isinstance(args.smoke, str):
         meta["smoke_conversation"] = args.smoke
     commands = {}
@@ -882,24 +917,42 @@ def run_general(args):
         link = model_dir / Path(path).name
         if not link.exists():
             link.symlink_to(path)
-        commands[cell["name"]] = fill(spec["command"], dict(values, model=path, model_dir=model_dir, drafter=drafter_path, port=args.port))
+        meta["engines"].setdefault(cell["engine"], {"version": None, "command": spec["command"], "drafter": spec.get("drafter"),
+                                                    "log_must": spec.get("log_must") or [], "thinking_off": spec.get("thinking_off") or {}})
+    write_meta = lambda: (out_dir / "meta.json").write_text(json.dumps(scrub_home(meta), indent=1) + "\n")
+
+    def refuse(engine, why):
+        meta["refused"] = f"{engine}: {why}"
+        write_meta()
+        print(f"refused: {engine}: {why}", flush=True)
+        return 2
+    # Before any server starts: every cell's server program is an executable file, every engine states one closed version rule
+    # and passes it (a Lesto engine names its commit); each cell reads it again after its rest, right before its first server
+    # (serve_block). lesto_versions holds every Lesto engine's line and sha (is_lesto_engine: the build under test and a previous
+    # release); lesto_version and lesto_sha are the first build under test's ({lesto}).
+    for cell in cells:
+        spec, path, drafter_path = specs[cell["name"]]
+        try:
+            commands[cell["name"]] = fill_argv(spec["command"], dict(values, model=path, model_dir=out_dir / "model-dirs" / cell["checkpoint"],
+                                                                     drafter=drafter_path, port=args.port))
+            check_executable(commands[cell["name"]][0])
+        except CouldNotMeasure as e:
+            return refuse(cell["engine"], e)
         if drafter_path:
             meta["drafters"][spec["drafter"]] = {"path": config["drafters"][spec["drafter"]], "fingerprint": fingerprint(drafter_path)}
-        print(f"{cell['name']}: {commands[cell['name']]}", flush=True)
-        meta["engines"].setdefault(cell["engine"], {"version": shell_output(fill(spec["version"], values)) if spec.get("version") else "(not stated)",
-                                                    "command": spec["command"], "drafter": spec.get("drafter"), "log_must": spec.get("log_must") or [], "thinking_off": spec.get("thinking_off") or {}})
-    write_meta = lambda: (out_dir / "meta.json").write_text(json.dumps(scrub_home(meta), indent=1) + "\n")
-    lesto_engine = next((c["engine"] for c in cells if specs[c["name"]][0]["command"].lstrip().startswith("{lesto}")), None)
+        print(f"{cell['name']}: {shlex.join(commands[cell['name']])}", flush=True)
     meta["lesto_version"] = meta["lesto_sha"] = None
-    if lesto_engine:
+    meta["lesto_versions"] = {}
+    for engine in dict.fromkeys(c["engine"] for c in cells):
         try:
-            version_command = config["engines"][lesto_engine].get("version")
-            meta["lesto_version"], meta["lesto_sha"] = lesto_version_line(shell_output(fill(version_command, values), keep=None) if version_command else "")
-        except CouldNotMeasure as e:  # a run that cannot name the Lesto commit it served is refused before any server starts
-            meta["refused"] = str(e)
-            write_meta()
-            print(f"refused: {e}", flush=True)
-            return 2
+            version, sha = read_engine_version(config["engines"][engine], values)
+        except CouldNotMeasure as e:
+            return refuse(engine, e)
+        meta["engines"][engine]["version"] = version
+        if is_lesto_engine(config["engines"][engine]):
+            meta["lesto_versions"][engine] = {"version": version, "sha": sha}
+            if meta["lesto_sha"] is None and is_lesto_command(config["engines"][engine]["command"]):
+                meta["lesto_version"], meta["lesto_sha"] = version, sha  # the build under test's, never a previous release's
     write_meta()
     files = {name: open(out_dir / f"{name}.jsonl", "w") for name in ("turns", "first-events.local", "replies.local")}
     dropped, turn_one_prompts = meta["dropped"], {c["name"]: {} for c in cells}
@@ -912,7 +965,7 @@ def run_general(args):
 
     def cell_env(name):
         """Lesto servers get the closed environment, every other engine the parent's (docs/benchmark.md, What a job serves)."""
-        if specs[name][0]["command"].lstrip().startswith("{lesto}"):
+        if is_lesto_engine(specs[name][0]):
             return closed_env(by_name[name]["env"])
         return server_env(by_name[name])
 
@@ -920,15 +973,27 @@ def run_general(args):
         if name in dropped:
             return
         cell, spec = by_name[name], specs[name][0]
-        if "engine_version" not in cell:
-            cell["engine_version"] = shell_output(fill(spec["version"], values)) if spec.get("version") else "(not stated)"
-            cell["engine_version_read_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         log_path = out_dir / f"server-{name}.log"
         log_start = log_path.stat().st_size if log_path.exists() else 0
         cool = cooldown(macmon_path, rest_s=args.rest)  # the rest applies only when no GPU temperature is read, the first start too
         if macmon_path:
             meta["cooldown"].append(dict(cell=name, block=block, **cool))
             print(f"{name}: block {block}: GPU {cool['start_c']} C before, {cool['end_c']} C after {cool['waited_s']} s", flush=True)
+        if "engine_version" not in cell:
+            # read again after the rest, right before the cell's first server: a version that changed since the job's own read,
+            # or that no longer passes its rule, drops the cell
+            try:
+                version, sha = read_engine_version(spec, values)
+                want = meta["engines"][cell["engine"]]["version"]
+                if version != want:
+                    raise CouldNotMeasure(f"the version now reads '{version}', the job started with '{want}'")
+            except CouldNotMeasure as e:
+                dropped[name] = f"{name}: {e}"
+                write_meta()
+                print(f"dropped: {name}: {e}", flush=True)
+                return
+            cell["engine_version"] = version
+            cell["engine_version_read_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         state = meta["cell_state"].setdefault(name, {})[str(block)] = {"load_1m": load_1m()}  # read right before the server starts
         try:
             swap_before = swap_used()
@@ -974,6 +1039,9 @@ def run_general(args):
             missing = missing_log_lines(log_path, log_start, spec.get("log_must") or [])
             if missing:
                 raise CouldNotMeasure(f"mode did not run: the server log lacks the line '{missing[0]}'")
+            if is_lesto_engine(spec):
+                meta["prefix_cache"].setdefault(name, {})[str(block)] = logged_cache_budget(log_path, log_start)
+                write_meta()
         except CouldNotMeasure as e:
             dropped[name] = str(e)
             write_meta()
@@ -998,7 +1066,8 @@ def run_general(args):
                         return
 
     def check_round(block, block_convs):
-        """A cell whose turn-1 prompt token count differs from the reference cell's for the same messages is dropped whole."""
+        """A cell whose turn-1 prompt token count differs from the reference cell's for the same messages is dropped whole, and so
+        is a Lesto cell whose logged prefix cache budget for the block differs from the reference cell's (docs/benchmark.md)."""
         check_determinism(blocks.index(block) + 1, block_convs)
         ref = order[0]
         if ref in dropped:
@@ -1011,6 +1080,13 @@ def run_general(args):
                     dropped[name] = f"{name} {conv['id']}: turn-1 prompt of {a} tokens, the reference cell {ref} has {b}"
                     write_meta()
                     print(f"dropped: {name}: {dropped[name]}", flush=True)
+        want = meta["prefix_cache"].get(ref, {}).get(str(block))
+        for name in order[1:]:
+            got = meta["prefix_cache"].get(name, {}).get(str(block))
+            if name not in dropped and want is not None and got is not None and got != want:
+                dropped[name] = f"{name} block {block}: prefix cache {got}, the reference cell {ref} logged {want}"
+                write_meta()
+                print(f"dropped: {name}: {dropped[name]}", flush=True)
 
     def fill_decode_speeds():
         """After the last round: one more start of the reference cell's server counts each first text event's tokens through its
@@ -1140,29 +1216,138 @@ def fingerprint(path):
     return h.hexdigest()
 
 
-LESTO_VERSION_PREFIX = "lesto "  # src/version.zig writeReport: the version line is "lesto <version> (base mlx-serve <base>)"
-LESTO_VERSION_SHA = re.compile(r"-([0-9a-f]{7,40})$")  # the version word ends -<sha>, as -Dversion=<version>-<sha> sets it
+def is_lesto_command(command):
+    """True for an engine whose server command starts with {lesto}: the build under test (docs/benchmark.md, What a job serves)."""
+    return command.lstrip().startswith("{lesto}")
 
 
-def lesto_version_line(text):
-    """(version line, commit sha) from `lesto --version` output. The version line is the one line that starts with
-    LESTO_VERSION_PREFIX at column 0: Lesto can print other lines (a [mem] line) before it, and the mlx and mlx-c lines after
-    it carry their own shas, so the first line and a sha anywhere in the text are both wrong. The sha is the version word's
-    last part after a hyphen, 7 to 40 lower-case hex characters, which a build sets with -Dversion=<version>-<sha>; a date or
-    a release number elsewhere in the word is never taken for it. text must be the whole output (shell_output with keep=None). Raises
-    CouldNotMeasure when there is no such line, more than one, or no sha in it (docs/benchmark.md, What a job serves)."""
-    lines = [line.rstrip() for line in text.split("\n") if line.startswith(LESTO_VERSION_PREFIX)]
-    if len(lines) != 1:
-        raise CouldNotMeasure(f"lesto --version printed {len(lines)} lines starting '{LESTO_VERSION_PREFIX}', not one version line")
-    word = lines[0][len(LESTO_VERSION_PREFIX):].split(" ", 1)[0]
-    sha = LESTO_VERSION_SHA.search(word)
-    if not sha:
-        raise CouldNotMeasure(f"the Lesto version line '{lines[0]}' carries no commit sha: build Lesto with -Dversion=<version>-<sha>")
-    return lines[0], sha.group(1)
+LESTO_VERSION_PREFIX = "lesto "  # src/version.zig writeReport: "lesto <version> (base mlx-serve <base>)"
+
+
+def is_lesto_engine(spec):
+    """True for a Lesto engine, the build under test or a previous release, decided by its closed version rule alone:
+    version_prefix "lesto ", whose release word must carry -<sha>. A Lesto engine gets the closed server environment and is
+    recorded under lesto_versions (method 3) or as lesto_version and lesto_sha (quality). An engine whose command starts with
+    {lesto} or {previous} must state this rule (version_rule refuses it otherwise)."""
+    return spec.get("version_prefix") == LESTO_VERSION_PREFIX
+
+
+def uses_lesto_placeholder(spec):
+    command = (spec.get("command") or "").lstrip()
+    return command.startswith("{lesto}") or command.startswith("{previous}")
+
+
+# The release word: three or four dot-separated digit runs. Each repeated group starts with a literal dot, so a match has one way
+# through: no ambiguous repeat, so fullmatch runs in linear time on any input. The sha suffix is 7 to 40 lower-case hex characters.
+RELEASE_WORD = re.compile(r"[0-9]+(?:\.[0-9]+){2,3}")
+SHA_WORD = re.compile(r"[0-9a-f]{7,40}")
+PACKAGE_VERSION_CODE = "import importlib.metadata as m, sys; print(m.version(sys.argv[1]))"
+
+
+def fill_argv(template, values):
+    """A command template as an argv list: split once, then each placeholder filled inside its own argument, so a filled path
+    with spaces or an apostrophe stays one argument and is never parsed by a shell or by shlex. A leading ~ in the program is
+    expanded."""
+    try:
+        argv = [fill(token, values) for token in shlex.split(template)]
+    except ValueError as e:
+        raise CouldNotMeasure(f"the command template cannot be split: {e}")
+    if not argv:
+        raise CouldNotMeasure("the command is empty")
+    argv[0] = os.path.expanduser(argv[0])
+    return argv
+
+
+def check_executable(program):
+    """CouldNotMeasure unless program is an executable file: a path when it holds a slash, else a name found on PATH."""
+    found = program if "/" in program else shutil.which(program)
+    if not found or not os.path.isfile(found) or not os.access(found, os.X_OK):
+        raise CouldNotMeasure(f"'{program}' is not an executable file")
+
+
+def version_rule(spec):
+    """The engine's one version rule: ("prefix", <prefix>) or ("package", <absolute python>, <dist>). CouldNotMeasure when the
+    engine states no rule or two, or a malformed one; a Lesto engine's rule must be version_prefix."""
+    has_prefix, has_package = "version_prefix" in spec, "version_package" in spec
+    if has_prefix == has_package:
+        raise CouldNotMeasure("the engine must state exactly one version rule, version_prefix or version_package")
+    if has_prefix:
+        prefix = spec["version_prefix"]
+        if not isinstance(prefix, str) or not prefix.endswith(" ") or not prefix.strip() or not isinstance(spec.get("version"), str):
+            raise CouldNotMeasure("version_prefix must be a word followed by one space, beside a version command")
+        if uses_lesto_placeholder(spec) and prefix != LESTO_VERSION_PREFIX:
+            raise CouldNotMeasure(f"an engine served from {{lesto}} or {{previous}} must state version_prefix '{LESTO_VERSION_PREFIX}'")
+        return ("prefix", prefix)
+    if uses_lesto_placeholder(spec):
+        raise CouldNotMeasure(f"an engine served from {{lesto}} or {{previous}} must state version_prefix '{LESTO_VERSION_PREFIX}'")
+    package = spec["version_package"]
+    if not (isinstance(package, dict) and set(package) == {"python", "dist"} and all(isinstance(v, str) and v for v in package.values())):
+        raise CouldNotMeasure("version_package must be {\"python\": <absolute path>, \"dist\": <name>}")
+    python = os.path.expanduser(package["python"])
+    if not os.path.isabs(python):
+        raise CouldNotMeasure(f"version_package's python '{package['python']}' is not an absolute path")
+    return ("package", python, package["dist"])
+
+
+def version_stdout(argv, env=None):
+    """The whole stdout of a version command run as argv (no shell), unstripped; CouldNotMeasure when it cannot run, runs over
+    60 s or exits non-zero."""
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        raise CouldNotMeasure(f"the version command could not run: {e}")
+    if p.returncode != 0:
+        raise CouldNotMeasure(f"the version command exited with {p.returncode}")
+    return p.stdout
+
+
+def release_and_sha(word, sha_required):
+    """(release, sha or None) of a version word; CouldNotMeasure unless it is a release word, followed by -<sha> exactly when
+    sha_required."""
+    release, sha = word, None
+    if sha_required:
+        release, dash, sha = word.rpartition("-")
+        if not dash or not SHA_WORD.fullmatch(sha):
+            raise CouldNotMeasure(f"the version '{word}' carries no commit sha: build Lesto with -Dversion=<version>-<sha>")
+    if not RELEASE_WORD.fullmatch(release):
+        raise CouldNotMeasure(f"'{release}' is not a release number (three or four dot-separated numbers)")
+    return release, sha
+
+
+def read_engine_version(spec, values):
+    """(the version recorded for an engine, its commit sha or None), by the engine's one closed rule (docs/benchmark.md, Other
+    engines); CouldNotMeasure when the rule is missing, doubled or malformed, the command fails, or the version is empty or not
+    recognised. The output is split on newline characters only.
+    - version_prefix <prefix>: the one line of the "version" command's stdout that starts with <prefix>, whose next word (up to
+      a space or the line's end) is a release word, with -<sha> for a Lesto engine; recorded as that line.
+    - version_package: the venv python, run with -I and an empty environment, prints the distribution's installed version, one
+      release word and a newline; recorded as "<dist> <version>"."""
+    rule = version_rule(spec)
+    if rule[0] == "prefix":
+        prefix = rule[1]
+        lines = [line for line in version_stdout(fill_argv(spec["version"], values)).split("\n") if line.startswith(prefix)]
+        if len(lines) != 1:
+            raise CouldNotMeasure(f"the version command printed {len(lines)} lines starting '{prefix}', not one version line")
+        _, sha = release_and_sha(lines[0][len(prefix):].split(" ", 1)[0], is_lesto_engine(spec))
+        return lines[0], sha
+    _, python, dist = rule
+    text = version_stdout([python, "-I", "-c", PACKAGE_VERSION_CODE, dist], env={})
+    if text.count("\n") != 1 or not text.endswith("\n"):
+        raise CouldNotMeasure(f"the installed {dist} reports '{text.strip()}', not one version line")
+    release_and_sha(text[:-1], False)
+    return f"{dist} {text[:-1]}", None
+
+
+def method2_version(spec, values):
+    """Method 2's version record, which never refuses a run: the closed rule's reading, or why it could not be read."""
+    try:
+        return read_engine_version(spec, values)[0]
+    except CouldNotMeasure as e:
+        return f"(not read: {e})"
 
 
 def shell_output(command, keep=3):
-    """A command's stdout, its first keep lines (all with keep=None: the Lesto version line is looked for in the whole output)."""
+    """A fixed system command's stdout (sysctl), its first keep lines."""
     try:
         p = subprocess.run(shlex.split(command), capture_output=True, text=True, timeout=60)
         return "\n".join(p.stdout.strip().splitlines()[:keep]) or f"(exit {p.returncode}, no output)"
@@ -1259,13 +1444,17 @@ def run(args):
         link = model_dir / Path(path).name
         if not link.exists():
             link.symlink_to(path)
-        commands[cell] = fill(spec["command"], dict(values, model=path, model_dir=model_dir, drafter=drafter_path, port=args.port))
+        try:
+            commands[cell] = fill_argv(spec["command"], dict(values, model=path, model_dir=model_dir, drafter=drafter_path, port=args.port))
+            check_executable(commands[cell][0])
+        except CouldNotMeasure as e:
+            print(f"refused: {cell}: {e}", flush=True)
+            return 2
         if drafter_path:
             meta["drafters"][spec["drafter"]] = {"path": drafter_path, "fingerprint": fingerprint(drafter_path)}
-        print(f"{cell}: {commands[cell]}", flush=True)
+        print(f"{cell}: {shlex.join(commands[cell])}", flush=True)
         engine = cell.split("/")[0]
-        meta["engines"].setdefault(engine, {"version": shell_output(fill(spec["version"], values)) if spec.get("version") else "(not stated)",
-                                            "command": spec["command"]})
+        meta["engines"].setdefault(engine, {"version": method2_version(spec, values), "command": spec["command"]})
     write_meta = lambda: (out_dir / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
     write_meta()
     run_id, counter = int(time.time()), [0]

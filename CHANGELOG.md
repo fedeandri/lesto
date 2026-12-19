@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.30.2
+
+- With a drafter on the 26B-A4B model, a request drafts at block size 3 by default (two drafts a round, was 2); `--draft-block-size <n>` still sets another.
+- At two or more drafts a round on that model, the drafter's acceptance gate is off by default, so a request keeps drafting to its end. With the gate on at two drafts a round, its 5-round warm-up stopped drafting on requests that later accepted well. `MLX_SERVE_DRAFTER_NO_GATE=0` keeps the gate at every block size, `=1` turns it off at every block size; at block size 2 it stays on by default. Replies are identical to 0.30.1's.
+- `MLX_SERVE_PLD_ROW_EXACT=1` (off by default, and prompt lookup decoding itself stays off by default): with `--pld` on, the PLD check, its rollback and its stops follow one-row decoding, so PLD replies match plain decoding. It is slower than plain decoding on general text, so it is for measurements only.
+
 ## 0.30.1
 
 - On macOS 14, a drafting request on the 26B-A4B model no longer fails (HTTP 500) at its first check: the kernel behind `MLX_SERVE_DOWNRED_ROWS_SPLIT` used a lambda in its Metal source, which macOS 14's run-time Metal compiler refuses. The kernel computes the same bits without it. A new unit test (`metal lambda guard`) fails on a lambda in any Metal source Lesto compiles at run time, outside the files that only run on M5 neural accelerators.

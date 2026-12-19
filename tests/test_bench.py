@@ -35,7 +35,7 @@ class Tmp(unittest.TestCase):
         self.record = self.dir / "requests.jsonl"
 
     def engine(self, flags=""):
-        return {"command": f"{sys.executable} {FAKE} --port {{port}} --record {self.record} {flags}", "version": f"{sys.executable} -c \"print('fake 1.0')\""}
+        return {"command": f"{sys.executable} {FAKE} --port {{port}} --record {self.record} {flags}", "version": f"{sys.executable} -c \"print('fake 1.0.0')\"", "version_prefix": "fake "}
 
     def config(self, engines, cold, warm):
         path = self.dir / "config.json"
@@ -60,7 +60,7 @@ class RunTests(Tmp):
         self.assertTrue(all(r["tokens"] == bench.MAX_TOKENS and r["ttft"] > 0 and r["decode_tps"] > 0 for r in data["cold"]))
         self.assertTrue(data["meta"]["smoke"])
         self.assertEqual(data["meta"]["method_version"], bench.METHOD_VERSION)
-        self.assertIn("fake 1.0", data["meta"]["engines"]["a"]["version"])
+        self.assertIn("fake 1.0.0", data["meta"]["engines"]["a"]["version"])
         self.assertEqual(len(data["meta"]["checkpoints"]["c"]["fingerprint"]), 64)
         requests = [json.loads(line) for line in open(self.record)]
         measured = [r for r in requests if r["messages"][0]["content"] != "Say OK."]
@@ -217,7 +217,7 @@ class CleanupTests(Tmp):
 p = subprocess.Popen([{sys.executable!r}, {str(FAKE)!r}, "--port", "{port}", "--record", {str(self.record)!r}])
 open({str(pidfile)!r}, "w").write(str(p.pid))
 """)
-        server = bench.Server("x", f"{sys.executable} {launcher}", port, self.dir / "s.log")
+        server = bench.Server("x", [sys.executable, str(launcher)], port, self.dir / "s.log")
         with self.assertRaises(bench.CouldNotMeasure):  # the launcher exits, which reads as a failed start
             with server:
                 pass
