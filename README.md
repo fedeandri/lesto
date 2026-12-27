@@ -1,8 +1,8 @@
-Lesto is an inference engine that runs Gemma 4 models on Apple silicon Macs.
+Lesto is a fast inference engine for Gemma 4 on Apple silicon Macs.
 
-It is a personal experiment, shared as it is. I built it to learn how inference engines work, and because I build AI text and voice agents and wanted a local alternative to OpenAI models, fast enough to replace them in those agents. It is Gemma 4 only for now because most of the agents I build for my clients speak Italian, and of the models I tested, Gemma 4 speaks the best Italian natively. I may add other models later, if I find one worth testing.
+It is an independent project, developed and tested by one person. It is still before version 1.0, so settings can change between releases, and support is best effort. I built it to learn how inference engines work, and because I build AI text and voice agents and wanted a local alternative to OpenAI models, fast enough to replace them in those agents. It is Gemma 4 only for now because most of the agents I build for my clients speak Italian, and of the models I tested, Gemma 4 speaks the best Italian natively. I may add other models later, if I find one worth testing.
 
-Lesto starts from [mlx-serve](https://github.com/ddalcu/mlx-serve) by David Dalcu, a much broader project. I removed every other model family, media type and platform, then tuned what was left for Gemma 4 text. If you need images, other models or a maintained product, use mlx-serve or [mlx-lm](https://github.com/ml-explore/mlx-lm).
+Lesto starts from [mlx-serve](https://github.com/ddalcu/mlx-serve) by David Dalcu, a much broader project. I removed every other model family, media type and platform, then tuned what was left for Gemma 4 text. If you need images or other models, use mlx-serve or [mlx-lm](https://github.com/ml-explore/mlx-lm).
 
 On an M4 Pro, one user at a time, Lesto 0.21.1 decoded Gemma 4 26B-A4B 22 to 30% faster than five other Mac engines at a 1k-token prompt, and 28 to 60% faster at 8k (measured 2026-11-06 with the earlier benchmark prompt).
 
@@ -103,7 +103,7 @@ With `--prefix-cache-disk`, Lesto uses the SSD prefix cache and leaves the ring 
 
 ## The checkpoint
 
-Engine and checkpoint are one experiment. [The checkpoint](https://huggingface.co/xpressionist/lesto-gemma-4-26b-a4b-text-4bit) is a 14.2 GB 4-bit quantization of Gemma 4 26B-A4B, in standard MLX format, with two changes:
+Engine and checkpoint are developed together. [The checkpoint](https://huggingface.co/xpressionist/lesto-gemma-4-26b-a4b-text-4bit) is a 14.2 GB 4-bit quantization of Gemma 4 26B-A4B, in standard MLX format, with two changes:
 
 - **Attention and dense layers rounded with more care.** They stay at 4 bits; the rounding weighs each input by how much it matters in sample text. On one next-token test against the source model, lower is closer: the standard 4-bit scores 0.308, this one 0.140, the 8-bit 0.023. The [card](https://huggingface.co/xpressionist/lesto-gemma-4-26b-a4b-text-4bit) has the counts and their limits.
 - **A Latin-script output head.** Lesto scores only the output tokens whose text is Latin script, so it reads fewer weights for each token and decodes faster. It is on by default with this checkpoint. **Replies in other scripts need it off:** set `LESTO_LATIN_HEAD_OFF=1` for Russian, Chinese, Arabic, Greek, Vietnamese or emoji, or those replies come out wrong. It also leaves out some Latin letters, such as the Azerbaijani ə and the dotted letters used for Sanskrit names (ṣ, ṃ): in an English or Italian reply such a name can come out misspelled unless the head is off. The card lists what I checked.

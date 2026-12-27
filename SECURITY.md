@@ -11,7 +11,7 @@
 
 Use GitHub's private vulnerability reporting on this repository (the Security tab, "Report a vulnerability"). Please do not open a public issue for a vulnerability. Include a description, the steps to reproduce it, its impact and a fix if you have one.
 
-Lesto is a personal project: reports are read, and fixes are made when time allows, with no promised response time.
+Lesto is an independent project, developed by one person: reports are read, and fixes are made when time allows, with no promised response time.
 
 ## Security model
 

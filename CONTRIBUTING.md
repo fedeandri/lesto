@@ -1,6 +1,6 @@
 # Contributing
 
-Lesto is a personal project, published as it is. Issues are read; pull requests are not expected and may go unreviewed.
+Lesto is an independent project, developed by one person, and support is best effort. Issues are read; pull requests are not expected and may go unreviewed.
 
 ## Build
 
