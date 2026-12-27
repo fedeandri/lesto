@@ -9,7 +9,7 @@
 # --prefill-chunk 1024 on E2B). Greedy output must be byte-identical either
 # way — interleaving reorders ticks, never math.
 #
-# Two arms, same binary: MLX_SERVE_PREFILL_INTERLEAVE=0 vs default-on.
+# Two arms, same binary: LESTO_PREFILL_INTERLEAVE=0 vs default-on.
 # Asserts: [1] the on arm logs "[interleave] engaged" and the off arm doesn't;
 # [2] the on arm's max inter-token gap is under half the off arm's;
 # [3] stream A's output hash matches across arms.
@@ -25,7 +25,7 @@ set -u
 
 PORT="${1:-11487}"
 BINARY="${BINARY:-./zig-out/bin/lesto}"
-MODEL="${INTERLEAVE_TEST_MODEL:-$HOME/.mlx-serve/models/mlx-community/gemma-4-E2B-it-qat-4bit}"
+MODEL="${INTERLEAVE_TEST_MODEL:-$HOME/.lesto/models/mlx-community/gemma-4-E2B-it-qat-4bit}"
 WORK="$(mktemp -d)"
 SERVER_PID=""
 
@@ -67,10 +67,10 @@ def stream(payload, stamps, parts):
                         parts.append(d)
 
 a_st, a_tx, b_st = [], [], []
-a = {"model": "mlx-serve", "temperature": 0.0, "max_tokens": 500, "stream": True,
+a = {"model": "lesto", "temperature": 0.0, "max_tokens": 500, "stream": True,
      "messages": [{"role": "user", "content": "Count from 1 to 200, one number per line."}]}
 words = " ".join(f"w{i}" for i in range(B_WORDS))
-b = {"model": "mlx-serve", "temperature": 0.0, "max_tokens": 4, "stream": True,
+b = {"model": "lesto", "temperature": 0.0, "max_tokens": 4, "stream": True,
      "messages": [{"role": "user", "content": f"Summarize in one word. {words}"}]}
 ta = threading.Thread(target=stream, args=(a, a_st, a_tx))
 ta.start()
@@ -88,7 +88,7 @@ PYEOF
 run_arm() {
     local arm="$1" env_val="$2" b_words="${3:-1200}" share="${4:-0}"
     local log="$WORK/$arm.log"
-    MLX_SERVE_PREFILL_INTERLEAVE="$env_val" "$BINARY" --serve --model "$MODEL" \
+    LESTO_PREFILL_INTERLEAVE="$env_val" "$BINARY" --serve --model "$MODEL" \
         --host 127.0.0.1 --port "$PORT" --prefix-cache-entries 0 \
         --prefill-chunk 1024 --prefill-decode-share "$share" --log-level debug --log-file "$log" \
         >"$WORK/$arm.stdout" 2>&1 &

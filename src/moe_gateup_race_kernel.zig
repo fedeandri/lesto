@@ -156,8 +156,8 @@ const SINGLE =
     \\    for (int i = 0; i < 16; ++i) xs += xr[i];
     \\    for (int r = 0; r < ROWS; ++r) {
     \\      const uint sg = (row + r) * KG + kk / GS;
-    \\      ag[r] += float(g_scales[sg]) * mlxserve_a4_dot16(gw[r * KW2 + k / 16], xr) + float(g_biases[sg]) * xs;
-    \\      au[r] += float(u_scales[sg]) * mlxserve_a4_dot16(uw[r * KW2 + k / 16], xr) + float(u_biases[sg]) * xs;
+    \\      ag[r] += float(g_scales[sg]) * lesto_a4_dot16(gw[r * KW2 + k / 16], xr) + float(g_biases[sg]) * xs;
+    \\      au[r] += float(u_scales[sg]) * lesto_a4_dot16(uw[r * KW2 + k / 16], xr) + float(u_biases[sg]) * xs;
     \\    }
     \\  }
     \\}
@@ -184,7 +184,7 @@ pub fn dispatch(in: *const ma.GateupRowsIn, ideas: ma.RaceIdeas) !?mlx.mlx_array
 
     if (kernel == null) {
         const names = [_][*:0]const u8{ "x", "wg_q", "g_scales", "g_biases", "wu_q", "u_scales", "u_biases", "inds", "sigtab" };
-        kernel = try ma.makeKernel("mlxserve_moe_a4_gateup_race", &names, SOURCE);
+        kernel = try ma.makeKernel("lesto_moe_a4_gateup_race", &names, SOURCE);
     }
     const inputs = [_]mlx.mlx_array{ in.x, in.gate.w, in.gate.s, in.gate.b, in.up.w, in.up.s, in.up.b, in.inds, in.sigtab };
     const tmpl = [_]ma.TmplArg{

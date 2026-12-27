@@ -425,7 +425,8 @@ pub const LoadedModel = struct {
     /// chat_config) AND the discovery stub (id/path/bytes_on_disk) intact.
     /// Used by eviction so the registry keeps the entry around as
     /// `.unloaded` for later listing/reload, AND by `Scheduler.deinit` so
-    /// mlx frees happen on the inference thread.
+    /// mlx frees happen on the inference thread. The scheduler excludes
+    /// residency renewals through the subsequent allocator cache clear.
     pub fn unloadResident(self: *LoadedModel) void {
         if (self.drafter) |d| {
             d.deinit();
@@ -524,7 +525,7 @@ pub const ModelRegistry = struct {
     entries: std.StringHashMap(*LoadedModel),
 
     /// Default model id used when a request doesn't specify `model` (or
-    /// specifies the literal "mlx-serve"). Borrowed from the corresponding
+    /// specifies the literal "lesto"). Borrowed from the corresponding
     /// entry's `id`; valid for the registry's lifetime.
     default_id: []const u8,
     /// The default came from a headless load, not `--model` or an explicit
@@ -687,7 +688,7 @@ pub const ModelRegistry = struct {
     }
 
     /// Set the default model id used for requests that omit `model` or
-    /// pass the literal "mlx-serve". The id must already exist (via
+    /// pass the literal "lesto". The id must already exist (via
     /// `registerStub`); caller borrows the entry's own `id` slice so the
     /// pointer is stable for the registry's lifetime. Locked: other
     /// threads read it while a default is promoted.
@@ -779,14 +780,14 @@ pub const ModelRegistry = struct {
         return self.entries.get(id);
     }
 
-    /// Resolve `id_or_empty` ("" or "mlx-serve" → default) to the entry.
+    /// Resolve `id_or_empty` ("" or "lesto" → default) to the entry.
     /// Pure ID resolution; does not touch state or refcounts. Returns
     /// `error.UnknownModelId` if the id isn't registered or
     /// `error.NoDefaultModel` if `id_or_empty` is empty AND no default is
     /// set. The returned pointer is borrowed; valid for the registry's
     /// lifetime.
     pub fn resolveEntry(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
-        const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "lesto") or std.mem.eql(u8, id_or_empty, "mlx-serve"))
+        const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "lesto"))
             self.default_id
         else
             id_or_empty;
@@ -796,7 +797,7 @@ pub const ModelRegistry = struct {
         return self.entries.get(id) orelse error.UnknownModelId;
     }
 
-    /// Resolve `id` (or the default when `id` is null/empty/"mlx-serve")
+    /// Resolve `id` (or the default when `id` is null/empty/"lesto")
     /// to a refcounted `*LoadedModel`. Phase A skeleton: succeeds only on
     /// already-`.ready` entries and waits out `.loading`/`.evicting`
     /// transitions; returns `error.NotLoaded` for `.unloaded` and
@@ -807,7 +808,7 @@ pub const ModelRegistry = struct {
     ///
     /// Caller MUST call `release(lm)` once done with the returned pointer.
     pub fn ensureLoaded(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
-        const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "lesto") or std.mem.eql(u8, id_or_empty, "mlx-serve"))
+        const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "lesto"))
             self.default_id
         else
             id_or_empty;
@@ -1039,7 +1040,7 @@ pub const ModelRegistry = struct {
         entry.last_used_ms.store(io_util.nowMsMonotonic(self.io), .release);
         self.current_resident_bytes += bytes_resident;
         // Headless default promotion: a server started without --model has no
-        // default, so requests addressing the "mlx-serve" alias (the app's
+        // default, so requests addressing the "lesto" alias (the app's
         // chat/avatar surfaces, Claude Code) 503 with no_model even after the
         // user loads a chat model on demand: the live gen-first→
         // chat-later hole (2026-07-05). The LATEST chat-capable load is the
@@ -1241,11 +1242,11 @@ pub const ModelRegistry = struct {
         self.stateChanged();
     }
 
-    /// Duped copy of the stored load-failure name for `id` (empty/"mlx-serve"
+    /// Duped copy of the stored load-failure name for `id` (empty/"lesto"
     /// route to the default), or null when the entry isn't in `.error_state`.
     /// Caller frees. Feeds the HTTP "Model load failed: <name>" message (#144).
     pub fn loadErrorNameDupe(self: *ModelRegistry, alloc: std.mem.Allocator, id_or_empty: []const u8) ?[]u8 {
-        const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "lesto") or std.mem.eql(u8, id_or_empty, "mlx-serve"))
+        const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "lesto"))
             self.default_id
         else
             id_or_empty;
@@ -1612,7 +1613,7 @@ test "unloadResident resets the prefill-chunk pin but never the context pin" {
     try testing.expectEqual(@as(u32, 8192), cfg.pinned_context);
 }
 
-test "ModelRegistry: default routing on empty / lesto / mlx-serve" {
+test "ModelRegistry: default routing on empty / lesto" {
     var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 3, 0, null);
     defer reg.deinit();
     const lm = try makeReadyStub(reg, "foo", 1024);
@@ -1621,10 +1622,6 @@ test "ModelRegistry: default routing on empty / lesto / mlx-serve" {
     const a = try reg.ensureLoaded("");
     try testing.expectEqual(lm, a);
     reg.release(a);
-
-    const b = try reg.ensureLoaded("mlx-serve");
-    try testing.expectEqual(lm, b);
-    reg.release(b);
 
     const c = try reg.ensureLoaded("lesto");
     try testing.expectEqual(lm, c);
@@ -2021,7 +2018,7 @@ test "reservation: released back to zero on markReady / markUnloaded" {
 
 test "ModelRegistry: first chat-capable ready load becomes the default on a headless server" {
     // gen-first→chat-later hole (live 2026-07-05): a server started headless
-    // (no --model) has no default, so requests addressing the "mlx-serve"
+    // (no --model) has no default, so requests addressing the "lesto"
     // alias 503 with no_model even after the user loads a chat model by
     // an on-demand request. The FIRST chat-capable load is promoted; an
     // existing default is never stolen.
@@ -2039,9 +2036,6 @@ test "ModelRegistry: first chat-capable ready load becomes the default on a head
     try testing.expectEqualStrings("gemma", reg.default_id);
 
     // ...and the alias resolves to it now.
-    const via_alias = try reg.ensureLoaded("mlx-serve");
-    try testing.expectEqual(chat, via_alias);
-    reg.release(via_alias);
     const via_lesto = try reg.ensureLoaded("lesto");
     try testing.expectEqual(chat, via_lesto);
     reg.release(via_lesto);

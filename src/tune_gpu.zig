@@ -112,7 +112,7 @@ const Seams = struct {
         transformer.downred_override = self.down;
     }
 
-    /// The switch on and the three fused paths forced on, so a user's `MLX_SERVE_MOE_ROWS_FUSED=0` cannot make every
+    /// The switch on and the three fused paths forced on, so a user's `LESTO_MOE_ROWS_FUSED=0` cannot make every
     /// call decline; the plan is set per arm.
     fn engage() void {
         transformer.moe_rows_layout_override = true;

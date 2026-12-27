@@ -5,7 +5,7 @@
 # output to the single-slot decode path at temp=0, single client. The default
 # scheduler routes single-slot ticks through `runSingleDecodeTick` (the legacy
 # path) — that's the auto-gate at `active.len == 1`. Setting
-# `MLX_SERVE_FORCE_BATCHED=1` flips the gate so even N=1 routes through
+# `LESTO_FORCE_BATCHED=1` flips the gate so even N=1 routes through
 # `forwardBatchedDecode`. If the two paths diverge, this catches it.
 #
 # Why test it: the batched kernel laid out tensors differently (positions
@@ -23,7 +23,7 @@
 #   - A built lesto binary (run `zig build -Doptimize=ReleaseFast`)
 #   - Either:
 #       BATCHED_TEST_MODEL set to a model directory, OR
-#       a default MLX checkpoint at ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit
+#       a default MLX checkpoint at ~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit
 #
 # Usage:
 #   BATCHED_TEST_MODEL=/path/to/model ./tests/test_batched_equivalence.sh [port]
@@ -37,12 +37,12 @@ GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 
-MODEL="${BATCHED_TEST_MODEL:-${PLD_TEST_MODEL:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}}"
+MODEL="${BATCHED_TEST_MODEL:-${PLD_TEST_MODEL:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit}}"
 
 if [ ! -d "$MODEL" ]; then
     echo -e "${YELLOW}SKIP${NC} test_batched_equivalence: model directory not found."
     echo "  Set BATCHED_TEST_MODEL or place an MLX checkpoint at"
-    echo "  ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit."
+    echo "  ~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit."
     exit 0
 fi
 
@@ -51,7 +51,7 @@ if [ ! -f "$MODEL/config.json" ]; then
     exit 1
 fi
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found or not executable. Build first."
     exit 1
@@ -66,7 +66,7 @@ EOF
 JSON_PAYLOAD=$(python3 -c "
 import json, sys
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': '''$PROMPT'''}],
     'max_tokens': 32,
     'temperature': 0.0,
@@ -81,7 +81,7 @@ LONG_PROMPT='Recite the first paragraph of "A Tale of Two Cities" by Charles Dic
 LONG_JSON_PAYLOAD=$(python3 -c "
 import json, sys
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': '''$LONG_PROMPT'''}],
     'max_tokens': 200,
     'temperature': 0.0,
@@ -98,7 +98,7 @@ run_request() {
     local logfile
     logfile=$(mktemp)
     if [ "$force_flag" = "1" ]; then
-        MLX_SERVE_FORCE_BATCHED=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld > "$logfile" 2>&1 &
+        LESTO_FORCE_BATCHED=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld > "$logfile" 2>&1 &
     else
         "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld > "$logfile" 2>&1 &
     fi
@@ -142,7 +142,7 @@ run_and_tokenize() {
     local logfile
     logfile=$(mktemp)
     if [ "$force_flag" = "1" ]; then
-        MLX_SERVE_FORCE_BATCHED=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld > "$logfile" 2>&1 &
+        LESTO_FORCE_BATCHED=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld > "$logfile" 2>&1 &
     else
         "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld > "$logfile" 2>&1 &
     fi
@@ -181,7 +181,7 @@ echo "== batched-kernel byte-equivalence test =="
 echo "  model: $MODEL"
 echo
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 
 OUT_SINGLE=$(run_request "single-slot path (default)" "0") || exit 1
@@ -255,9 +255,7 @@ echo
 echo "== real N=2 concurrency (batch != 1) =="
 # Everything above forces the batched kernel at N=1, which is the ONE width
 # where `batch == 1` still holds inside the forward — and several decisions key
-# on exactly that. `attnProj` passes `batch == 1 and !is_prefill` as its
-# decode_shape, so `--decode-attn-quant` (default ON) engages at forced-N=1 and
-# does NOT at real N>1; the fused QK-norm+RoPE gates are `batch == 1` too. A
+# on exactly that: the fused QK-norm+RoPE gates are `batch == 1`, for one. A
 # guard that only ever runs at N=1 therefore pins a shape that never ships.
 # This arm runs two genuinely concurrent streams and holds each to the same
 # first-N-tokens bar against the serial answer.
@@ -391,7 +389,7 @@ echo "== batched-kernel x kv-quant crash guard =="
 
 sleep 2
 KVQ_LOG=$(mktemp)
-MLX_SERVE_FORCE_BATCHED=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --kv-quant 8 > "$KVQ_LOG" 2>&1 &
+LESTO_FORCE_BATCHED=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --kv-quant 8 > "$KVQ_LOG" 2>&1 &
 KVQ_PID=$!
 up=0
 for i in $(seq 1 60); do

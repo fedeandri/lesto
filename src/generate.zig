@@ -1,4 +1,5 @@
 const std = @import("std");
+const dense_ne = @import("dense_ne.zig");
 const builtin = @import("builtin");
 const mlx = @import("mlx.zig");
 const keyed_sample = @import("keyed_sample.zig");
@@ -13,11 +14,9 @@ const token_mask = @import("token_mask.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const io_util = @import("io_util.zig");
 const pld_index = @import("pld_index.zig");
-const ngram_lookup = @import("ngram_lookup.zig");
 const drafter_mod = @import("drafter.zig");
+const drafter_ahead = @import("drafter_ahead.zig");
 const round_cost = @import("round_cost.zig");
-const dflash_policy = @import("dflash_policy.zig");
-const sys_info = @import("sys_info.zig");
 const scheduler_mod = @import("scheduler.zig");
 const restore_dump = @import("restore_dump.zig");
 const row_probe = @import("row_probe.zig");
@@ -35,14 +34,18 @@ const KVCache = transformer_mod.KVCache;
 /// hardcoded values; main.zig may overwrite these from CLI flags before
 /// `serve()` runs. Per-request reads happen on the same thread that did the
 /// CLI parse, so no atomicity needed.
-pub var prefill_chunk_override: usize = 8192;
+pub const DEFAULT_PREFILL_CHUNK: usize = model_mod.ModelConfig.DEFAULT_PREFILL_CHUNK;
+/// Default chunk for Gemma 4 26B-A4B (a Gemma 4 MoE with sliding-window layers).
+pub const SLIDING_MOE_PREFILL_CHUNK: usize = model_mod.ModelConfig.SLIDING_MOE_PREFILL_CHUNK;
+pub var prefill_chunk_override: usize = DEFAULT_PREFILL_CHUNK;
 /// Default chunk of an arch that builds no prefill score tensor (score width 0):
 /// only its MoE gather transient grows with the chunk, and the guard bills that.
-pub const WIDE_PREFILL_CHUNK: usize = 16384;
+pub const WIDE_PREFILL_CHUNK: usize = model_mod.ModelConfig.WIDE_PREFILL_CHUNK;
 
 /// Set by `--prefill-chunk` in main.zig. An operator-chosen width outranks the
-/// per-model chunk the memory sizer pins (`ModelConfig.pinned_prefill_chunk`);
-/// without this flag the default 8192 is indistinguishable from a request.
+/// per-model default and the per-model chunk the memory sizer pins
+/// (`ModelConfig.pinned_prefill_chunk`); without this flag the default launch
+/// width is indistinguishable from an explicit request.
 /// Same set-once-at-CLI-parse contract as `prefill_chunk_override`.
 pub var prefill_chunk_explicit: bool = false;
 
@@ -52,7 +55,7 @@ pub var machine_prefill_chunk_cap: usize = std.math.maxInt(usize);
 
 pub var prefill_trace_force: bool = false;
 
-/// The width `MLX_SERVE_PREFILL_CHUNK` asked for, or 0. A pinned width also turns the per-chunk adaptive width off.
+/// The width `LESTO_PREFILL_CHUNK` asked for, or 0. A pinned width also turns the per-chunk adaptive width off.
 /// Whether a request's one-row decode takes the verify lanes (transformer.decodeLanes): only while it drafts, and only
 /// when its verify (draft block size rows) fits the lanes plan's 1 to 3 rows; a wider verify keeps the per-row qmv
 /// replay, which one-row qmv decode already matches.
@@ -61,7 +64,7 @@ fn lanesRequest(drafting: bool, block_size: u32) bool {
 }
 
 pub fn envPrefillChunk() usize {
-    return readEnvUsize("MLX_SERVE_PREFILL_CHUNK", 0);
+    return readEnvUsize("LESTO_PREFILL_CHUNK", 0);
 }
 
 /// Per-prefill state for the adaptive width; lives on `runPrefill`'s stack. The policy is
@@ -160,7 +163,7 @@ pub fn boundedPrefillChunk(base_chunk: usize, score_head_dim: u32, n_heads: u32,
         // (+8% prefill for +3 GB peak here); every other MoE keeps the measured 4096 cap.
         return @min(base_chunk, if (is_moe and !long_ctx_gated) @as(usize, 4096) else @as(usize, 8192));
     }
-    // Composed-causal fallback (MLX_SERVE_FUSED_256_CAUSAL=0): SMALL chunks
+    // Composed-causal fallback (LESTO_FUSED_256_CAUSAL=0): SMALL chunks
     // measured strictly faster AND lighter on the 27B (2026-07-12 ladder,
     // M4 Max): 8K 225 -> 235.8 tok/s and peak 28.9 -> 19.8 GB at chunk
     // 2048; 32K 205.4 -> 209.3. Chunk boundaries ARE block-level causal
@@ -180,27 +183,92 @@ pub fn boundedPrefillChunk(base_chunk: usize, score_head_dim: u32, n_heads: u32,
 }
 
 /// The prefill chunk `initWithOptions` will actually use for a request:
-/// MLX_SERVE_PREFILL_CHUNK env (explicit tuning knob — honored verbatim,
-/// never safety-capped) > --prefill-chunk / default, capped by
-/// boundedPrefillChunk. Exported so server.zig's admission guard
-/// (checkAttentionMemory) models the SAME chunk the prefill will run with —
-/// the guard and the real prefill must not drift.
-pub fn effectivePrefillChunk(head_dim: u32, n_heads: u32, total_ctx: usize, sliding_band_arch: bool, is_moe: bool, long_ctx_gated: bool, pinned_chunk: usize) usize {
-    const env_chunk = readEnvUsize("MLX_SERVE_PREFILL_CHUNK", 0);
+/// LESTO_PREFILL_CHUNK env (explicit tuning knob, honored verbatim,
+/// never safety-capped) > --prefill-chunk > model default (`model_default`,
+/// narrowed by `pinned_prefill_chunk` and `machine_prefill_chunk_cap`), capped
+/// by boundedPrefillChunk. Exported so server.zig's admission guard
+/// (checkAttentionMemory) models the SAME chunk the prefill will run with.
+pub fn effectivePrefillChunkWithDefault(
+    model_default: usize,
+    head_dim: u32,
+    n_heads: u32,
+    total_ctx: usize,
+    sliding_band_arch: bool,
+    is_moe: bool,
+    long_ctx_gated: bool,
+    pinned_prefill_chunk: usize,
+) usize {
+    const env_chunk = readEnvUsize("LESTO_PREFILL_CHUNK", 0);
     if (env_chunk > 0) return env_chunk;
-    // `pinned_chunk` is the machine-sized cap frozen at load
+    // `pinned_prefill_chunk` is the machine-sized cap frozen at load
     // (`ModelConfig.pinned_prefill_chunk`, from `server.resolvePrefillChunk`):
     // the widest chunk whose one-off transient reserve still leaves this box a
     // real KV budget. It NARROWS, never raises, and an explicit
-    // `--prefill-chunk` outranks it — the operator asked for a width.
-    const launch: usize = if (head_dim == 0 and !prefill_chunk_explicit) WIDE_PREFILL_CHUNK else prefill_chunk_override;
+    // `--prefill-chunk` outranks both it and the per-model default.
+    const launch: usize = if (prefill_chunk_explicit)
+        prefill_chunk_override
+    else if (model_default == DEFAULT_PREFILL_CHUNK)
+        prefill_chunk_override
+    else
+        model_default;
     const base: usize = if (prefill_chunk_explicit)
         launch
-    else if (pinned_chunk == 0)
+    else if (pinned_prefill_chunk == 0)
         @min(launch, machine_prefill_chunk_cap)
     else
-        @min(launch, pinned_chunk, machine_prefill_chunk_cap);
+        @min(launch, pinned_prefill_chunk, machine_prefill_chunk_cap);
     return boundedPrefillChunk(base, head_dim, n_heads, total_ctx, sliding_band_arch, is_moe, long_ctx_gated);
+}
+
+pub fn effectivePrefillChunk(head_dim: u32, n_heads: u32, total_ctx: usize, sliding_band_arch: bool, is_moe: bool, long_ctx_gated: bool, pinned_prefill_chunk: usize) usize {
+    const model_default: usize = if (head_dim == 0)
+        WIDE_PREFILL_CHUNK
+    else
+        DEFAULT_PREFILL_CHUNK;
+    return effectivePrefillChunkWithDefault(model_default, head_dim, n_heads, total_ctx, sliding_band_arch, is_moe, long_ctx_gated, pinned_prefill_chunk);
+}
+
+/// The prefill chunk for `config` at absolute context `total_ctx`, before the
+/// decode-share cap. Uses `config.defaultPrefillChunk()` for the default
+/// ceiling (recognising Gemma 4 26B-A4B via `hasSlidingLayers()`), while
+/// keeping `config.has_sliding_window` for `boundedPrefillChunk`'s attention
+/// cap so a model that declares a sliding window with only global layers keeps
+/// its exact previous cap.
+pub fn effectivePrefillChunkForConfig(
+    config: *const model_mod.ModelConfig,
+    total_ctx: usize,
+    long_ctx_gated: bool,
+    pinned_prefill_chunk: usize,
+) usize {
+    return effectivePrefillChunkWithDefault(
+        config.defaultPrefillChunk(),
+        config.prefillScoreHeadDim(),
+        config.num_attention_heads,
+        total_ctx,
+        config.has_sliding_window,
+        config.isMoe(),
+        long_ctx_gated,
+        pinned_prefill_chunk,
+    );
+}
+
+/// The exact chunk width `Generator.initWithOptions` runs for a prefill of
+/// `total_ctx` absolute tokens under `pinned_prefill_chunk` and
+/// `decode_share_width_cap`.
+pub fn forwardPrefillChunk(
+    config: *const model_mod.ModelConfig,
+    total_ctx: usize,
+    pinned_prefill_chunk: usize,
+    decode_share_width_cap: usize,
+) usize {
+    // Prompt logprobs are the only request cap on a fixed prefill. Neither
+    // the memory pin nor a concurrent decode may move its chunk boundaries.
+    if (dense_ne.selected(config))
+        return denseWidth(config, total_ctx, decode_share_width_cap == prompt_logprobs_chunk);
+    return decodeShareCapped(
+        effectivePrefillChunkForConfig(config, total_ctx, config.longCtxGated(), pinned_prefill_chunk),
+        decode_share_width_cap,
+    );
 }
 
 /// A prefill width under the decode share's cap (0 = no cap).
@@ -222,8 +290,8 @@ test "decodeShareCapped: the share cap narrows an explicit and an env width" {
     try std.testing.expectEqual(@as(usize, 1024), decodeShareCapped(explicit, 1024));
     try std.testing.expectEqual(@as(usize, 8192), decodeShareCapped(explicit, 0));
 
-    _ = setenv("MLX_SERVE_PREFILL_CHUNK", "8192", 1);
-    defer _ = unsetenv("MLX_SERVE_PREFILL_CHUNK");
+    _ = setenv("LESTO_PREFILL_CHUNK", "8192", 1);
+    defer _ = unsetenv("LESTO_PREFILL_CHUNK");
     prefill_chunk_explicit = false;
     const env = effectivePrefillChunk(128, 8, 1024, false, false, false, 2048);
     try std.testing.expectEqual(@as(usize, 8192), env);
@@ -261,14 +329,14 @@ fn readEnvUsize(name: [:0]const u8, default: usize) usize {
     return std.fmt.parseInt(usize, slice, 10) catch default;
 }
 
-/// A probe: `MLX_SERVE_KROW_FORWARD_PROBE_REPS` rounds (default 8) of k-row forwards, k = 1 to `MLX_SERVE_KROW_FORWARD_PROBE_KMAX`
+/// A probe: `LESTO_KROW_FORWARD_PROBE_REPS` rounds (default 8) of k-row forwards, k = 1 to `LESTO_KROW_FORWARD_PROBE_KMAX`
 /// (default 7, at most 16), the order rotated each round. Each forward takes the prompt's last k ids (real, distinct
 /// tokens, so the experts' union is not one token's), routes at the top-k schedule's steady k (its count set past the
 /// first-k window before each forward, restored after), and is timed to its logits' evaluation. One line per forward.
 fn krowForwardProbeProbe(io: std.Io, xfm: *Transformer, ctx: *ForwardCtx, prompt_ids: []const u32, first_logits: mlx.mlx_array) !void {
     try mlx.check(mlx.mlx_array_eval(first_logits));
-    const reps = readEnvUsize("MLX_SERVE_KROW_FORWARD_PROBE_REPS", 8);
-    const kmax = @min(@max(readEnvUsize("MLX_SERVE_KROW_FORWARD_PROBE_KMAX", 7), 1), 16);
+    const reps = readEnvUsize("LESTO_KROW_FORWARD_PROBE_REPS", 8);
+    const kmax = @min(@max(readEnvUsize("LESTO_KROW_FORWARD_PROBE_KMAX", 7), 1), 16);
     if (prompt_ids.len < kmax) return;
     const sched = Transformer.topKSchedule();
     const df_snap = xfm.decode_forwards;
@@ -279,9 +347,9 @@ fn krowForwardProbeProbe(io: std.Io, xfm: *Transformer, ctx: *ForwardCtx, prompt
         xfm.topk_active = ta_snap;
         Transformer.topk_verify_advance_quiet = false;
     }
-    // Paired mode (MLX_SERVE_KROW_FORWARD_PROBE_BOTH_K=1, with a schedule): each forward runs twice, at the steady k (count set
+    // Paired mode (LESTO_KROW_FORWARD_PROBE_BOTH_K=1, with a schedule): each forward runs twice, at the steady k (count set
     // to the window's end) and at the first k (count 0), the order alternating by rep, so the two are paired.
-    const both = readEnvBool("MLX_SERVE_KROW_FORWARD_PROBE_BOTH_K") and sched != null;
+    const both = readEnvBool("LESTO_KROW_FORWARD_PROBE_BOTH_K") and sched != null;
     var buf: [16]i32 = undefined;
     var rep: usize = 0;
     while (rep < reps) : (rep += 1) {
@@ -619,42 +687,42 @@ pub fn fillSuppressMask(buf: []bool, ids: []const u32, defined_vocab: usize) voi
 /// Transformer (both the serve load path and the CLI run path call this).
 /// The id set is `tokenizer.reservedOutputIds`: `special: true` added tokens
 /// minus EOS/stop ids minus template-emitted markers. Kill switch
-/// `MLX_SERVE_SUPPRESS_RESERVED=0`. Never fails a load — any error logs and
+/// `LESTO_SUPPRESS_RESERVED=0`. Never fails a load — any error logs and
 /// leaves the mask null (suppression off), and engagement is one-shot-logged
 /// so a silent no-op is visible (the silent-fallback class).
-/// `MLX_SERVE_SUPPRESS_RESERVED=0`: reserved specials and padding rows sample like any other id.
+/// `LESTO_SUPPRESS_RESERVED=0`: reserved specials and padding rows sample like any other id.
 pub fn suppressionDisabled() bool {
-    const v = std.c.getenv("MLX_SERVE_SUPPRESS_RESERVED") orelse return false;
+    const v = std.c.getenv("LESTO_SUPPRESS_RESERVED") orelse return false;
     return v[0] == '0';
 }
 
 var pld_row_exact_cached: ?drafter_mod.EnvValue = null;
 var pld_row_exact_logged: bool = false;
 
-/// MLX_SERVE_PLD_ROW_EXACT: off unless exactly "1". On, a PLD verify forward and its rollback re-forward run under
+/// LESTO_PLD_ROW_EXACT: off unless exactly "1". On, a PLD verify forward and its rollback re-forward run under
 /// `row_exact_verify` (and `row_exact_verify_moe` on a MoE target), the switches a drafter's verify uses, so the
 /// committed tokens match one-row decode's rounding. Off, PLD verifies through the multi-row kernels as before.
 pub fn pldRowExactOn() bool {
     const env = pld_row_exact_cached orelse blk: {
-        const e = drafter_mod.parseEnv(std.c.getenv("MLX_SERVE_PLD_ROW_EXACT"));
+        const e = drafter_mod.parseEnv(std.c.getenv("LESTO_PLD_ROW_EXACT"));
         pld_row_exact_cached = e;
         break :blk e;
     };
     const on = drafter_mod.switchOn(env, false);
     if (on and !pld_row_exact_logged) {
         pld_row_exact_logged = true;
-        log.info("[pld-row-exact] PLD verify and rollback forwards run under the row-exact verify switches (MLX_SERVE_PLD_ROW_EXACT=1)\n", .{});
+        log.info("[pld-row-exact] PLD verify and rollback forwards run under the row-exact verify switches (LESTO_PLD_ROW_EXACT=1)\n", .{});
     }
     return on;
 }
 
 var pld_round_log_cached: ?bool = null;
 
-/// MLX_SERVE_PLD_ROUND_LOG: a diagnostic, off unless exactly "1". On, each PLD verify round logs one `[pld-round]` record
+/// LESTO_PLD_ROUND_LOG: a diagnostic, off unless exactly "1". On, each PLD verify round logs one `[pld-round]` record
 /// (its place among the generated tokens, drafted and accepted counts); it changes no computation.
 pub fn pldRoundLogOn() bool {
     if (pld_round_log_cached) |v| return v;
-    const v = drafter_mod.switchOn(drafter_mod.parseEnv(std.c.getenv("MLX_SERVE_PLD_ROUND_LOG")), false);
+    const v = drafter_mod.switchOn(drafter_mod.parseEnv(std.c.getenv("LESTO_PLD_ROUND_LOG")), false);
     pld_round_log_cached = v;
     return v;
 }
@@ -700,9 +768,9 @@ pub fn answerMaskIds(allocator: std.mem.Allocator, reserved: []const u32, open_i
     return out;
 }
 
-/// `MLX_SERVE_ANSWER_MASK_OFF=1`: answer-only requests sample under `suppress_mask`, as before the answer mask.
+/// `LESTO_ANSWER_MASK_OFF=1`: answer-only requests sample under `suppress_mask`, as before the answer mask.
 pub fn answerMaskDisabled() bool {
-    const v = std.c.getenv("MLX_SERVE_ANSWER_MASK_OFF") orelse return false;
+    const v = std.c.getenv("LESTO_ANSWER_MASK_OFF") orelse return false;
     return v[0] == '1';
 }
 
@@ -737,16 +805,16 @@ fn applySuppressMask(out: *mlx.mlx_array, logits: mlx.mlx_array, mask: mlx.mlx_a
 /// `argmax_next`: the caller's next op on `out` is an argmax (a greedy draw): then the -inf is built in the
 /// logits' own dtype, so a bf16 row stays bf16 instead of being widened to float32 (the argmax is the same either way).
 /// Every other caller keeps the float32 row: its softmax keeps its input dtype, so a bf16 row would round the
-/// probabilities (Codex, 2026-11-13). MLX_SERVE_SUPPRESS_MASK_NATIVE_DTYPE_OFF=1 keeps the float32 scalar everywhere.
+/// probabilities (Codex, 2026-11-13). LESTO_SUPPRESS_MASK_NATIVE_DTYPE_OFF=1 keeps the float32 scalar everywhere.
 fn applySuppressMaskFor(out: *mlx.mlx_array, logits: mlx.mlx_array, mask: mlx.mlx_array, argmax_next: bool, s: mlx.mlx_stream) !void {
     const neg_inf = if (argmax_next and suppressMaskNativeDtypeOn()) try scalarLike(-std.math.inf(f32), logits, s) else mlx.mlx_array_new_float(-std.math.inf(f32));
     defer _ = mlx.mlx_array_free(neg_inf);
     try mlx.check(mlx.mlx_where(out, mask, neg_inf, logits, s));
 }
 
-/// The native-dtype switch: on unless MLX_SERVE_SUPPRESS_MASK_NATIVE_DTYPE_OFF is set to anything but "0".
+/// The native-dtype switch: on unless LESTO_SUPPRESS_MASK_NATIVE_DTYPE_OFF is set to anything but "0".
 fn suppressMaskNativeDtypeOn() bool {
-    const raw = std.c.getenv("MLX_SERVE_SUPPRESS_MASK_NATIVE_DTYPE_OFF") orelse return true;
+    const raw = std.c.getenv("LESTO_SUPPRESS_MASK_NATIVE_DTYPE_OFF") orelse return true;
     return std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0");
 }
 
@@ -923,9 +991,44 @@ pub fn nextChunkEnd(
     return end;
 }
 
+// The same width for the admission bill, ring, and actual prefill. Keep
+// explicit smaller limits and the context-length safety cap. No live pin,
+// co-tenant share, merge or adaptive re-pricing, even on a GPU-only tail.
+pub const prompt_logprobs_chunk = 256;
+
+pub fn denseWidth(cfg: *const model_mod.ModelConfig, total: usize, echo: bool) usize {
+    const cap = if (echo) @as(usize, prompt_logprobs_chunk) else dense_ne.width;
+    return @min(cap, effectivePrefillChunkForConfig(cfg, total, cfg.longCtxGated(), dense_ne.width));
+}
+
+fn promptChunkEnd(pos: usize, prefix_len: usize, chunk: usize, adaptive: bool, fixed: bool) usize {
+    if (fixed) return @min(pos + @min(chunk, dense_ne.width), prefix_len);
+    return nextChunkEnd(pos, prefix_len, chunk, adaptive);
+}
+
+fn beginDensePrompt(service: ?*dense_ne.Service, prefix_len: usize, admitted: usize) dense_ne.Prompt {
+    if (!dense_ne.enabled or admitted < dense_ne.min_rows) return .{};
+    return dense_ne.Prompt.begin(service, prefix_len);
+}
+
+/// A stopping server has closed the engine. A request submitted during the drain must end at the
+/// chunk loop's own abort, not be answered from the GPU's arithmetic.
+fn densePromptStopped(prompt: *const dense_ne.Prompt, prefix_len: usize, admitted: usize) bool {
+    return dense_ne.enabled and prompt.service == null and @min(prefix_len, admitted) >= dense_ne.min_rows and
+        dense_ne.server_stop.load(.acquire);
+}
+
+// Attention appends before the dense call. Layer zero can already have
+// advanced step while later layers still end at the last complete chunk.
+fn rewindStoppedChunk(ctx: *ForwardCtx, s: mlx.mlx_stream, completed: usize, forwarded: ?*usize) !void {
+    try ctx.cache.truncate(completed, s);
+    ctx.moe_seq_offset.* = completed;
+    if (forwarded) |out| out.* = completed;
+}
+
 /// Tokens of KV capacity this prefill reserves up front (#353). A multi-chunk prompt reserves
 /// itself plus one chunk of slack on every arch, since each chunk-by-chunk grow copies the whole
-/// cache; generation headroom is pre-bought only under `longCtxGated`. `MLX_SERVE_KV_RESERVE=0`
+/// cache; generation headroom is pre-bought only under `longCtxGated`. `LESTO_KV_RESERVE=0`
 /// turns it off.
 pub fn reservedPrefillTokens(
     config: *const model_mod.ModelConfig,
@@ -936,40 +1039,6 @@ pub fn reservedPrefillTokens(
     const prompt = if (seq > chunk) seq +| chunk else 0;
     if (!config.longCtxGated()) return prompt;
     return @max(prompt, transformer_mod.KVCache.reservedTokens(seq, max_tokens, chunk, config.max_position_embeddings));
-}
-
-/// Chunked vision prefill (issue #197). Default ON: the splice resumes its
-/// row index across chunk boundaries via `ForwardCtx.vision_splice_offset`,
-/// so an image-bearing prompt prefills under the same chunk-bounded memory
-/// envelope as text. MLX_SERVE_VISION_CHUNKED=0 restores the whole-prompt
-/// single forward (and the memory guard's full-width bill with it).
-var vision_chunked_cached: ?bool = null;
-pub fn visionChunkedPrefillEnabled() bool {
-    if (vision_chunked_cached) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_VISION_CHUNKED");
-    const on = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
-    vision_chunked_cached = on;
-    return on;
-}
-
-/// What the memory guard should bill a prefill at: full width only for a
-/// vision prompt with chunking killed. The guard and this loop must agree or
-/// admission either over-refuses (bills seq for a chunked prefill) or
-/// under-bills (uncatchable Metal OOM).
-pub fn visionPrefillUnchunked(has_vision: bool) bool {
-    return has_vision and !visionChunkedPrefillEnabled();
-}
-
-/// Placeholder tokens (vision + audio soft tokens) in `ids` — the number of
-/// source rows a chunk's splice consumes. Host-side count, no GPU sync.
-pub fn countSpliceRows(ids: []const i32, image_token_id: u32, audio_token_id: u32, video_token_id: u32) usize {
-    var n: usize = 0;
-    for (ids) |id| {
-        if ((image_token_id > 0 and id == @as(i32, @intCast(image_token_id))) or
-            (audio_token_id > 0 and id == @as(i32, @intCast(audio_token_id))) or
-            (video_token_id > 0 and id == @as(i32, @intCast(video_token_id)))) n += 1;
-    }
-    return n;
 }
 
 /// Number of chunks a cold prefill of `prefix_len` tokens splits into for the
@@ -1029,7 +1098,7 @@ pub fn capAcceptedForTokenBudget(accepted: u32, completion: u32, max_tokens: u32
 }
 
 /// The accept count that ends a drafter round where one-row decode's per-tick stops would stop
-/// (MLX_SERVE_DRAFTER_LOOP_GUARD_PER_TOKEN=1). One-row decode runs the loop guard (`degenerateTail`,
+/// (LESTO_DRAFTER_LOOP_GUARD_PER_TOKEN=1). One-row decode runs the loop guard (`degenerateTail`,
 /// through `scheduler.loopGuardTick`) before every step, so it judges every generated length; a round
 /// commits 1 + accepted tokens at once and the guard first judges the round's last length. `ids` is the
 /// history (`history_len` ids, already judged this tick) followed by the round's t1 and its `accepted`
@@ -1193,25 +1262,51 @@ test "capAcceptedForTokenBudget keeps speculative commits inside max_tokens" {
     try std.testing.expectEqual(@as(u32, 0), capAcceptedForTokenBudget(15, 401, 400));
 }
 
-/// Step-based generator. Call `init` to prefill, then `next` per token.
-/// Uses a fully-lazy async pipeline matching mlx-lm: sample + next forward are
-/// built as a single lazy computation graph, async_eval'd together. The GPU
-/// never idles between token generation steps.
-/// A request's round-policy state (`dflash_policy.zig`).
-const DflashPol = struct {
-    calib: dflash_policy.Calibration = .{},
-    drafting: dflash_policy.Drafting = .{},
-    /// Verify exactly this many rows (t1 included) whenever the draft has them; 0 = the policy chooses.
-    /// `MLX_SERVE_DFLASH_ROWS`: how width costs and accepts are measured.
-    pin_rows: u32 = 0,
-    /// What a plain tick costs on this machine at this context, from this request's own pipelined ticks.
-    /// The shared round-cost table is no source: its plain cell folds transition ticks and, once stale,
-    /// takes one outlier at half weight.
-    plain: dflash_policy.PlainCost = .{},
-    /// How copied continuations have fared.
-    copy: dflash_policy.CopyStats = .{},
-    /// Since the last pipelined plain tick ended; null once any other kind of round has run.
-    plain_watch: ?io_util.Stopwatch = null,
+/// Per-draft-position acceptance and the verify widths a request ran, for `[spec-stats]`.
+const PositionStats = struct {
+    const MAX_ROWS: u32 = 16;
+    const MAX_DRAFTS: u32 = MAX_ROWS - 1;
+
+    reached: [MAX_DRAFTS]u64 = @splat(0),
+    accepted: [MAX_DRAFTS]u64 = @splat(0),
+    /// Rounds by verify rows; index = rows.
+    rows: [MAX_ROWS + 1]u64 = @splat(0),
+
+    /// A round that verified `drafts` drafts and kept `accepted` of them: it reached every position
+    /// up to the first rejection and no further.
+    pub fn record(self: *PositionStats, drafts: u32, accepted: u32) void {
+        const m: usize = @min(drafts, MAX_DRAFTS);
+        self.rows[m + 1] += 1;
+        for (0..m) |k| {
+            if (k > accepted) break;
+            self.reached[k] += 1;
+            if (k < accepted) self.accepted[k] += 1;
+        }
+    }
+
+    /// `1.00/0.95/...`: conditional acceptance by draft position, down to the deepest one any round reached.
+    pub fn formatAcc(self: *const PositionStats, buf: []u8) []const u8 {
+        var w = std.Io.Writer.fixed(buf);
+        for (self.reached, self.accepted, 0..) |reached, kept, k| {
+            if (reached == 0) break;
+            if (k > 0) w.writeAll("/") catch break;
+            w.print("{d:.2}", .{@as(f32, @floatFromInt(kept)) / @as(f32, @floatFromInt(reached))}) catch break;
+        }
+        return w.buffered();
+    }
+
+    /// `2:3,8:100`: rounds by verify rows.
+    pub fn formatRows(self: *const PositionStats, buf: []u8) []const u8 {
+        var w = std.Io.Writer.fixed(buf);
+        var first = true;
+        for (self.rows, 0..) |n, rows| {
+            if (n == 0) continue;
+            if (!first) w.writeAll(",") catch break;
+            first = false;
+            w.print("{d}:{d}", .{ rows, n }) catch break;
+        }
+        return w.buffered();
+    }
 };
 
 /// A draft tree's host table for rows with `parents` (-1 = the root): the parents,
@@ -1255,6 +1350,10 @@ test "treeTable: a chain reads t + tap, a branch reads its own ancestors" {
     try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 5 }, tree[3 + 8 .. 3 + 12]);
 }
 
+/// Step-based generator. Call `init` to prefill, then `next` per token.
+/// Uses a fully-lazy async pipeline matching mlx-lm: sample + next forward are
+/// built as a single lazy computation graph, async_eval'd together. The GPU
+/// never idles between token generation steps.
 pub const Generator = struct {
     /// The verify forward's inputs for a draft tree of `parents` (the first row the root,
     /// -1) at `depth`: the tree table and each row's ancestor path.
@@ -1285,13 +1384,11 @@ pub const Generator = struct {
     }
 
     xfm: *Transformer,
-    /// Forward-pass context. Stores per-request KVCache pointer, moe_seq_offset
-    /// pointer, ssm_entries slice, vision_embeddings handle, and capture_hidden
-    /// override. The legacy single-slot path uses `xfm.defaultCtx()` (pointing at
-    /// the Transformer's own fields). Phase 2 concurrent batching constructs a
-    /// per-slot ForwardCtx pointing at the slot's own KVCache, etc., so multiple
-    /// generators can share one Transformer's weights without colliding on
-    /// per-request state. Stored by value; `&self.ctx` is what we pass to
+    /// Forward-pass context. Stores the request's KVCache and moe_seq_offset
+    /// pointers and capture_hidden override. The legacy single-slot path uses
+    /// `xfm.defaultCtx()`, which points at the Transformer's own fields.
+    /// Concurrent slots share the weights but point at their own caches.
+    /// Stored by value; `&self.ctx` is what we pass to
     /// `xfm.forwardWith` / `lazyForward` / drafter step.
     ctx: ForwardCtx,
     tok: *const Tokenizer,
@@ -1393,7 +1490,15 @@ pub const Generator = struct {
     drafter_attempted: u64 = 0,
     /// Stats: cumulative draft tokens accepted (excluding always-accepted t1).
     drafter_accepted_tokens: u64 = 0,
-    /// Row 182iv, only while `MLX_SERVE_VERIFY_COMMIT_MB` is set: the drafter verify submits counted, and the command
+    draft_ahead_on: bool = false,
+    drafter_round_time: bool = false,
+    last_drafter_record_ns: ?u64 = null,
+    draft_ahead_reason: AheadReason = .none,
+    queued_drafts: ?QueuedDrafts = null,
+    draft_test_round: if (builtin.is_test) struct { ids: [2]u32, adopted: bool } else void = undefined,
+    // Test only: arm at the first checked op of the selected step, independent of verify's op count.
+    draft_test_fault: if (builtin.is_test) enum { none, prepare, submit } else void = if (builtin.is_test) .none else {},
+    /// Row 182iv, only while `LESTO_VERIFY_COMMIT_MB` is set: the drafter verify submits counted, and the command
     /// buffers committed during them (MLX's process-wide counter, read around the submit's encode).
     verify_commit_submits: u64 = 0,
     verify_commit_buffers: u64 = 0,
@@ -1414,28 +1519,14 @@ pub const Generator = struct {
     /// because their less-predictable reasoning preamble pays back later.
     dflash_min_accepted_per_round: f32 = DFLASH_GATE_MIN_ACCEPTED_PER_ROUND,
     /// Per-round width chooser over the model's round-cost table (null =
-    /// MLX_SERVE_DFLASH_CHOOSER=0, the fixed block + sticky yield gate).
+    /// LESTO_DFLASH_CHOOSER=0, the fixed block + sticky yield gate).
     dflash_chooser: ?round_cost.WidthChooser = null,
     /// Drafts this round ran (0 = serial), read by the table feed.
     dflash_round_width: u32 = 0,
     /// Stats: count of nextDflash calls that ran a verify forward.
     dflash_attempted: u64 = 0,
-    /// Round policy (`dflash_policy.zig`); null = the fixed block and the sticky yield gate.
-    dflash_pol: ?DflashPol = null,
-    /// Stats: rounds drafted from the context (no assistant forward), the tokens they proposed and the ones kept.
-    dflash_copies: u64 = 0,
-    dflash_copy_drafted: u64 = 0,
-    dflash_copy_accepted: u64 = 0,
-    /// Stats: rounds that verified one row (no drafts), whether or not the assistant drafted for them.
-    dflash_plain: u64 = 0,
-    /// The round's wall time bills a draft nobody verified, so it says nothing about the width's cost.
-    dflash_unobserved: bool = false,
-    /// Per-position acceptance and verify widths (`[spec-stats]`).
-    dflash_stats: dflash_policy.PositionStats = .{},
-    /// Plain-round captures not yet appended to the assistant context: one array per target layer
-    /// per round, oldest first. One append later costs what one token's does, so a plain stretch pays none.
-    dflash_pending: std.ArrayList(mlx.mlx_array) = .empty,
-    dflash_pending_rounds: u32 = 0,
+    /// Per-position acceptance and verify widths for the DFlash log.
+    dflash_positions: PositionStats = .{},
     /// Tree rounds that verified a context copy: consecutive ones that kept
     /// none of it, and rounds left without copies after four of those.
     dflash_copy_misses: u8 = 0,
@@ -1445,7 +1536,7 @@ pub const Generator = struct {
     unforwarded_tail: u32 = 0,
     /// Stats: cumulative draft tokens accepted (excluding always-accepted t1).
     dflash_accepted_tokens: u64 = 0,
-    /// Per-phase wall-time trace (MLX_SERVE_DFLASH_TRACE=1; else untouched).
+    /// Per-phase wall-time trace (LESTO_DFLASH_TRACE=1; else untouched).
     /// This trace INSERTS eval barriers to attribute a
     /// fully-lazy round — a traced round is slower than a real one by
     /// whatever overlap the barriers destroy. Diagnostic only.
@@ -1454,9 +1545,6 @@ pub const Generator = struct {
     /// round entry); bills the `.gap` phase. Null when not tracing.
     dflash_gap_watch: ?io_util.Stopwatch = null,
 
-    /// Prompt + committed output, indexed up to `ngram_gen` generated tokens.
-    ngram_idx: ?ngram_lookup.Index = null,
-    ngram_gen: usize = 0,
     /// Speculative rounds that rolled recurrent state back on a partial accept.
     partial_rounds: u64 = 0,
     /// Round-cost surface selected once for this generator.
@@ -1622,12 +1710,12 @@ pub const Generator = struct {
     /// break-even acceptance is several times a dense trunk's.
     pub const DFLASH_MOE_GATE_MIN_ACCEPTED_PER_ROUND: f32 = 1.8;
 
-    /// Width chooser — OPT-IN (MLX_SERVE_DFLASH_CHOOSER=1) until measured on
+    /// Width chooser — OPT-IN (LESTO_DFLASH_CHOOSER=1) until measured on
     /// the five peer cells; default is the fixed block + sticky yield gate.
     var dflash_chooser_cache: ?bool = null;
     fn dflashChooserEnabled() bool {
         if (dflash_chooser_cache) |v| return v;
-        const raw = std.c.getenv("MLX_SERVE_DFLASH_CHOOSER");
+        const raw = std.c.getenv("LESTO_DFLASH_CHOOSER");
         const on = raw != null and std.mem.eql(u8, std.mem.span(raw.?), "1");
         dflash_chooser_cache = on;
         return on;
@@ -1716,9 +1804,9 @@ pub const Generator = struct {
         var acc_buf: [128]u8 = undefined;
         var rows_buf: [160]u8 = undefined;
         const table_bucket = self.xfm.round_cost.bucketOf(self.specKvLen());
-        if (self.dflash != null and self.dflash_attempted + self.dflash_plain > 0) {
+        if (self.dflash != null and self.dflash_attempted > 0) {
             const avg_per_round: f64 = @as(f64, @floatFromInt(self.dflash_accepted_tokens)) /
-                @as(f64, @floatFromInt(@max(self.dflash_attempted, 1)));
+                @as(f64, @floatFromInt(self.dflash_attempted));
             const drafts_per_round: u32 = if (self.dflash_block_size >= 1) self.dflash_block_size - 1 else 0;
             // Under the chooser the width varies per round: drafts proposed
             // is the histogram's sum, not attempts x a fixed block.
@@ -1729,7 +1817,7 @@ pub const Generator = struct {
             else
                 0.0;
             log.info(
-                "  [spec-stats] mode=dflash attempts={d} accepts={d} avg_per_round={d:.2} gate_min={d:.2} per_draft_pct={d:.1}% block_size={d} partial_rounds={d} runtime_disabled={s} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d} block_avg={d:.2} block_hist={s} chooser_trials={d} plain={d} skipped={d} probes={d} copies={d}/{d}/{d} acc_pos={s} rows_hist={s}\n",
+                "  [spec-stats] mode=dflash attempts={d} accepts={d} avg_per_round={d:.2} gate_min={d:.2} per_draft_pct={d:.1}% block_size={d} partial_rounds={d} runtime_disabled={s} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d} block_avg={d:.2} block_hist={s} chooser_trials={d} plain=0 skipped=0 probes=0 copies=0/0/0 acc_pos={s} rows_hist={s}\n",
                 .{
                     self.dflash_attempted,
                     self.dflash_accepted_tokens,
@@ -1748,14 +1836,8 @@ pub const Generator = struct {
                     if (self.dflash_chooser) |ch| ch.avgWidth() else @as(f32, @floatFromInt(drafts_per_round)),
                     if (self.dflash_chooser) |*ch| ch.formatHist(&hist_buf) else "",
                     if (self.dflash_chooser) |ch| ch.trial.trials else 0,
-                    self.dflash_plain,
-                    if (self.dflash_pol) |pol| pol.drafting.skipped else 0,
-                    if (self.dflash_pol) |pol| pol.drafting.probes else 0,
-                    self.dflash_copies,
-                    self.dflash_copy_drafted,
-                    self.dflash_copy_accepted,
-                    self.dflash_stats.formatAcc(&acc_buf),
-                    self.dflash_stats.formatRows(&rows_buf),
+                    self.dflash_positions.formatAcc(&acc_buf),
+                    self.dflash_positions.formatRows(&rows_buf),
                 },
             );
             return;
@@ -1872,9 +1954,6 @@ pub const Generator = struct {
         /// M5/block-16 calibration to the effective draft width and lowers it
         /// for requests whose resolved mode has thinking enabled.
         dflash_min_accepted_per_round: f32 = DFLASH_GATE_MIN_ACCEPTED_PER_ROUND,
-        /// Drive the DFlash rounds with `dflash_policy` (a sparse target, where a verify row costs):
-        /// plain rounds replace the sticky serial fallback and the rows verified follow the draft's confidence.
-        dflash_policy: bool = false,
         /// When set, this slice (rather than `prompt_ids`) becomes the
         /// `prompt_ids_owned` source for PLD's n-gram lookup. Used by the
         /// server's KV-cache-reuse path to forward only the trailing tokens
@@ -1883,8 +1962,8 @@ pub const Generator = struct {
         /// Per-slot forward context (Phase 2 concurrent batching). When null,
         /// `initWithOptions` builds one from `xfm.defaultCtx()` so the legacy
         /// single-slot path is unchanged. Phase 2 callers pass a ForwardCtx
-        /// whose `cache` / `moe_seq_offset` / `ssm_entries` / `vision_embeddings`
-        /// point at the slot's own state. Stored by value on the Generator.
+        /// whose `cache` and `moe_seq_offset` point at the slot's own state.
+        /// Stored by value on the Generator.
         ctx: ?ForwardCtx = null,
         /// Skip the lazy first-token pre-forward (regular path only). When set,
         /// init samples t1 synchronously and leaves `pending_logits` /
@@ -1903,9 +1982,6 @@ pub const Generator = struct {
         /// scheduler restored some prefix and now forwards only the tail),
         /// callers pass `hot_matched`.
         prefix_pos_offset: usize = 0,
-        /// Placeholder rows inside a restored prefix (prefix-cache hit on an
-        /// image prompt): the vision splice starts here, not at the first row.
-        vision_rows_before: usize = 0,
         /// A DFlash assistant context restored from the prefix cache, whose
         /// `absLen()` already equals `prefix_pos_offset`. Ownership
         /// transfers to the Generator. Null = start the assistant blind at
@@ -1949,7 +2025,7 @@ pub const Generator = struct {
         /// this seam, so a long cold prefill stalls them for at most one
         /// chunk-forward instead of its whole duration. Null = the prefill
         /// runs atomically (pre-interleave behavior, and the
-        /// MLX_SERVE_PREFILL_INTERLEAVE=0 kill switch).
+        /// LESTO_PREFILL_INTERLEAVE=0 kill switch).
         interleave_hook: ?InterleaveHook = null,
         /// SSD-first write-through (see `WriteThroughHook`).
         write_through_hook: ?WriteThroughHook = null,
@@ -2017,7 +2093,7 @@ pub const Generator = struct {
             var prng = std.Random.DefaultPrng.init(@truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .real).toNanoseconds())) ^ @intFromPtr(xfm)));
             sampling.seed = prng.random().int(u64);
         }
-        // Lesto top-k schedule (MLX_SERVE_TOPK_SCHEDULE): the prompt's forwards, here, route to k1 and restart the count;
+        // Lesto top-k schedule (LESTO_TOPK_SCHEDULE): the prompt's forwards, here, route to k1 and restart the count;
         // the defer covers the error paths before the prompt's last forward ends the prefill.
         xfm.beginTopKPrefill();
         defer xfm.endTopKPrefill();
@@ -2068,9 +2144,7 @@ pub const Generator = struct {
         // positions, gets eval'd, and intermediates are freed before the next chunk.
         // Without chunking, Gemma-4 MoE's 2 MLPs × 4 stacked layers can spike to
         // ~20 GB of activations alone on a 50k-token prompt, causing Metal OOM.
-        // Vision requests skip chunking since image token positions must be visible
-        // in a single forward pass for spliceVisionEmbeddings to work correctly.
-        // PREFILL_CHUNK overridable via env MLX_SERVE_PREFILL_CHUNK for tuning,
+        // PREFILL_CHUNK overridable via env LESTO_PREFILL_CHUNK for tuning,
         // or via the module-level `prefill_chunk_override` (set by --prefill-chunk
         // CLI flag in main.zig). Env var wins if both are set (and skips the
         // safety cap below — it's the explicit escape hatch).
@@ -2082,27 +2156,38 @@ pub const Generator = struct {
         // start at prefix_pos_offset, so the final KV length is that
         // offset plus everything we're about to forward.
         const total_ctx_for_chunk = options.prefix_pos_offset + prompt_ids.len;
-        const PREFILL_CHUNK: usize = decodeShareCapped(effectivePrefillChunk(
-            xfm.config.prefillScoreHeadDim(),
-            xfm.config.num_attention_heads,
+        const fixed = dense_ne.selected(&xfm.config);
+        const echo_cap: usize = if (options.prompt_logprobs != null) prompt_logprobs_chunk else 0;
+        const PREFILL_CHUNK: usize = forwardPrefillChunk(
+            &xfm.config,
             total_ctx_for_chunk,
-            xfm.config.has_sliding_window,
-            xfm.config.isMoe(),
-            xfm.config.longCtxGated(),
             options.pinned_prefill_chunk,
-        ), options.decode_share_width_cap);
+            if (fixed) echo_cap else options.decode_share_width_cap,
+        );
+        // Claim the service once. Even if it is unavailable, the selected
+        // model keeps its fixed boundaries, including a separate short tail.
+        var ne: dense_ne.Prompt = if (fixed)
+            beginDensePrompt(xfm.dense_service, prompt_ids.len - 1, PREFILL_CHUNK)
+        else
+            undefined;
+        const dense_chunks = fixed and ne.service != null;
+        if (dense_chunks) ctx.cache.dense_prefix = true;
+        defer if (dense_chunks) ne.end();
+        const dense_stopped = fixed and densePromptStopped(&ne, prompt_ids.len - 1, PREFILL_CHUNK);
+        // Do not change chunk boundaries for the cache layout. Only storage
+        // learns the width selected for this absolute context.
+        ctx.cache.setRingChunk(&xfm.config, PREFILL_CHUNK);
         // Phase-level prefill instrumentation. Enabled at debug level OR via
-        // MLX_SERVE_PREFILL_TRACE=1 (which forces the trace line at info).
+        // LESTO_PREFILL_TRACE=1 (which forces the trace line at info).
         // Phase 0 of plan 04 — gives us a decomposed view of where cold prefill
         // time goes (chunked-forward vs eval vs last-token-forward).
-        const trace_force: bool = prefill_trace_force or readEnvBool("MLX_SERVE_PREFILL_TRACE");
+        const trace_force: bool = prefill_trace_force or readEnvBool("LESTO_PREFILL_TRACE");
         const trace_enabled = log.isDebug() or trace_force;
         var prefill_sw = io_util.Stopwatch.init(io);
         var chunked_ns: u64 = 0;
         var eval_ns: u64 = 0;
         var n_chunks: usize = 0;
 
-        const has_vision = ctx.vision_embeddings != null;
         // Absolute KV position of `prompt_ids[0]`. Warm-path callers (the
         // scheduler after restoring a prefix) pass the matched prefix length.
         const pos_offset: usize = options.prefix_pos_offset;
@@ -2131,13 +2216,7 @@ pub const Generator = struct {
 
         // Start of the final (logits) forward's token span: the last prompt
         // token (the classic 1-token logits forward).
-        var final_start: usize = prompt_ids.len - 1;
-        // Chunked vision prefill (issue #197): placeholder rows consumed by
-        // completed chunks, fed to ctx.vision_splice_offset per forward
-        // (chunk loop AND final-span forward). Stays 0 on the kill-switch arm
-        // so that path is byte-identical to the old whole-prompt behavior.
-        const vision_chunked = has_vision and visionChunkedPrefillEnabled();
-        var vision_rows_consumed: usize = options.vision_rows_before;
+        const final_start: usize = prompt_ids.len - 1;
         var adapt_state: AdaptiveWidthState = .{
             .width_min = @intCast(PREFILL_CHUNK),
             .width_max = @intCast(PREFILL_CHUNK),
@@ -2146,24 +2225,17 @@ pub const Generator = struct {
         if (final_start > 0) {
             const prefix_len = prompt_ids.len - 1;
             const loop_end = prefix_len;
-            final_start = loop_end;
-            // Vision prompts chunk like text (issue #197) — the splice offset
-            // below keeps the row scatter chunk-exact. Kill switch restores
-            // the whole-prompt forward.
-            const default_chunk = if (has_vision and !vision_chunked) loop_end else PREFILL_CHUNK;
+            const default_chunk = PREFILL_CHUNK;
             // Per-chunk adaptive width: the first chunk runs the admitted width; every boundary
             // after it re-asks the same estimator. `cap_adapt` is the widest this arch forwards
             // for this prompt.
-            const adapt_chunked = !(has_vision and !vision_chunked);
+            const adapt_chunked = !fixed;
             // The scaled tail-merge bound reads the arch predicate, never `chunk_width_hook != null`
             // (installed process-wide).
             const width_is_adaptive = adapt_chunked and options.adaptive_chunk_width;
-            const cap_adapt: u32 = if (!adapt_chunked) 0 else @intCast(effectivePrefillChunk(
-                xfm.config.prefillScoreHeadDim(),
-                xfm.config.num_attention_heads,
+            const cap_adapt: u32 = if (!adapt_chunked) 0 else @intCast(effectivePrefillChunkForConfig(
+                &xfm.config,
                 total_ctx_for_chunk,
-                xfm.config.has_sliding_window,
-                xfm.config.isMoe(),
                 xfm.config.longCtxGated(),
                 0,
             ));
@@ -2188,34 +2260,31 @@ pub const Generator = struct {
             if (options.prefill_expected) |e| e.store(@intCast(loop_end), .monotonic);
             while (pos < loop_end) {
                 // Abandoned-request abort: the client disconnected and the
-                // conn thread flagged the slot. Bail before the next chunk —
-                // the KV built so far is freed with the slot.
-                if (options.cancel_flag) |cf| {
-                    if (cf.load(.acquire)) {
-                        if (options.cancelled_forwarded) |fwd| fwd.* = pos_offset + pos;
-                        return error.Cancelled;
-                    }
+                // conn thread flagged the slot. Only check here, so the
+                // current chunk finishes and can be saved with the prefix.
+                if (dense_stopped or (if (options.cancel_flag) |cf| cf.load(.acquire) else false)) {
+                    if (options.cancelled_forwarded) |fwd| fwd.* = pos_offset + pos;
+                    return error.Cancelled;
                 }
                 // An MLX failure in a previous chunk latched instead of killing the process (#353);
                 // abandon this request, keep the server.
                 try mlx.checkError();
-                // Pick this chunk's end: the configured chunk size, with a tiny tail merged in.
-                const end = nextChunkEnd(pos, loop_end, cur_chunk, width_is_adaptive);
-                if (has_vision) ctx.vision_splice_offset = vision_rows_consumed;
+                // Relative to the uncached N-1 span; all absolute consumers
+                // add pos_offset to the actual end, never to a chunk index.
+                const end = promptChunkEnd(pos, loop_end, cur_chunk, width_is_adaptive, fixed);
                 const chunk_len: c_int = @intCast(end - pos);
                 const chunk_shape = [_]c_int{ 1, chunk_len };
                 const chunk_input = mlx.mlx_array_new_data(@ptrCast(&ids_i32[pos]), &chunk_shape, 2, .int32);
                 defer _ = mlx.mlx_array_free(chunk_input);
 
                 const chunk_start_ns = if (trace_enabled) prefill_sw.read() else 0;
-                // Phase 2 experiment: when MLX_SERVE_COMPILE_FORWARD=1 wired a
+                // Phase 2 experiment: when LESTO_COMPILE_FORWARD=1 wired a
                 // compiled closure at load time, route this chunk through it.
                 // The compiled closure uses xfm.defaultCtx (xfm.cache),
                 // which matches the prefill `ctx` when the scheduler has swapped
                 // the slot's cache onto the Transformer (the single-slot legacy
-                // and Phase-2-swapped path both satisfy this). Hidden-capture
-                // and vision splice paths don't pass through this chunk loop
-                // (they take the last_input branch), so they're already safe.
+                // and Phase-2-swapped path both satisfy this). Hidden capture
+                // uses forwardWith below.
                 if (dflash_active) {
                     for (dfl_out_buf) |*a| a.* = mlx.mlx_array_new();
                     ctx.capture_layers = &dfl_cl;
@@ -2227,16 +2296,21 @@ pub const Generator = struct {
                 ctx.prefill_output_unused = options.prompt_logprobs == null and !dflash_active and ctx.capture_layers == null and
                     ctx.capture_hidden == null and ctx.capture_hidden_all == null;
                 defer ctx.prefill_output_unused = false;
-                // The compiled forward bypasses `forwardWith`, so the top-k schedule (MLX_SERVE_TOPK_SCHEDULE) never reaches it.
-                const chunk_logits = if (xfm.compiled_forward != null and
+                if (dense_chunks) ctx.dense_prompt = &ne;
+                defer ctx.dense_prompt = null;
+                // The compiled forward bypasses `forwardWith`, so the top-k schedule (LESTO_TOPK_SCHEDULE) never reaches it.
+                const chunk_logits = if (!fixed and xfm.compiled_forward != null and
                     Transformer.topKSchedule() == null and
                     !dflash_active and
                     ctx.cache == &xfm.cache and
-                    ctx.capture_hidden == null and
-                    ctx.vision_embeddings == null)
+                    ctx.capture_hidden == null)
                     try xfm.forwardCompiled(chunk_input)
                 else
-                    try xfm.forwardWith(&ctx, chunk_input);
+                    xfm.forwardWith(&ctx, chunk_input) catch |err| {
+                        if (dense_chunks and err == error.Cancelled)
+                            try rewindStoppedChunk(&ctx, s, pos_offset + pos, options.cancelled_forwarded);
+                        return err;
+                    };
                 if (options.prompt_logprobs) |out| promptLogprobs(allocator, chunk_logits, prompt_ids[pos + 1 .. end + 1], options.logprobs_n, xfm.s, out) catch |err| {
                     _ = mlx.mlx_array_free(chunk_logits);
                     return err;
@@ -2272,14 +2346,6 @@ pub const Generator = struct {
                 // write-through index garbage and a co-tenant decode eat the latch.
                 try mlx.checkError();
 
-                if (vision_chunked) {
-                    vision_rows_consumed += countSpliceRows(
-                        ids_i32[pos..end],
-                        xfm.config.image_token_id,
-                        xfm.config.audio_token_id,
-                        xfm.config.video_token_id,
-                    );
-                }
                 pos = end;
                 n_chunks += 1;
                 // Publish progress once per chunk — same cadence discipline as
@@ -2338,35 +2404,27 @@ pub const Generator = struct {
 
         }
 
-        // Chunked vision: the final-span forward continues the row scatter
-        // where the chunk loop left it (an image ending in the final span
-        // otherwise re-splices from the first row). One-shot engagement line, the
-        // silent-no-op class; tests grep for it per arm.
-        if (has_vision) {
-            ctx.vision_splice_offset = vision_rows_consumed;
-            if (vision_chunked and n_chunks > 1) log.debug("[vision] chunked prefill: {d} chunks, {d} placeholder rows consumed\n", .{ n_chunks, vision_rows_consumed });
-        }
+        // Compact after the last chunk's eval, before the final token can
+        // overflow a full wide buffer and leave its capacity in the snapshot.
+        if (xfm.config.sliding_ring) try ctx.cache.compactAfterPrefill(s);
 
-        // Process the final span: the last token. One forward, logits sliced to the last
-        // position so every consumer sees the classic [1, 1, V] shape.
-        const tail_len: usize = prompt_ids.len - final_start;
-        const last_shape = [_]c_int{ 1, @as(c_int, @intCast(tail_len)) };
+        // The last token, in one forward: its logits are [1, 1, V].
+        const last_shape = [_]c_int{ 1, 1 };
         const last_input = mlx.mlx_array_new_data(@ptrCast(&ids_i32[final_start]), &last_shape, 2, .int32);
         defer _ = mlx.mlx_array_free(last_input);
 
         // Drafter (Gemma 4 assistant) needs the post-final-norm hidden as
         // its first-step h_prev — captured here so we don't need a second
         // forward at the start of `nextDrafter`. `forwardWithCapture`
-        // captures the LAST position regardless of span length. When the
+        // captures the last position.
         const drafter_active = options.drafter_enabled and options.drafter != null;
         const pld_active = options.pld_enabled;
         const need_capture = drafter_active;
         var captured_hidden: mlx.mlx_array = mlx.mlx_array_new();
         var has_captured_hidden = false;
         const last_start_ns = if (trace_enabled) prefill_sw.read() else 0;
-        // DFlash context for the tail span (rides ctx into all three forward
-        // arms below; the forwardWithCapture* wrappers only override
-        // capture_hidden/_all).
+        // DFlash context for the tail span (rides ctx into both forward
+        // arms below; forwardWithCapture only overrides capture_hidden).
         if (dflash_active) {
             for (dfl_out_buf) |*a| a.* = mlx.mlx_array_new();
             ctx.capture_layers = &dfl_cl;
@@ -2374,8 +2432,8 @@ pub const Generator = struct {
         errdefer if (dflash_active) {
             for (dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
         };
-        // Owned from here, before the first fallible call that can install or fill it (the forward, the
-        // prompt logprobs, the tail slice). Freeing a never-written mlx_array_new() handle is a no-op, so an early exit is safe.
+        // Owned from here, before the forward that installs and fills it. Freeing a never-written
+        // mlx_array_new() handle is a no-op, so an early exit is safe.
         errdefer if (has_captured_hidden) {
             _ = mlx.mlx_array_free(captured_hidden);
         };
@@ -2387,11 +2445,11 @@ pub const Generator = struct {
         if (builtin.is_test) init_final_to = mlx.op_count.load(.monotonic);
         // The prompt's last forward has run: the first reply token's forward (the lazy pre-forward below) is counted.
         xfm.endTopKPrefill();
-        // A probe only (MLX_SERVE_KROW_FORWARD_PROBE=1): time k-row forwards at the prompt's end, the forward a
+        // A probe only (LESTO_KROW_FORWARD_PROBE=1): time k-row forwards at the prompt's end, the forward a
         // speculative verify of k - 1 drafts runs. The forwards append and are not rewound, so the request's reply after
         // its first token is meaningless: run it with max_tokens 1 and no prefix cache.
-        if (readEnvBool("MLX_SERVE_KROW_FORWARD_PROBE")) try krowForwardProbeProbe(io, xfm, &ctx, prompt_ids, raw_logits);
-        // A probe only (MLX_SERVE_ROW_PROBE=1, `row_probe.zig`): where a k-row forward's rows first part from the one-row
+        if (readEnvBool("LESTO_KROW_FORWARD_PROBE")) try krowForwardProbeProbe(io, xfm, &ctx, prompt_ids, raw_logits);
+        // A probe only (LESTO_ROW_PROBE=1, `row_probe.zig`): where a k-row forward's rows first part from the one-row
         // forwards of the same tokens. It runs on shadows of the cache and fails the request if the live cache changed.
         // Its forwards must never feed DFlash, so it refuses a request with DFlash bound or a layer capture installed.
         if (row_probe.requested()) {
@@ -2416,22 +2474,9 @@ pub const Generator = struct {
         }
         if (options.prompt_logprobs) |out| {
             errdefer _ = mlx.mlx_array_free(raw_logits);
-            try promptLogprobs(allocator, raw_logits, prompt_ids[final_start + 1 ..], options.logprobs_n, xfm.s, out);
             if (out.items.len != prompt_ids.len - 1) return error.PromptLogprobsUnavailable;
         }
-        // Slice to the last position when the span is longer than one token,
-        // so downstream sampling/grammar paths see the classic shape.
-        const logits = if (tail_len == 1) raw_logits else blk: {
-            defer _ = mlx.mlx_array_free(raw_logits);
-            const lshape = mlx.getShape(raw_logits);
-            var sliced = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(sliced); // a failed op frees its own output
-            const start = [_]c_int{ 0, lshape[1] - 1, 0 };
-            const stop = [_]c_int{ lshape[0], lshape[1], lshape[2] };
-            const strides = [_]c_int{ 1, 1, 1 };
-            try mlx.check(mlx.mlx_slice(&sliced, raw_logits, &start, 3, &stop, 3, &strides, 3, xfm.s));
-            break :blk sliced;
-        };
+        const logits = raw_logits;
         if (trace_enabled) {
             const last_ns = prefill_sw.read() - last_start_ns;
             const total_ns = prefill_sw.read();
@@ -2540,11 +2585,12 @@ pub const Generator = struct {
                 .pld_enabled = pld_active,
                 .drafter = if (drafter_active) options.drafter else null,
                 .drafter_block_size = options.drafter_block_size,
+                .draft_ahead_on = drafter_active and drafter_mod.draftAheadOn(),
+                .drafter_round_time = drafter_active and drafter_mod.drafterRoundTime(),
                 .dflash = if (dflash_active) options.dflash else null,
                 .dflash_ctx = dflash_ctx,
                 .dflash_block_size = dflash_bs,
-                .dflash_pol = if (dflash_active and options.dflash_policy) .{ .pin_rows = @intCast(@min(readEnvUsize("MLX_SERVE_DFLASH_ROWS", 0), dflash_policy.MAX_ROWS)) } else null,
-                .dflash_chooser = if (dflash_active and dflashChooserEnabled() and !options.dflash_policy)
+                .dflash_chooser = if (dflash_active and dflashChooserEnabled())
                     round_cost.WidthChooser.init(@max(dflash_bs, 2) - 1, options.dflash.?.config.block_size -| 1)
                 else
                     null,
@@ -2944,6 +2990,7 @@ pub const Generator = struct {
 
     pub fn deinit(self: *Generator, allocator: std.mem.Allocator) void {
         self.dropPrebuilt();
+        self.dropQueuedDrafts();
         if (self.last_logprob) |*lp| {
             allocator.free(lp.top_logprobs);
         }
@@ -2970,14 +3017,6 @@ pub const Generator = struct {
         if (self.dflash_ctx) |*dc| {
             dc.deinit();
             self.dflash_ctx = null;
-        }
-        for (self.dflash_pending.items) |a| _ = mlx.mlx_array_free(a);
-        self.dflash_pending.deinit(allocator);
-        self.dflash_pending = .empty;
-        self.dflash_pending_rounds = 0;
-        if (self.ngram_idx) |*idx| {
-            idx.deinit();
-            self.ngram_idx = null;
         }
         self.generated_ids.deinit(allocator);
     }
@@ -3051,6 +3090,15 @@ pub const Generator = struct {
             } else |err| log.warn("[sampling] repeat penalty failed ({s}); this draw is unpenalized\n", .{@errorName(err)});
         }
         return sampleTokenLazy(logits, self.sampling, self.xfm.s);
+    }
+
+    /// sampleLazy for a draft whose step already reduced its head to the greedy token (`drafter_mod.Draw.greedy`).
+    fn takeGreedyDraft(self: *Generator, token: mlx.mlx_array) mlx.mlx_array {
+        self.sampling.draw +%= 1;
+        self.ctx.head_tail_want = self.headTailGreedy();
+        self.ctx.head_tail_answer = self.sampling.answer_only;
+        Transformer.headTailDrop();
+        return token;
     }
 
     /// sampleLazy would take sampleTokenLazy's greedy fast path (after suppression) for this draw.
@@ -3144,6 +3192,7 @@ pub const Generator = struct {
     /// The caller routes every later tick through the regular path.
     pub fn commitForcedTokens(self: *Generator, allocator: std.mem.Allocator, forced: []const u32) !ForcedCommit {
         std.debug.assert(forced.len > 0);
+        self.dropQueuedDrafts();
         self.dropPrebuilt(); // the unseeded state, so t1 and the forced tokens go through one forward as before
         var emitted = std.ArrayList(u32).empty;
         errdefer emitted.deinit(allocator);
@@ -3163,9 +3212,9 @@ pub const Generator = struct {
             }
         } else {
             // Spec exit: `next_token_id` is decided but not in the cache.
-            // MLX_SERVE_DRAFTER_LOOP_GUARD_PER_TOKEN=1: judge it as the branch above does, so a stop it carries (an EOS,
+            // LESTO_DRAFTER_LOOP_GUARD_PER_TOKEN=1: judge it as the branch above does, so a stop it carries (an EOS,
             // a third pad) wins over the forced tokens, as in one-row decode (a round cut can leave either pending).
-            // MLX_SERVE_PLD_ROW_EXACT=1 does the same for nextPld's stop cut.
+            // LESTO_PLD_ROW_EXACT=1 does the same for nextPld's stop cut.
             if ((drafter_mod.drafterLoopGuardPerToken(self.xfm.config.isMoe()) or pldRowExactOn()) and try self.checkStop()) return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = true };
             try input.append(allocator, self.next_token_id);
             try self.generated_ids.append(allocator, self.next_token_id);
@@ -3451,7 +3500,7 @@ pub const Generator = struct {
         const verify_input = mlx.mlx_array_new_data(verify_input_buf.ptr, &verify_shape, 2, .int32);
         defer _ = mlx.mlx_array_free(verify_input);
 
-        // MLX_SERVE_PLD_ROW_EXACT=1: the verify and the rollback re-forward run under the row-exact switches, as the
+        // LESTO_PLD_ROW_EXACT=1: the verify and the rollback re-forward run under the row-exact switches, as the
         // drafter's verify and accepted-prefix replay do, so each row rounds as one-row decode would.
         const pld_row_exact = pldRowExactOn();
         if (pld_row_exact) {
@@ -3525,7 +3574,7 @@ pub const Generator = struct {
         );
         // The drafts the verify matched, for the yield and runtime gates: a stop cut keeps fewer, not by a mismatch.
         const verify_matched = accepted;
-        // MLX_SERVE_PLD_ROW_EXACT=1: end the round where one-row decode's per-tick stops would end it (the loop
+        // LESTO_PLD_ROW_EXACT=1: end the round where one-row decode's per-tick stops would end it (the loop
         // guard, the thinking budget, a forced tool call, an EOS or a third pad), as nextDrafter's per-token loop
         // guard does. A cut round takes the partial-accept rollback below; under greedy the rejected slot's argmax
         // is the matched draft[accepted], so the next t1 is one-row decode's next token and the next tick stops
@@ -3556,7 +3605,7 @@ pub const Generator = struct {
             }
         }
         const full_accept = accepted == m;
-        // MLX_SERVE_PLD_ROUND_LOG=1: one record a verify round. t1_at is t1's index among the request's generated tokens;
+        // LESTO_PLD_ROUND_LOG=1: one record a verify round. t1_at is t1's index among the request's generated tokens;
         // this round's forward chose the tokens at t1_at + 1 to t1_at + 1 + accepted (the accepted drafts and the next t1).
         if (pldRoundLogOn()) log.info("[pld-round] t1_at={d} drafted={d} accepted={d} row_exact={d}\n", .{
             self.generated_ids.items.len, m, accepted, @intFromBool(pld_row_exact),
@@ -3740,6 +3789,13 @@ pub const Generator = struct {
     }
 
     pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+        // Take ownership before any exit. A stop (including one observed by
+        // the publisher between ticks), cancellation or error never needs
+        // to wait for or read a speculative draft.
+        var incoming = self.queued_drafts;
+        self.queued_drafts = null;
+        defer if (incoming) |q| q.deinit();
+        errdefer self.draft_ahead_reason = .@"error";
         if (self.done) return null;
         std.debug.assert(self.drafter != null);
         std.debug.assert(self.has_last_hidden); // captured at init or last accept
@@ -3775,16 +3831,20 @@ pub const Generator = struct {
         // across all `m` drafter steps in this round: the last
         // cached token's position (mlx-vlm `_mtp_draft_position`), counted as
         // the target's RoPE counts it (moe_seq_offset on the MoE path, like
-        // nextDflash's anchor); MLX_SERVE_DRAFTER_CACHE_VIEW_OFF=1 keeps `cache.step`.
+        // nextDflash's anchor); LESTO_DRAFTER_CACHE_VIEW_OFF=1 keeps `cache.step`.
         const drafter_round_trace_on = drafter_mod.drafterRoundTraceOn();
+        const trace_kv = drafter_round_trace_on or ((self.draft_ahead_on or self.drafter_round_time) and drafter_mod.drafterRoundLog());
         const drafter_round_trace_watch = io_util.Stopwatch.init(self.timer.io);
         // A probe: each layer's K buffer address before this round's verify, to count after the sync
         // the layers whose K/V write landed in a new buffer (a copy or a grow) instead of the buffer in place.
         var drafter_kv_move_ptrs: [128]usize = @splat(0);
-        const drafter_kv_move_grows0: usize = if (drafter_round_trace_on) KVCache.kv_cap_buf_grows else 0;
-        if (drafter_round_trace_on) drafterKvMoveKeyPtrs(self.ctx.cache, &drafter_kv_move_ptrs);
+        const drafter_kv_move_grows0: usize = if (trace_kv) KVCache.kv_cap_buf_grows else 0;
+        if (trace_kv) drafterKvMoveKeyPtrs(self.ctx.cache, &drafter_kv_move_ptrs);
         const drafter_cache_view_anchor: usize = if (self.xfm.moe_layers != null) self.ctx.moe_seq_offset.* else self.ctx.cache.step;
         const rope_offset: c_int = if (drafter_mod.drafterCacheViewOff()) @intCast(self.ctx.cache.step) else drafter_mod.drafterCacheViewQueryPos(drafter_cache_view_anchor);
+        const adopted = if (incoming) |q| self.draft_ahead_on and m == 2 and q.anchor == drafter_cache_view_anchor and
+            q.t1 == t1 and self.headTailGreedy() and !mlx.errorPending() else false;
+        const previous: AheadReason = if (!self.draft_ahead_on) .off else if (adopted) .adopted else if (incoming != null) .mismatch else self.draft_ahead_reason;
 
         // ── Phase 1: draft `m` tokens lazily, no per-step CPU sync ──
         //
@@ -3825,17 +3885,27 @@ pub const Generator = struct {
             _ = mlx.mlx_array_free(h);
         };
 
-        {
+        if (adopted) {
+            // Move the two scheduled outputs, not their values. As with
+            // sampleLazy, account for draws only when actually used.
+            draft_arrs[0..2].* = incoming.?.ids;
+            incoming = null;
+            draft_arrs_n = 2;
+            self.sampling.draw +%= 2;
+            self.ctx.head_tail_want = self.headTailGreedy();
+            self.ctx.head_tail_answer = self.sampling.answer_only;
+            Transformer.headTailDrop();
+        } else {
             var prev_tok_arr: mlx.mlx_array = t1_arr;
             var i: u32 = 0;
             while (i < m) : (i += 1) {
                 const h_prev_arg: mlx.mlx_array = if (h_prev_owner) |h| h else self.last_hidden;
-                const step_out = try drafter_mod.stepArr(drafter, xfm, self.ctx.cache, prev_tok_arr, h_prev_arg, rope_offset);
+                const step_out = try drafter_mod.stepArr(drafter, xfm, self.ctx.cache, prev_tok_arr, h_prev_arg, rope_offset, if (self.headTailGreedy()) .{ .greedy = self.sampling.suppress_mask } else .logits);
                 // Sample lazily — `sampleTokenLazy` for greedy returns the
                 // argmax as a [1]-shaped lazy array. NO eval here.
-                draft_arrs[i] = self.sampleLazy(step_out.logits);
+                draft_arrs[i] = if (step_out.token.ctx != null) self.takeGreedyDraft(step_out.token) else self.sampleLazy(step_out.logits);
                 draft_arrs_n = i + 1;
-                _ = mlx.mlx_array_free(step_out.logits);
+                if (step_out.logits.ctx != null) _ = mlx.mlx_array_free(step_out.logits);
 
                 // Roll h_prev forward.
                 if (h_prev_owner) |h_old| {
@@ -3850,12 +3920,7 @@ pub const Generator = struct {
         // Submit the draft chain now, so the GPU runs the drafts while the host builds the verify below
         // (before, the host built the whole round first, and the GPU idled through that build). The arithmetic is
         // unchanged (only the command-buffer grouping moves); the verify's later submit chains onto the scheduled drafts.
-        if (!drafter_mod.draftsEarlySubmitOff()) {
-            const dvec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(dvec);
-            for (draft_arrs) |arr| try mlx.check(mlx.mlx_vector_array_append_value(dvec, arr));
-            try mlx.check(asyncEvalRound(dvec, 1 + m, false));
-        }
+        if (!adopted and !drafter_mod.draftsEarlySubmitOff()) try submitDrafts(draft_arrs);
 
         // ── Phase 2: snapshot KV ──
         // With the switch on (`drafter_mod.drafterNoSnapshotOn`, the default for a drafter on the MoE target), no snapshot
@@ -3922,7 +3987,7 @@ pub const Generator = struct {
         var verify_all = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(verify_all);
         const drafter_rollback_saved_all = self.ctx.capture_hidden_all;
-        if (drafter_rollback_on) self.ctx.capture_hidden_all = &verify_all;
+        if (drafter_rollback_on or (self.draft_ahead_on and m == 2 and self.headTailGreedy())) self.ctx.capture_hidden_all = &verify_all;
         // The schedule's count before this round's verify; the round's end sets it from here (below)
         const topk_verify_advance_df0 = xfm.decode_forwards;
         // Captures the post-final-norm hidden at the LAST input position
@@ -3999,6 +4064,8 @@ pub const Generator = struct {
         // into the forward pass without materializing a CPU-readable buffer
         // — instead we read drafts via per-array `mlx_array_item_int32` on
         // each `draft_arrs[i]` (cheap after the first sync).
+        var ahead: AheadRound = .{};
+        defer if (self.draft_ahead_on) ahead.deinit();
         {
             const eval_vec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(eval_vec);
@@ -4007,6 +4074,12 @@ pub const Generator = struct {
                 try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, verify_argmax.lazy()));
             }
             try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, new_hidden));
+            // Keep MLX errors latched: prepare or submit can surface an earlier command buffer's failure.
+            if (self.draft_ahead_on) {
+                ahead.prepare(self, drafter_cache_view_anchor, draft_arrs, verify_argmax, verify_all, eval_vec) catch {
+                    ahead.reason = .@"error";
+                };
+            }
             const count = verifyCommitMb() != null;
             const before = if (count) mlx.mlx_lesto_command_buffers_committed() else 0;
             try mlx.check(asyncEvalRound(eval_vec, 1 + m, true));
@@ -4014,16 +4087,27 @@ pub const Generator = struct {
                 self.verify_commit_submits += 1;
                 self.verify_commit_buffers += mlx.mlx_lesto_command_buffers_committed() - before;
             }
+            if (ahead.reason == .none) {
+                // Encode while verify runs. Its outputs include the two
+                // device selectors, NOT the drafts of the following round.
+                ahead.submit(self, drafter_cache_view_anchor, verify_all) catch |err| {
+                    ahead.reason = if (err == error.DraftAheadRoute) .route else .@"error";
+                };
+                // One wait for all the verify outputs, including a and t1'.
+                // The second submit has its own completion event.
+                if (ahead.built) try mlx.check(mlx.mlx_eval(eval_vec));
+            }
         }
         // Extract drafts. First eval sync waits for the GPU; subsequent
         // evals are no-ops since they were queued together.
         for (draft_arrs, 0..) |arr, idx| {
-            try mlx.check(mlx.mlx_array_eval(arr));
+            if (!ahead.built) try mlx.check(mlx.mlx_array_eval(arr));
             var v: i32 = 0;
             try mlx.check(mlx.mlx_array_item_int32(&v, arr));
             drafts[idx] = @intCast(v);
         }
-        if (!stochastic) {
+        if (builtin.is_test and m == 2) self.draft_test_round = .{ .ids = drafts[0..2].*, .adopted = adopted };
+        if (!stochastic and !ahead.built) {
             // Force verify_argmax to materialize before bulk-reading. It's a
             // separate branch from the drafter chain (drafts → concat →
             // verify → argmax), so eval'ing the drafts above doesn't pull
@@ -4034,13 +4118,13 @@ pub const Generator = struct {
             try mlx.check(mlx.mlx_array_eval(verify_argmax.lazy()));
         }
         // The verify forward's own capture: on the stochastic path the drafts' sync does not wait for the verify (Codex).
-        if (drafter_round_trace_on) try mlx.check(mlx.mlx_array_eval(new_hidden));
+        if (drafter_round_trace_on and !ahead.built) try mlx.check(mlx.mlx_array_eval(new_hidden));
         const drafter_round_trace_sync_ns: u64 = if (drafter_round_trace_on) drafter_round_trace_watch.read() else 0;
         const drafter_round_trace_after_restore = self.drafter_round_trace_prev_restored;
         self.drafter_round_trace_prev_restored = false;
         const drafter_kv_move_after_roll = self.drafter_kv_move_prev_rolled;
         self.drafter_kv_move_prev_rolled = false;
-        if (drafter_round_trace_on) {
+        if (trace_kv) {
             var now: [128]usize = @splat(0);
             drafterKvMoveKeyPtrs(self.ctx.cache, &now);
             var moved: usize = 0;
@@ -4082,16 +4166,19 @@ pub const Generator = struct {
             }
         }
 
+        const before_cap = accepted;
+        const pad_after_t1 = self.consecutive_pad;
         accepted = capAcceptedForTokenBudget(
             accepted,
             self.completion_tokens,
             self.max_tokens,
         );
+        if (ahead.built and before_cap != accepted) ahead.reason = .cap;
         // Tests only: pin the round's outcome, so each accept path is reachable with random tiny weights.
         if (builtin.is_test) {
             if (drafter_fault_sweep_force_accepted) |forced| accepted = @min(forced, m);
         }
-        // MLX_SERVE_DRAFTER_LOOP_GUARD_PER_TOKEN=1: end the round at the first kept length the loop guard
+        // LESTO_DRAFTER_LOOP_GUARD_PER_TOKEN=1: end the round at the first kept length the loop guard
         // convicts. The shorter accept takes the partial-accept rollback below like a rejection there, and the
         // next tick's guard fires on the ids one-row decode fired on (same length, same trim).
         var loop_guard_cut = false;
@@ -4121,7 +4208,16 @@ pub const Generator = struct {
                 log.info("[drafter-loop-guard] round cut at {d} generated tokens ({s}): {d} of {d} accepted drafts kept\n", .{ history_len + 1 + cut.kept, cut.reason, cut.kept, accepted });
                 accepted = cut.kept;
                 loop_guard_cut = true;
+                if (ahead.built) ahead.reason = if (std.mem.eql(u8, cut.reason, "eos") or std.mem.eql(u8, cut.reason, "pad")) .stop else .loopguard;
             }
+        }
+        if (self.drafter_round_time) {
+            const now = self.timer.read();
+            const us = if (self.last_drafter_record_ns) |last| (now -| last) / 1000 else 0;
+            self.last_drafter_record_ns = now;
+            log.info("[draft-ahead] round pos={d} accepted={d} built={d} adopted={d} reason={s} us={d}\n", .{
+                drafter_cache_view_anchor, accepted, @intFromBool(ahead.built), @intFromBool(adopted), @tagName(previous), us,
+            });
         }
         if (drafter_mod.drafterRoundLog()) {
             log.info("[drafter-round] pos={d} drafts={d} accepted={d}\n", .{ drafter_cache_view_anchor, m, accepted });
@@ -4190,6 +4286,10 @@ pub const Generator = struct {
         };
 
         // ── Phase 5: commit / rollback ──
+        // Only publish a candidate on a successful return, after the
+        // rollback, token accounting and runtime gate have all run.
+        defer if (self.draft_ahead_on) ahead.finish(self, drafter_cache_view_anchor, accepted, pad_after_t1);
+        errdefer ahead.reason = .@"error";
         if (accepted == m) {
             // Full accept: cache at +1+m. Emit [t1, ...drafts]. Pending = next_pending.
             // The captured `new_hidden` is the post-final-norm hidden at
@@ -4251,6 +4351,7 @@ pub const Generator = struct {
                 // Unreachable while the prediction mirrors `truncate` (the "drafter-no-snapshot the snapshot-skip
                 // prediction" test in transformer.zig pins that): it passed at the anchor, no larger than `keep_len`.
                 if (kv_snap_opt == null) return error.DrafterNoSnapshotUnreachable;
+                if (ahead.built) ahead.reason = .ring;
                 self.drafter_rollback_fallbacks += 1;
                 if (self.drafter_rollback_fallbacks == 1) log.info("[drafter-rollback] a sliding ring had dropped a needed row: this round restores and re-runs\n", .{});
                 break :drafter_rollback;
@@ -4294,6 +4395,7 @@ pub const Generator = struct {
             };
         }
 
+        if (ahead.built and ahead.reason != .ring) ahead.reason = .restore;
         if (kv_snap_opt) |*k| {
             try self.ctx.cache.restore(k);
         } else {
@@ -4358,6 +4460,163 @@ pub const Generator = struct {
         };
     }
 
+    // Both the ordinary early submit and an ahead submit use the draft
+    // (not verify) command-buffer limits.
+    fn submitDrafts(draft_arrs: []const mlx.mlx_array) !void {
+        const m: u32 = @intCast(draft_arrs.len);
+        const dvec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(dvec);
+        for (draft_arrs) |arr| try mlx.check(mlx.mlx_vector_array_append_value(dvec, arr));
+        try mlx.check(asyncEvalRound(dvec, 1 + m, false));
+    }
+
+    const AheadReason = enum { off, none, route, sampled, mismatch, cap, loopguard, stop, limit, gate, restore, ring, @"error", adopted };
+
+    const QueuedDrafts = struct {
+        ids: [2]mlx.mlx_array,
+        anchor: usize,
+        t1: u32,
+
+        fn deinit(q: QueuedDrafts) void {
+            for (q.ids) |id| _ = mlx.mlx_array_free(id);
+        }
+    };
+
+    fn dropQueuedDrafts(self: *Generator) void {
+        if (self.queued_drafts) |q| q.deinit();
+        self.queued_drafts = null;
+    }
+
+    /// Round-local ownership. Only the two scheduled ids can escape, never
+    /// a cache view, verify output, or speculative change to sampler state.
+    const AheadRound = struct {
+        reason: AheadReason = .route,
+        count: mlx.mlx_array = .{},
+        token: mlx.mlx_array = .{},
+        ids: [2]mlx.mlx_array = @splat(.{}),
+        built: bool = false,
+
+        fn deinit(r: *AheadRound) void {
+            if (r.count.ctx != null) _ = mlx.mlx_array_free(r.count);
+            if (r.token.ctx != null) _ = mlx.mlx_array_free(r.token);
+            for (r.ids) |id| if (id.ctx != null) {
+                _ = mlx.mlx_array_free(id);
+            };
+        }
+
+        fn prepare(r: *AheadRound, gen: *Generator, anchor: usize, drafts: []const mlx.mlx_array, verify: CommittedArgmax, hiddens: mlx.mlx_array, outputs: mlx.mlx_vector_array) !void {
+            // Verify accepts greedily up to 0.01, but sampleTokenLazy
+            // still draws at equality. Never speculate a random draw or
+            // a penalty that needs the as-yet unknown committed history.
+            if (gen.sampling.penalized()) return;
+            if (!verify.present() or !gen.headTailGreedy()) {
+                r.reason = .sampled;
+                return;
+            }
+            if (drafts.len != 2 or hiddens.ctx == null) return;
+            const shape = mlx.getShape(hiddens);
+            if (shape.len != 3 or shape[0] != 1 or shape[1] != 3 or mlx.mlx_array_size(verify.lazy()) != 3) return;
+            if (mlx.errorPending()) return error.MlxError;
+            if (!drafter_mod.canDraftAhead(gen.drafter.?, gen.xfm, gen.ctx.cache, anchor)) return;
+            const s = gen.xfm.s;
+            if (builtin.is_test and gen.draft_test_fault == .prepare) mlx.armLatchingFaultForTest(1);
+            const raw = try drafter_ahead.deviceAccepted(s, drafts[0..2].*, verify.lazy());
+            defer _ = mlx.mlx_array_free(raw);
+            r.count = try drafter_ahead.clampDeviceCount(s, raw);
+            var picked = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(picked);
+            try mlx.check(mlx.mlx_take(&picked, verify.lazy(), r.count, s));
+            r.token = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&r.token, picked, .int32, s));
+            try mlx.check(mlx.mlx_vector_array_append_value(outputs, r.count));
+            try mlx.check(mlx.mlx_vector_array_append_value(outputs, r.token));
+            try mlx.check(mlx.mlx_vector_array_append_value(outputs, hiddens));
+            r.reason = .none;
+        }
+
+        fn submit(r: *AheadRound, gen: *Generator, anchor: usize, hiddens: mlx.mlx_array) !void {
+            const s = gen.xfm.s;
+            var h = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(h);
+            // A [1] index preserves [1,1,H] and gives a [1] RoPE offset.
+            if (builtin.is_test and gen.draft_test_fault == .submit) mlx.armLatchingFaultForTest(1);
+            try mlx.check(mlx.mlx_take_axis(&h, hiddens, r.count, 1, s));
+            const base = mlx.mlx_array_new_int(drafter_mod.drafterCacheViewQueryPos(anchor + 1));
+            defer _ = mlx.mlx_array_free(base);
+            var rope = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rope);
+            try mlx.check(mlx.mlx_add(&rope, base, r.count, s));
+
+            // Both steps read denseView after verify's update (even on a
+            // 256-row grow), never a saved handle to a pre-verify buffer.
+            const short_mask = if (anchor + 3 <= drafter_ahead.short_max_rows)
+                try drafter_ahead.shortKeepMask(s, r.count, @intCast(anchor + 3))
+            else
+                null;
+            defer if (short_mask) |mask| {
+                _ = mlx.mlx_array_free(mask);
+            };
+            var prev = r.token;
+            for (&r.ids) |*id| {
+                const out = try drafter_mod.stepArrAhead(gen.drafter.?, gen.xfm, gen.ctx.cache, prev, h, @intCast(anchor + 1), r.count, rope, short_mask, .{ .greedy = gen.sampling.suppress_mask });
+                _ = mlx.mlx_array_free(h);
+                h = out.h_prev_next;
+                if (out.token.ctx != null) {
+                    id.* = out.token;
+                    prev = id.*;
+                    continue;
+                }
+                defer _ = mlx.mlx_array_free(out.logits);
+                // sampleLazy's single-row greedy path, but checked and
+                // without consuming draws or touching the live head slot.
+                var masked: mlx.mlx_array = .{};
+                defer if (masked.ctx != null) {
+                    _ = mlx.mlx_array_free(masked);
+                };
+                const logits = if (gen.sampling.suppress_mask) |mask| blk: {
+                    masked = mlx.mlx_array_new();
+                    try applySuppressMaskFor(&masked, out.logits, mask, true, s);
+                    break :blk masked;
+                } else out.logits;
+                id.* = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_argmax_axis(id, logits, -1, false, s));
+                prev = id.*;
+            }
+            try submitDrafts(&r.ids);
+            r.built = true;
+        }
+
+        fn decision(r: *const AheadRound, gen: *const Generator, accepted: u32, pad_after_t1: u32) AheadReason {
+            if (r.reason != .none) return r.reason;
+            if (!r.built or mlx.errorPending()) return .@"error";
+            if (gen.spec_disabled_runtime) return .gate;
+            if (gen.completion_tokens >= gen.max_tokens) return .limit;
+            if (gen.done) return .stop;
+            var pad = pad_after_t1;
+            const history = gen.generated_ids.items;
+            for (history[history.len - accepted ..]) |id| {
+                if (tokenStops(id, gen.eos_token_ids, &pad)) return .stop;
+            }
+            // Only metadata from the verify submit is read. In particular
+            // neither speculative argmax is materialized on a discard.
+            const a = mlx.mlx_array_data_int32(r.count) orelse return .@"error";
+            const t = mlx.mlx_array_data_int32(r.token) orelse return .@"error";
+            if (a[0] != accepted or t[0] != gen.next_token_id) return .mismatch;
+            return .none;
+        }
+
+        fn finish(r: *AheadRound, gen: *Generator, anchor: usize, accepted: u32, pad_after_t1: u32) void {
+            gen.draft_ahead_reason = r.decision(gen, accepted, pad_after_t1);
+            // After a partial accept the cache is already rewound. A discard
+            // leaves no queued pair, so nextDrafter drafts from that prefix.
+            if (gen.draft_ahead_reason != .none) return;
+            // Still provisional: a stop string or cancellation handled by
+            // the consumer ends the request without ever adopting these.
+            gen.queued_drafts = .{ .ids = r.ids, .anchor = anchor + 1 + accepted, .t1 = gen.next_token_id };
+            r.ids = @splat(.{});
+        }
+    };
+
     /// DFlash block-drafter step. ONE assistant forward proposes
     /// `block_size - 1` drafts, conditioned on the trunk's cached
     /// target_layer_ids hiddens (the per-request `dflash_ctx`); the trunk
@@ -4378,8 +4637,7 @@ pub const Generator = struct {
     /// hiddens, anchor row DROPPED — reference `[:, 1:]`); sampled requests
     /// use the same one-hot Leviathan acceptance the drafter/PLD paths use.
     pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
-        // The budget's last token is the previous verify's: emit it without a round. (A pipelined plain
-        // stretch has no such token: its last one comes out of `next`.)
+        // The budget's last token is the previous verify's: emit it without a round.
         if (!self.done and !self.spec_disabled_runtime and self.max_tokens -| self.completion_tokens == 1 and !self.has_pending_logits and !self.has_pending_token) {
             if (try self.checkStop()) return null;
             const tokens = try allocator.alloc(u32, 1);
@@ -4402,14 +4660,13 @@ pub const Generator = struct {
         // the "no spec" candidate a width chooser needs).
         const dflash_gen_before = self.generated_ids.items.len;
         self.dflash_round_width = 0;
-        self.dflash_unobserved = false;
-        const dflash_rounds_before: u64 = if (self.dflash_chooser) |ch| ch.rounds else self.dflash_attempted + self.dflash_plain;
+        const dflash_rounds_before: u64 = if (self.dflash_chooser) |ch| ch.rounds else self.dflash_attempted;
         defer {
             const ms = @as(f32, @floatFromInt(dflash_kv_watch.read())) / @as(f32, std.time.ns_per_ms);
             const emitted = self.generated_ids.items.len - dflash_gen_before;
             const post_warmup = dflash_rounds_before >= dflashGateWarmup();
             const wall = if (post_warmup) self.specRoundWallMs(ms) else ms;
-            self.specObserveRound(self.dflash_round_width, wall, @floatFromInt(emitted), post_warmup and emitted > 0 and !self.dflash_unobserved, false);
+            self.specObserveRound(self.dflash_round_width, wall, @floatFromInt(emitted), post_warmup and emitted > 0, false);
             if (self.dflash_chooser) |*ch| ch.note(self.dflash_round_width);
         }
         if (self.done) return null;
@@ -4429,15 +4686,6 @@ pub const Generator = struct {
             const tokens = try allocator.alloc(u32, 1);
             tokens[0] = tok_opt.?;
             return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
-        }
-
-        // The round policy: a plain tick runs on the serial pipeline; every other round starts from the drained state.
-        var policy_draft = true;
-        if (self.dflash_pol) |*pol| {
-            policy_draft = pol.drafting.shouldDraft();
-            if (!policy_draft and self.dflashCanPipeline()) return try self.dflashPlainPipelined(allocator);
-            pol.plain_watch = null;
-            if (self.has_pending_logits or self.has_pending_token) return try self.dflashLeavePipeline(allocator);
         }
 
         // Per-round width: the chooser's argmax over measured tokens/ms
@@ -4465,11 +4713,8 @@ pub const Generator = struct {
                 }
             }
         }
-        // The round policy replaces the chooser and the serial fallback: a round with no drafts is the verify
-        // forward at one row, so DFlash resumes whenever drafting pays again.
-        if (self.dflash_pol != null and !policy_draft) round_width = 0;
         self.dflash_round_width = round_width;
-        if (round_width == 0 and self.dflash_pol == null) {
+        if (round_width == 0) {
             const tok_opt = try self.next(allocator);
             if (tok_opt == null) return null;
             const tokens = try allocator.alloc(u32, 1);
@@ -4483,9 +4728,7 @@ pub const Generator = struct {
         const s = xfm.s;
         const model = self.dflash.?;
         const dctx = &self.dflash_ctx.?;
-        // Drafts the assistant proposes (0 = a plain round) and drafts the verify carries: the policy may keep fewer.
-        const m_draft: u32 = round_width;
-        var m: u32 = m_draft;
+        const m: u32 = round_width;
         const t1: u32 = self.next_token_id;
         // On the moe/gated-delta path positions come from moe_seq_offset (cache.step
         // is a bookkeeping counter the model never reads there);
@@ -4493,9 +4736,7 @@ pub const Generator = struct {
         const moe_path = self.xfm.moe_layers != null;
         const anchor_pos: usize = if (moe_path) self.ctx.moe_seq_offset.* else self.ctx.cache.step;
         const kv_step_snap = self.ctx.cache.step;
-        // A drafted round reads the whole context: whatever the plain rounds parked joins it first.
-        if (m_draft > 0) try self.dflashFlushPending(allocator);
-        std.debug.assert(dctx.absLen() + self.dflash_pending_rounds == anchor_pos);
+        std.debug.assert(dctx.absLen() == anchor_pos);
 
         const tracing = dflashTraceEnabled();
         var ph: io_util.Stopwatch = undefined;
@@ -4516,16 +4757,13 @@ pub const Generator = struct {
         // drawn with the verify row's key, rows kept only while they match.
         const serial = self.sampling.keyed and self.sampling.temperature > 0.01 and self.sampling.seed != null;
         const stochastic = self.sampling.temperature > 0.01 and !serial;
-        if (m_draft == 0)
-            return try self.dflashPlainRound(allocator, t1, serial, stochastic);
-        if (self.dflash_pol != null) if (try self.dflashCopyRound(allocator, t1, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch)) |res| return res;
         // DFlash2 path selector: when the sidecar ships one, drafts come from
         // the pairwise-scored path trace instead of per-position argmax /
         // block sampling. Greedy requests keep the byte-equality bar (a
         // selector draft only survives verify if it IS the trunk argmax);
         // stochastic requests sample the selector's own candidate softmax and
         // accept through min(1, p/q) with q read off the traced path —
-        // exact by construction. `MLX_SERVE_DFLASH_SELECTOR=0` forces the v1
+        // exact by construction. `LESTO_DFLASH_SELECTOR=0` forces the v1
         // arms for A/Bs.
         const use_selector = model.selector != null and dflashSelectorEnabled();
         // DSpark: the block's base logits are position-parallel, but each
@@ -4534,7 +4772,7 @@ pub const Generator = struct {
         // is what the head is for — dropping it drafts every position from
         // an uncorrected distribution the sidecar was never trained to emit.
         const use_markov = model.markov != null and dflashMarkovEnabled();
-        const tree_round = use_selector and !use_markov and (serial or !stochastic) and xfm.specTreeSupported() and self.dflash_pol == null;
+        const tree_round = use_selector and !use_markov and (serial or !stochastic) and xfm.specTreeSupported();
         // A continuation the context backs long enough to fill the tree is
         // verified as the round's chain, with no assistant forward.
         if (tree_round and self.dflash_copy_silent > 0) {
@@ -4555,9 +4793,9 @@ pub const Generator = struct {
         // ALL rows starting at the anchor — so DSpark needs only m noise rows
         // for the same m drafts and the same verify width.
         const noise_rows: u32 = if (model.config.anchor_row_drafts)
-            m_draft
+            m
         else
-            m_draft + 1;
+            m + 1;
         const noise_ids = try allocator.alloc(i32, noise_rows);
         defer allocator.free(noise_ids);
         noise_ids[0] = @intCast(t1);
@@ -4587,7 +4825,7 @@ pub const Generator = struct {
         {
             const row0: c_int = if (model.config.anchor_row_drafts) 0 else 1;
             const start = [_]c_int{ 0, row0, 0 };
-            const stop = [_]c_int{ 1, row0 + @as(c_int, @intCast(m_draft)), dl_shape[2] };
+            const stop = [_]c_int{ 1, row0 + @as(c_int, @intCast(m)), dl_shape[2] };
             const strides = [_]c_int{ 1, 1, 1 };
             try mlx.check(mlx.mlx_slice(&draft_logits, draft_logits_all, &start, 3, &stop, 3, &strides, 3, s));
         }
@@ -4687,17 +4925,6 @@ pub const Generator = struct {
                 self.prng.random(),
                 s,
             );
-            // The policy verifies the rows the selector's confidence pays for; none at all makes this a plain round.
-            if (self.dflash_pol != null) {
-                m = self.dflashPolicyRows(&sel_path.?, m_draft) - 1;
-                self.dflash_round_width = m;
-                if (m == 0) {
-                    self.dflash_unobserved = true;
-                    const plain = try self.dflashPlainRound(allocator, t1, serial, stochastic);
-                    self.dflashRecordDrafted(1, dflash_kv_watch.read());
-                    return plain;
-                }
-            }
             const ids_i32 = try allocator.alloc(i32, m);
             defer allocator.free(ids_i32);
             for (sel_path.?.ids[0..m], ids_i32) |v, *d| d.* = @intCast(v);
@@ -4732,61 +4959,6 @@ pub const Generator = struct {
             ph.reset();
         }
 
-        return try self.dflashVerify(allocator, .{
-            .t1 = t1,
-            .m = m,
-            .m_draft = m_draft,
-            .anchor_pos = anchor_pos,
-            .kv_step_snap = kv_step_snap,
-            .serial = serial,
-            .stochastic = stochastic,
-            .tracing = tracing,
-            .ph = &ph,
-            .watch = dflash_kv_watch,
-            .draft_ids = draft_ids,
-            .sel_path = if (sel_path) |*sp| sp else null,
-            .draft_q = draft_q,
-        });
-    }
-
-    /// What a DFlash round's verify needs from its draft: the drafts as an int32 `[1, m]` array, the selector's
-    /// path (its confidences and q) when there is one, and the density they were drawn from when sampled.
-    const VerifyIn = struct {
-        t1: u32,
-        m: u32,
-        m_draft: u32,
-        anchor_pos: usize,
-        kv_step_snap: usize,
-        serial: bool,
-        stochastic: bool,
-        tracing: bool,
-        ph: *io_util.Stopwatch,
-        watch: io_util.Stopwatch,
-        draft_ids: mlx.mlx_array,
-        sel_path: ?*dflash_mod.SelectedPath,
-        draft_q: mlx.mlx_array,
-    };
-
-    /// Phases 2-4 of a DFlash round: verify `[t1, drafts]` with the layer taps, accept, roll back and commit.
-    fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn) !DrafterStepResult {
-        const xfm = self.xfm;
-        const s = xfm.s;
-        const model = self.dflash.?;
-        const dctx = &self.dflash_ctx.?;
-        const moe_path = xfm.moe_layers != null;
-        const t1 = r.t1;
-        const m = r.m;
-        const m_draft = r.m_draft;
-        const anchor_pos = r.anchor_pos;
-        const kv_step_snap = r.kv_step_snap;
-        const serial = r.serial;
-        const stochastic = r.stochastic;
-        const tracing = r.tracing;
-        const ph = r.ph;
-        const dflash_kv_watch = r.watch;
-        const draft_ids = r.draft_ids;
-        const sel_path = r.sel_path;
-        const draft_q = r.draft_q;
         const bs: u32 = m + 1;
 
         // ── Phase 2: verify input [t1, drafts...] — [1, bs] int32, lazy ──
@@ -4897,7 +5069,7 @@ pub const Generator = struct {
                 } else if (sel_path) |sp| blk: {
                     // Selector-sampled draft: q is the traced step's own
                     // candidate softmax — exact, no GPU read.
-                    const kk = sp.cand_ids.len / @as(usize, m_draft);
+                    const kk = sp.cand_ids.len / @as(usize, m);
                     break :blk specAcceptProb(p_draft, sp.q.?[@as(usize, k) * kk + sp.chosen_idx[k]]);
                 } else @min(1.0, p_draft);
                 const u: f32 = self.prng.random().float(f32);
@@ -4936,8 +5108,8 @@ pub const Generator = struct {
                     // sampled draft, and wrong silently.
                     const q_row = if (draft_q.ctx != null)
                         try sliceProbRow(draft_q, accepted, s)
-                    else if (sel_path) |sp|
-                        try selectorQRow(sp, accepted, m_draft, vl_shape[2], s)
+                    else if (sel_path) |*sp|
+                        try selectorQRow(sp, accepted, m, vl_shape[2], s)
                     else
                         try pldOneHotRow(drafts[accepted], vl_shape[2], s);
                     defer _ = mlx.mlx_array_free(q_row);
@@ -5015,17 +5187,7 @@ pub const Generator = struct {
         self.next_token_id = next_pending;
         self.advanceStep(@intCast(n_commit));
         if (self.dflash_chooser) |*ch| ch.observe(m, accepted, SPEC_EV_EMA_BETA);
-        self.dflash_stats.record(m, accepted);
-        if (self.dflash_pol) |*pol| {
-            if (sel_path) |sp| {
-                for (sp.conf[0..m], 0..) |c, k| {
-                    if (k > accepted) break;
-                    pol.calib.observe(c, k < accepted);
-                }
-                if (log.enabled(.debug)) self.logDflashRound(sp.conf[0..m_draft], m, accepted);
-            }
-        }
-        self.dflashRecordDrafted(n_commit, dflash_kv_watch.read());
+        self.dflash_positions.record(m, accepted);
         // The calibrated sticky gate stays as the bootstrap that gets serial
         // MEASURED (the chooser picks serial only from a measured w0 cell).
         self.checkDflashRuntimeGate();
@@ -5045,282 +5207,10 @@ pub const Generator = struct {
         };
     }
 
-    var dflash_copy_off_cache: ?bool = null;
-    /// `MLX_SERVE_DFLASH_COPY=0` drafts only from the assistant (the A/B arm for copied continuations).
-    fn dflashCopyOff() bool {
-        if (dflash_copy_off_cache) |v| return v;
-        const raw = std.c.getenv("MLX_SERVE_DFLASH_COPY");
-        const off = raw != null and raw.?[0] == '0';
-        dflash_copy_off_cache = off;
-        return off;
-    }
-
-    /// Longest copied continuation a round verifies: the fused row kernels reach 16 rows.
-    const DFLASH_COPY_MAX: u32 = dflash_policy.MAX_DRAFTS;
-
-    /// A round whose drafts are the context's own continuation after `t1` (an echo, an edit, a repeated block):
-    /// no assistant forward, and as many rows as the cost ladder and the copies' record pay for.
-    fn dflashCopyRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, anchor_pos: usize, kv_step_snap: usize, serial: bool, stochastic: bool, tracing: bool, ph: *io_util.Stopwatch, watch: io_util.Stopwatch) !?DrafterStepResult {
-        if (dflashCopyOff()) return null;
-        const pol = &self.dflash_pol.?;
-        const idx = try self.ngramIndex(allocator);
-        const found = idx.matchBest(t1, DFLASH_COPY_MAX) orelse return null;
-        if (found.suffix < ngram_lookup.MIN_SUFFIX or found.draft.len == 0) return null;
-        var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
-        const avail: usize = @min(found.draft.len, p.len, @as(usize, self.max_tokens -| self.completion_tokens -| 1));
-        if (avail == 0) return null;
-        @memset(p[0..avail], pol.copy.probability(found.suffix));
-        const costs = dflash_policy.priorCosts(pol.plain.ms);
-        const rows = self.dflashRowsFor(p[0..avail], &costs);
-        if (rows < 2) return null;
-        const m: u32 = rows - 1;
-        var ids: [dflash_policy.MAX_DRAFTS]i32 = undefined;
-        for (found.draft[0..m], ids[0..m]) |t, *d| d.* = @intCast(t);
-        const draft_ids = mlx.mlx_array_new_data(&ids, &[_]c_int{ 1, @intCast(m) }, 2, .int32);
-        defer _ = mlx.mlx_array_free(draft_ids);
-        self.dflash_round_width = m;
-        const suffix = found.suffix;
-        const res = try self.dflashVerify(allocator, .{
-            .t1 = t1,
-            .m = m,
-            .m_draft = m,
-            .anchor_pos = anchor_pos,
-            .kv_step_snap = kv_step_snap,
-            .serial = serial,
-            .stochastic = stochastic,
-            .tracing = tracing,
-            .ph = ph,
-            .watch = watch,
-            .draft_ids = draft_ids,
-            .sel_path = null,
-            .draft_q = .{ .ctx = null },
-        });
-        pol.copy.observe(suffix, m, res.accepted_tokens);
-        log.debug("  [dflash-copy] suffix={d} avail={d} drafts={d} accepted={d}\n", .{ suffix, avail, m, res.accepted_tokens });
-        self.dflash_copies += 1;
-        self.dflash_copy_drafted += m;
-        self.dflash_copy_accepted += res.accepted_tokens;
-        return res;
-    }
-
-    /// Parked captures per target layer before a plain stretch appends them anyway (a stretch the
-    /// policy's backoff allows is at most 32 rounds; this bounds the parked arrays whatever the caller does).
-    const DFLASH_PENDING_MAX: u32 = 32;
-
-    /// A plain DFlash round: t1 through the trunk alone, the verify forward at one row. Its captures
-    /// are parked in `dflash_pending` and join the assistant context with the next drafted round's append.
-    fn dflashPlainRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, serial: bool, stochastic: bool) !DrafterStepResult {
-        const xfm = self.xfm;
-        const s = xfm.s;
-        const model = self.dflash.?;
-        self.dflash_round_width = 0;
-
-        const t1_i32: i32 = @intCast(t1);
-        const t1_arr = mlx.mlx_array_new_data(&t1_i32, &[_]c_int{ 1, 1 }, 2, .int32);
-        defer _ = mlx.mlx_array_free(t1_arr);
-        const caps = try allocator.alloc(mlx.mlx_array, model.config.target_layer_ids.len);
-        defer {
-            for (caps) |a| _ = mlx.mlx_array_free(a);
-            allocator.free(caps);
-        }
-        for (caps) |*a| a.* = mlx.mlx_array_new();
-        var cl = transformer_mod.CaptureLayers{ .ids = model.config.captureIds(), .out = caps };
-        self.ctx.capture_layers = &cl;
-        const forward = xfm.forwardWith(&self.ctx, t1_arr);
-        self.ctx.capture_layers = null;
-        const logits = try forward;
-        defer _ = mlx.mlx_array_free(logits);
-
-        // The captures are no dependency of the logits: evaluate them with the next token, or the
-        // forward's streams stay alive behind them.
-        const eval_vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(eval_vec);
-        for (caps) |c| _ = mlx.mlx_vector_array_append_value(eval_vec, c);
-        var picked: CommittedArgmax = .{};
-        defer picked.deinit();
-        const next_pending: u32 = blk: {
-            if (stochastic) {
-                const probs = try probsAtLastPos(logits, self.sampling, s);
-                defer _ = mlx.mlx_array_free(probs);
-                try mlx.check(mlx.mlx_async_eval(eval_vec));
-                break :blk try sampleFromProbs(probs, self.correctionDraw(0), s);
-            }
-            picked = if (serial) try self.verifySerialSamples(logits, 1) else try verifyArgmax(logits, self.sampling.suppress_mask, s);
-            _ = mlx.mlx_vector_array_append_value(eval_vec, picked.lazy());
-            try mlx.check(mlx.mlx_async_eval(eval_vec));
-            try mlx.check(mlx.mlx_array_eval(picked.lazy()));
-            break :blk @intCast((try picked.ids(1))[0]);
-        };
-        if (serial) self.sampling.draw = self.generated_ids.items.len + 2;
-
-        try self.dflashPark(allocator, caps);
-
-        const tokens = try allocator.alloc(u32, 1);
-        errdefer allocator.free(tokens);
-        tokens[0] = t1;
-        try self.generated_ids.append(allocator, t1);
-        self.dflash_plain += 1;
-        self.dflash_stats.record(0, 0);
-        self.next_token_id = next_pending;
-        self.advanceStep(1);
-        if (self.completion_tokens >= self.max_tokens) {
-            self.done = true;
-            self.finish_reason = "length";
-        }
-        return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
-    }
-
-    /// Park one forward's captures (and take them over: the caller's handles are left empty).
-    fn dflashPark(self: *Generator, allocator: std.mem.Allocator, caps: []mlx.mlx_array) !void {
-        try self.dflash_pending.appendSlice(allocator, caps);
-        for (caps) |*a| a.* = .{ .ctx = null };
-        self.dflash_pending_rounds += 1;
-        if (self.dflash_pending_rounds >= DFLASH_PENDING_MAX) try self.dflashFlushPending(allocator);
-    }
-
-    /// Whether a plain tick can ride the serial pipeline (`next`'s fast path).
-    fn dflashCanPipeline(self: *const Generator) bool {
-        return self.logprobs_n == 0 and !self.sampling.penalized() and self.sampling.constraint == null and self.step + 1 < self.max_tokens;
-    }
-
-    /// A plain tick on the serial pipeline: `next` overlaps the following forward with the host's work,
-    /// which a round of its own cannot. Its forwards carry the DFlash taps, parked like a plain round's.
-    fn dflashPlainPipelined(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
-        const model = self.dflash.?;
-        const caps = try allocator.alloc(mlx.mlx_array, model.config.target_layer_ids.len);
-        defer {
-            for (caps) |a| _ = mlx.mlx_array_free(a);
-            allocator.free(caps);
-        }
-        for (caps) |*a| a.* = mlx.mlx_array_new();
-        var cl = transformer_mod.CaptureLayers{ .ids = model.config.captureIds(), .out = caps };
-        self.ctx.capture_layers = &cl;
-        defer self.ctx.capture_layers = null;
-        // The stretch starts from the DFlash invariant (t1 not in the cache): forward it as `next`'s own bootstrap
-        // would, here with the taps, so `next` finds the pipeline seeded and runs only its lookahead.
-        if (!self.has_pending_logits and !self.has_pending_token) {
-            const t1_i32: i32 = @intCast(self.next_token_id);
-            const t1_arr = mlx.mlx_array_new_data(&t1_i32, &[_]c_int{ 1, 1 }, 2, .int32);
-            defer _ = mlx.mlx_array_free(t1_arr);
-            self.pending_logits = try self.xfm.forwardWith(&self.ctx, t1_arr);
-            self.has_pending_logits = true;
-            try self.dflashEvalPark(allocator, caps);
-        }
-        const tok = (try self.next(allocator)) orelse return null;
-        // The lookahead's forward (none on the budget's last token) is already queued; its taps are small work behind it.
-        if (caps[0].ctx != null) try self.dflashEvalPark(allocator, caps);
-        const tokens = try allocator.alloc(u32, 1);
-        tokens[0] = tok;
-        self.dflash_plain += 1;
-        self.dflash_stats.record(0, 0);
-        // Consecutive pipelined ticks are the machine's plain period; the first of a stretch has no predecessor.
-        const pol = &self.dflash_pol.?;
-        if (pol.plain_watch) |*w| pol.plain.sample(@as(f32, @floatFromInt(w.read())) / @as(f32, std.time.ns_per_ms));
-        pol.plain_watch = io_util.Stopwatch.init(self.timer.io);
-        return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
-    }
-
-    /// Evaluate a forward's taps (they are no dependency of its logits) and park them.
-    fn dflashEvalPark(self: *Generator, allocator: std.mem.Allocator, caps: []mlx.mlx_array) !void {
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        for (caps) |c| _ = mlx.mlx_vector_array_append_value(vec, c);
-        try mlx.check(mlx.mlx_async_eval(vec));
-        try self.dflashPark(allocator, caps);
-        for (caps) |*a| a.* = mlx.mlx_array_new();
-    }
-
-    /// A drafted round after a pipelined stretch: land on the spec entry invariant, one token of the stretch emitted.
-    fn dflashLeavePipeline(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
-        switch (try self.drainPipelineForSpec(allocator)) {
-            .drained => |tok| {
-                const tokens = try allocator.alloc(u32, 1);
-                tokens[0] = tok;
-                self.dflash_unobserved = true;
-                return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
-            },
-            .stopped => return null,
-            .already_clean, .stay_disabled => return error.PipelineHalfState,
-        }
-    }
-
-    /// Append the plain rounds' parked captures to the assistant context as one block.
-    fn dflashFlushPending(self: *Generator, allocator: std.mem.Allocator) !void {
-        const rounds = self.dflash_pending_rounds;
-        if (rounds == 0) return;
-        const model = self.dflash.?;
-        const dctx = &self.dflash_ctx.?;
-        const n_t = model.config.target_layer_ids.len;
-        const merged = try allocator.alloc(mlx.mlx_array, n_t);
-        defer {
-            for (merged) |a| _ = mlx.mlx_array_free(a);
-            allocator.free(merged);
-        }
-        for (merged) |*a| a.* = mlx.mlx_array_new();
-        for (merged, 0..) |*out, t| {
-            const vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(vec);
-            for (0..rounds) |r| _ = mlx.mlx_vector_array_append_value(vec, self.dflash_pending.items[r * n_t + t]);
-            try mlx.check(mlx.mlx_concatenate_axis(out, vec, 1, self.xfm.s));
-        }
-        try dflash_mod.appendContext(model, dctx, merged, dctx.absLen());
-        for (self.dflash_pending.items) |a| _ = mlx.mlx_array_free(a);
-        self.dflash_pending.clearRetainingCapacity();
-        self.dflash_pending_rounds = 0;
-        const eval_vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(eval_vec);
-        dctx.appendEvalArrays(eval_vec);
-        try mlx.check(mlx.mlx_async_eval(eval_vec));
-    }
-
-    /// The assistant context's length once the parked captures are counted: the trunk's cursor, always.
-    pub fn dflashContextLen(self: *const Generator) usize {
-        return self.dflash_ctx.?.absLen() + self.dflash_pending_rounds;
-    }
-
-    /// Bring the assistant context to the position `covers` (the committed prefix): parked captures appended, and a
-    /// pipelined lookahead's position dropped. A prefix-cache commit pairs the two only when they end together.
-    pub fn dflashSettle(self: *Generator, allocator: std.mem.Allocator, covers: usize) !void {
+    /// Keep the assistant context within the committed prefix.
+    pub fn dflashSettle(self: *Generator, covers: usize) !void {
         const dctx = if (self.dflash_ctx) |*d| d else return;
-        try self.dflashFlushPending(allocator);
         if (dctx.absLen() > covers and covers >= dctx.base_pos) try dctx.cache.truncate(covers - dctx.base_pos, self.xfm.s);
-    }
-
-    /// Tell the drafting backoff what a drafted round bought: the plain rounds its tokens would have cost, and what it took.
-    fn dflashRecordDrafted(self: *Generator, tokens: usize, wall_ns: u64) void {
-        const pol = if (self.dflash_pol) |*p| p else return;
-        const wall_ms = @as(f32, @floatFromInt(wall_ns)) / @as(f32, std.time.ns_per_ms);
-        pol.drafting.record(@as(f32, @floatFromInt(tokens)) * self.dflashPlainMs(), wall_ms);
-    }
-
-    /// ms of a plain round for this request (policy rounds only).
-    fn dflashPlainMs(self: *const Generator) f32 {
-        return self.dflash_pol.?.plain.ms;
-    }
-
-    /// Rows to verify (t1 included) for drafts with acceptance probabilities `p`: the pin, else the best tokens per ms.
-    fn dflashRowsFor(self: *const Generator, p: []const f32, costs: *const dflash_policy.Costs) u32 {
-        const pol = &self.dflash_pol.?;
-        if (pol.pin_rows > 0) return @min(pol.pin_rows, @as(u32, @intCast(p.len)) + 1);
-        return dflash_policy.chooseRows(p, costs).rows;
-    }
-
-    /// Rows to verify (t1 included) for a draft whose per-position confidence the selector reports.
-    fn dflashPolicyRows(self: *Generator, sel: *const dflash_mod.SelectedPath, m_draft: u32) u32 {
-        const pol = &self.dflash_pol.?;
-        var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
-        for (sel.conf[0..m_draft], p[0..m_draft]) |c, *out| out.* = pol.calib.probability(c);
-        const costs = dflash_policy.priorCosts(self.dflashPlainMs());
-        return self.dflashRowsFor(p[0..m_draft], &costs);
-    }
-
-    /// `[dflash-round]`: what the selector was sure of against what the target kept (the calibration's raw material).
-    fn logDflashRound(self: *const Generator, conf: []const f32, rows_drafts: u32, accepted: u32) void {
-        _ = self;
-        var buf: [160]u8 = undefined;
-        var w = std.Io.Writer.fixed(&buf);
-        for (conf, 0..) |c, k| w.print("{s}{d:.2}", .{ if (k == 0) "" else "/", c }) catch break;
-        log.debug("  [dflash-round] verified={d}/{d} accepted={d} conf={s}\n", .{ rows_drafts, conf.len, accepted, w.buffered() });
     }
 
     var dflash_tree_logged = false;
@@ -5573,7 +5463,7 @@ pub const Generator = struct {
     /// ticks use the regular pipelined decoder through `nextDflash`'s entry
     /// fallback.
     fn checkDflashRuntimeGate(self: *Generator) void {
-        if (self.spec_disabled_runtime or self.dflash_pol != null) return;
+        if (self.spec_disabled_runtime) return;
         if (!dflashGateShouldDisable(
             self.dflash_attempted,
             self.dflash_accepted_tokens,
@@ -5598,7 +5488,7 @@ pub const Generator = struct {
     fn checkDrafterRuntimeGate(self: *Generator) void {
         if (self.spec_disabled_runtime) return;
         const drafts_per_round: u32 = if (self.drafter_block_size >= 1) self.drafter_block_size - 1 else 0;
-        // Off by default on the MoE target at two or more drafts a round; MLX_SERVE_DRAFTER_NO_GATE overrides it.
+        // Off by default on the MoE target at two or more drafts a round; LESTO_DRAFTER_NO_GATE overrides it.
         if (drafter_mod.drafterNoGate(drafter_mod.drafterGateDefaultOff(self.xfm.config.isMoe(), drafts_per_round))) return;
         if (!runtimeGateDrafterShouldDisable(self.drafter_attempted, self.drafter_accepted_tokens, drafts_per_round)) return;
         const drafts_proposed: u64 = self.drafter_attempted * @as(u64, drafts_per_round);
@@ -5650,21 +5540,6 @@ pub const Generator = struct {
         return .{ .arr = out };
     }
 
-    /// The committed-token index, synced to `generated_ids`.
-    fn ngramIndex(self: *Generator, allocator: std.mem.Allocator) !*ngram_lookup.Index {
-        if (self.ngram_idx == null) {
-            var idx = ngram_lookup.Index.init(allocator);
-            errdefer idx.deinit();
-            try idx.extend(self.prompt_ids_owned);
-            self.ngram_idx = idx;
-            self.ngram_gen = 0;
-        }
-        const gen = self.generated_ids.items;
-        try self.ngram_idx.?.extend(gen[self.ngram_gen..]);
-        self.ngram_gen = gen.len;
-        return &self.ngram_idx.?;
-    }
-
     /// The spec round's clock: the interval since the previous round end held a
     /// prefill chunk. The next round times itself and is dropped as a transition.
     pub fn invalidateRoundClock(self: *Generator) void {
@@ -5698,7 +5573,7 @@ pub const Generator = struct {
 
     /// Round-cost model in units of the fixed round cost (verify-forward floor + round
     /// eval/read + commit = 1.0). Ratios are machine-stable where absolute ms are not.
-    /// Override for live tuning: MLX_SERVE_MTP_EV_COSTS="draft,per_pos_lo,per_pos_hi,sync".
+    /// Override for live tuning: LESTO_MTP_EV_COSTS="draft,per_pos_lo,per_pos_hi,sync".
     pub const SpecEvCosts = struct {
         draft: f32, // one sequential draft step
         per_pos_lo: f32, // marginal verify+capture per position, flat region
@@ -5932,7 +5807,7 @@ pub const Generator = struct {
     /// How the base depth is chosen. `.accept`: expected tokens come from the acceptance EMAs
     /// (every round refreshes every index it drafted) and the table prices round TIME only, in
     /// ONE chunk, so no round reads confidences mid-round. `.legacy`: the table's realized
-    /// tokens where measured, plus the confidence-gated chunk B (MLX_SERVE_MTP_DEPTH_POLICY=legacy).
+    /// tokens where measured, plus the confidence-gated chunk B (LESTO_MTP_DEPTH_POLICY=legacy).
     pub const SpecDepthPolicy = enum { accept, legacy };
 
     pub fn specDepthPolicyFromEnv(raw: ?[]const u8) SpecDepthPolicy {
@@ -5942,7 +5817,7 @@ pub const Generator = struct {
     var spec_depth_policy_cache: ?SpecDepthPolicy = null;
     pub fn specDepthPolicy() SpecDepthPolicy {
         if (spec_depth_policy_cache) |v| return v;
-        const raw: ?[]const u8 = if (std.c.getenv("MLX_SERVE_MTP_DEPTH_POLICY")) |p| std.mem.span(p) else null;
+        const raw: ?[]const u8 = if (std.c.getenv("LESTO_MTP_DEPTH_POLICY")) |p| std.mem.span(p) else null;
         const v = specDepthPolicyFromEnv(raw);
         spec_depth_policy_cache = v;
         return v;
@@ -6042,7 +5917,7 @@ pub const Generator = struct {
         return .{ .m_lo = m_lo, .m_hi = m_hi, .tau_ln = @log(tau) };
     }
 
-    /// Per-phase wall-time accumulator behind MLX_SERVE_DFLASH_TRACE=1.
+    /// Per-phase wall-time accumulator behind LESTO_DFLASH_TRACE=1.
     /// `nextDflash` stamps phases with a Stopwatch and emits one summary line
     /// every LOG_EVERY rounds. Zero cost when the env is absent.
     pub const DflashTrace = struct {
@@ -6085,7 +5960,7 @@ pub const Generator = struct {
     };
 
     /// Sampled DFlash drafts - DEFAULT OFF, measured negative.
-    /// `MLX_SERVE_DFLASH_SAMPLED_DRAFTS=1` draws each draft from the
+    /// `LESTO_DFLASH_SAMPLED_DRAFTS=1` draws each draft from the
     /// request's own filtered distribution and accepts through the full
     /// Leviathan ratio; off keeps the argmax draft and its one-hot q.
     ///
@@ -6102,7 +5977,7 @@ pub const Generator = struct {
     fn dflashSampledDraftsEnabled() bool {
         if (dflash_sampled_drafts_cache) |v| return v;
         var on = false;
-        if (std.c.getenv("MLX_SERVE_DFLASH_SAMPLED_DRAFTS")) |p| {
+        if (std.c.getenv("LESTO_DFLASH_SAMPLED_DRAFTS")) |p| {
             const val = std.mem.span(p);
             if (val.len > 0 and val[0] == '1') on = true;
         }
@@ -6110,22 +5985,22 @@ pub const Generator = struct {
         return on;
     }
 
-    /// `MLX_SERVE_DFLASH_SELECTOR`: default ON when the sidecar ships a
+    /// `LESTO_DFLASH_SELECTOR`: default ON when the sidecar ships a
     /// selector (DFlash2). "0" forces the v1 draft arms (argmax / block
     /// sampling) for A/Bs - the conv layers stay, they are the checkpoint.
     var dflash_selector_cache: ?bool = null;
-    /// `MLX_SERVE_DFLASH_MARKOV=0` drafts a DSpark sidecar's block from its
+    /// `LESTO_DFLASH_MARKOV=0` drafts a DSpark sidecar's block from its
     /// UNCORRECTED base logits (the v1 arm) - an A/B lever for measuring what
     /// the Markov chain is worth, never a default.
     fn dflashMarkovEnabled() bool {
-        const p = std.c.getenv("MLX_SERVE_DFLASH_MARKOV") orelse return true;
+        const p = std.c.getenv("LESTO_DFLASH_MARKOV") orelse return true;
         return !std.mem.eql(u8, std.mem.span(p), "0");
     }
 
     fn dflashSelectorEnabled() bool {
         if (dflash_selector_cache) |v| return v;
         var on = true;
-        if (std.c.getenv("MLX_SERVE_DFLASH_SELECTOR")) |p| {
+        if (std.c.getenv("LESTO_DFLASH_SELECTOR")) |p| {
             const val = std.mem.span(p);
             if (val.len > 0 and val[0] == '0') on = false;
         }
@@ -6136,7 +6011,7 @@ pub const Generator = struct {
     var dflash_trace_cache: ?bool = null;
     fn dflashTraceEnabled() bool {
         if (dflash_trace_cache) |v| return v;
-        const on = readEnvBool("MLX_SERVE_DFLASH_TRACE");
+        const on = readEnvBool("LESTO_DFLASH_TRACE");
         dflash_trace_cache = on;
         return on;
     }
@@ -6196,7 +6071,7 @@ pub const Generator = struct {
     }
 
     fn specEvCosts() SpecEvCosts {
-        return specEvCostsFor(if (std.c.getenv("MLX_SERVE_MTP_EV_COSTS")) |p| std.mem.span(p) else null);
+        return specEvCostsFor(if (std.c.getenv("LESTO_MTP_EV_COSTS")) |p| std.mem.span(p) else null);
     }
 
     /// Wall time since the previous round ended (the first round reads its
@@ -6829,7 +6704,7 @@ pub const Generator = struct {
 };
 
 /// A probe: the address of each initialized layer's K buffer (0 where none is materialized), for
-/// telling a K/V write that updated its buffer in place from one that produced a new buffer. Read only under the drafter_round_trace probe.
+/// telling a K/V write that updated its buffer in place from one that produced a new buffer. Only read by round diagnostics.
 fn drafterKvMoveKeyPtrs(cache: *const KVCache, out: *[128]usize) void {
     for (cache.entries, 0..) |e, i| {
         if (i >= out.len) break;
@@ -6841,7 +6716,7 @@ fn drafterKvMoveKeyPtrs(cache: *const KVCache, out: *[128]usize) void {
     }
 }
 
-/// Diagnostic (`MLX_SERVE_STEP_TRACE=1`): host time of a pipelined serial step, per phase,
+/// Diagnostic (`LESTO_STEP_TRACE=1`): host time of a pipelined serial step, per phase,
 /// summed across the request and reported with the spec stats.
 const StepTrace = struct {
     const Phase = enum { build, flush, submit, resolve };
@@ -6851,7 +6726,7 @@ const StepTrace = struct {
 
     fn enabled() bool {
         if (on) |v| return v;
-        const raw = std.c.getenv("MLX_SERVE_STEP_TRACE");
+        const raw = std.c.getenv("LESTO_STEP_TRACE");
         const v = raw != null and raw.?[0] != '0';
         on = v;
         return v;
@@ -6885,7 +6760,7 @@ const StepTrace = struct {
 /// time. MLX encodes on the thread that calls eval (`needs_commit()` is read at the end of each encode), so the scope covers
 /// exactly what this call encodes, and it must stay around this call: a flag set by a forward would also reach whatever
 /// that forward left lazy and a cached compiled forward. No prefill work can be in this graph: a prompt's last forward is
-/// one token, evaluated when `initWithOptions` draws the first token. MLX_SERVE_DECODE_OPS_ONLY_COMMIT_OFF=1 keeps the
+/// one token, evaluated when `initWithOptions` draws the first token. LESTO_DECODE_OPS_ONLY_COMMIT_OFF=1 keeps the
 /// byte limit.
 fn asyncEvalDecodeStep(vec: mlx.mlx_vector_array) void {
     keep_warm.touch();
@@ -6893,9 +6768,9 @@ fn asyncEvalDecodeStep(vec: mlx.mlx_vector_array) void {
         var off: ?bool = null;
     };
     const off = S.off orelse blk: {
-        const v = std.c.getenv("MLX_SERVE_DECODE_OPS_ONLY_COMMIT_OFF") != null;
+        const v = std.c.getenv("LESTO_DECODE_OPS_ONLY_COMMIT_OFF") != null;
         S.off = v;
-        if (!v) log.info("[decode] one-token steps commit on the ops limit alone (MLX_SERVE_DECODE_OPS_ONLY_COMMIT_OFF=1 keeps the byte limit)\n", .{});
+        if (!v) log.info("[decode] one-token steps commit on the ops limit alone (LESTO_DECODE_OPS_ONLY_COMMIT_OFF=1 keeps the byte limit)\n", .{});
         break :blk v;
     };
     if (off) {
@@ -6907,7 +6782,7 @@ fn asyncEvalDecodeStep(vec: mlx.mlx_vector_array) void {
     _ = mlx.mlx_lesto_commit_on_ops_limit_only(false);
 }
 
-/// The ops-limit commit (`MLX_SERVE_DRAFTER_OPS_LIMIT_COMMIT=1`, off by default): the drafter round's two submits (the draft chain's early submit and
+/// The ops-limit commit (`LESTO_DRAFTER_OPS_LIMIT_COMMIT=1`, off by default): the drafter round's two submits (the draft chain's early submit and
 /// the verify's batched eval) commit on MLX's ops limit alone, as `asyncEvalDecodeStep` does for the one-token step. The verify forward binds the same weights as a one-token step, so it trips the byte limit about as often, while
 /// its transients are those of a forward of `rows` tokens. The scope applies only up to `OPS_LIMIT_COMMIT_MAX_ROWS` verify rows, so a
 /// wide `--draft-block-size` never submits a prefill-sized forward with the byte limit off (Codex); wider rounds keep the
@@ -6925,9 +6800,9 @@ fn opsLimitCommitOn() bool {
     };
     return S.on orelse blk: {
         // exactly "1" turns it on: `=0` or any other value keeps the byte limit (Codex)
-        const v = if (std.c.getenv("MLX_SERVE_DRAFTER_OPS_LIMIT_COMMIT")) |p| std.mem.eql(u8, std.mem.span(p), "1") else false;
+        const v = if (std.c.getenv("LESTO_DRAFTER_OPS_LIMIT_COMMIT")) |p| std.mem.eql(u8, std.mem.span(p), "1") else false;
         S.on = v;
-        if (v) log.info("[ops-limit-commit] drafter rounds commit on the ops limit alone (MLX_SERVE_DRAFTER_OPS_LIMIT_COMMIT=1)\n", .{});
+        if (v) log.info("[ops-limit-commit] drafter rounds commit on the ops limit alone (LESTO_DRAFTER_OPS_LIMIT_COMMIT=1)\n", .{});
         break :blk v;
     };
 }
@@ -6946,7 +6821,7 @@ fn asyncEvalRound(vec: mlx.mlx_vector_array, rows: u32, verify: bool) c_int {
     return mlx.mlx_async_eval(vec);
 }
 
-/// Row 182iv's verify byte limit (`MLX_SERVE_VERIFY_COMMIT_MB`, off by default): a whole number from 1 to 4096 sets MLX's
+/// Row 182iv's verify byte limit (`LESTO_VERIFY_COMMIT_MB`, off by default): a whole number from 1 to 4096 sets MLX's
 /// per-command-buffer "MB" limit (`max_mb_per_buffer`, in MLX's own unit: `buffer_sizes_` sums `data_size()`, elements, shifted by
 /// 20, the same unit the device's 40 or 50 is in) for the drafter verify's submit only (the drafts' early submit and every other eval
 /// keep the device's), up to `OPS_LIMIT_COMMIT_MAX_ROWS` verify rows, and not while the ops-limit commit is on (that scope
@@ -6977,13 +6852,13 @@ fn verifyCommitMb() ?u32 {
         var v: ?u32 = null;
     };
     if (!S.done) {
-        const raw: ?[]const u8 = if (std.c.getenv("MLX_SERVE_VERIFY_COMMIT_MB")) |p| std.mem.span(p) else null;
+        const raw: ?[]const u8 = if (std.c.getenv("LESTO_VERIFY_COMMIT_MB")) |p| std.mem.span(p) else null;
         S.v = verifyCommitMbValue(raw);
         S.done = true;
         if (S.v) |v| {
-            log.info("[verify-commit] the drafter verify's submit commits at a per-buffer limit of {d} Mi elements (MLX_SERVE_VERIFY_COMMIT_MB, MLX's own unit; 0 = the device's limit, counted)\n", .{v});
+            log.info("[verify-commit] the drafter verify's submit commits at a per-buffer limit of {d} Mi elements (LESTO_VERIFY_COMMIT_MB, MLX's own unit; 0 = the device's limit, counted)\n", .{v});
         } else if (raw != null) {
-            log.info("[verify-commit] MLX_SERVE_VERIFY_COMMIT_MB is not a whole number from 0 to 4096: off\n", .{});
+            log.info("[verify-commit] LESTO_VERIFY_COMMIT_MB is not a whole number from 0 to 4096: off\n", .{});
         }
     }
     return S.v;
@@ -7011,7 +6886,7 @@ var drafter_fault_sweep_force_reforward: bool = false;
 /// Whether the last drafter round held no cache snapshot.
 var drafter_fault_sweep_snapshot_skipped: bool = false;
 
-/// The first-token prebuild (`MLX_SERVE_FIRST_TOKEN_PREBUILD_OFF=1` keeps the step 0 shim): t1's one-token forward built in the server path's init,
+/// The first-token prebuild (`LESTO_FIRST_TOKEN_PREBUILD_OFF=1` keeps the step 0 shim): t1's one-token forward built in the server path's init,
 /// before the first token's sync, so its host build overlaps the GPU's last prefill work, but
 /// against a shadow of the cache (`KVCache.shadowClone`) and a copy of the MoE position. The live cache, the position, the
 /// Transformer's top-k counters and the global head-tail slot are left exactly as the unseeded path leaves them, so every
@@ -7102,7 +6977,7 @@ const Prebuilt = struct {
     }
 };
 
-/// Tests set this to run both paths in one process; null reads `MLX_SERVE_FIRST_TOKEN_PREBUILD_OFF`.
+/// Tests set this to run both paths in one process; null reads `LESTO_FIRST_TOKEN_PREBUILD_OFF`.
 var first_token_prebuild_test_on: ?bool = null;
 /// How many forwards built ahead were adopted by next() and how many dropped (read by the tests).
 var first_token_prebuild_counts: struct { adopted: u64 = 0, dropped: u64 = 0 } = .{};
@@ -7114,9 +6989,9 @@ fn firstTokenPrebuildOn() bool {
         var v: ?bool = null;
     };
     if (S.v) |v| return v;
-    const on = std.c.getenv("MLX_SERVE_FIRST_TOKEN_PREBUILD_OFF") == null;
+    const on = std.c.getenv("LESTO_FIRST_TOKEN_PREBUILD_OFF") == null;
     S.v = on;
-    if (on) log.info("[first-token-prebuild] t1's one-token forward is built before the first token's sync against a shadow cache, adopted at step 0 (MLX_SERVE_FIRST_TOKEN_PREBUILD_OFF=1 keeps the step 0 shim)\n", .{});
+    if (on) log.info("[first-token-prebuild] t1's one-token forward is built before the first token's sync against a shadow cache, adopted at step 0 (LESTO_FIRST_TOKEN_PREBUILD_OFF=1 keeps the step 0 shim)\n", .{});
     return on;
 }
 
@@ -8546,15 +8421,6 @@ pub fn l2NormalizeRows(allocator: std.mem.Allocator, pooled: mlx.mlx_array, s: m
 /// masked-mean-pooled, and L2-normalized. Input order preserved. Caller
 /// frees every returned row and the outer slice.
 pub fn computeEmbeddingsBatch(
-    allocator: std.mem.Allocator,
-    xfm: *Transformer,
-    seqs: []const []const u32,
-) ![][]f32 {
-    return computeEmbeddingsBatchWith(allocator, xfm, seqs);
-}
-
-/// Mean-pooled, L2-normalized embeddings of `seqs`, forwarded in padded, key-masked sub-batches.
-pub fn computeEmbeddingsBatchWith(
     allocator: std.mem.Allocator,
     xfm: *Transformer,
     seqs: []const []const u32,
@@ -10033,7 +9899,7 @@ test "Generator.runtimeGate call sites wire drafter and PLD to their own gates" 
     try testing.expectEqual(@as(usize, 0), std.mem.count(u8, pld_body, "runtimeGateDrafter" ++ "ShouldDisable("));
 }
 
-test "pldRowExact: the switch is off unless MLX_SERVE_PLD_ROW_EXACT is exactly 1" {
+test "pldRowExact: the switch is off unless LESTO_PLD_ROW_EXACT is exactly 1" {
     // the getter's own path from the parsed value: the test sets the cache the getter fills from the environment
     const saved = pld_row_exact_cached;
     defer pld_row_exact_cached = saved;
@@ -10051,7 +9917,7 @@ test "pldRowExact: the switch is off unless MLX_SERVE_PLD_ROW_EXACT is exactly 1
     const lo = std.mem.indexOf(u8, src, "pub fn pldRowExact" ++ "On() bool {") orelse return error.MissingGetter;
     const hi = std.mem.indexOfPos(u8, src, lo, "\n}\n") orelse return error.MissingGetterEnd;
     const getter = src[lo..hi];
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, getter, "\n        const e = drafter_mod.parseEnv(std.c.getenv(\"MLX_SERVE_PLD_ROW_" ++
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, getter, "\n        const e = drafter_mod.parseEnv(std.c.getenv(\"LESTO_PLD_ROW_" ++
         "EXACT\"));\n        pld_row_exact_cached = e;\n"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, getter, "getenv("));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, getter, "\n    const on = drafter_mod.switchOn(env, " ++ "false);\n"));
@@ -10164,7 +10030,7 @@ test "pldRowExact: nextPld runs the stop cut only under the switch, after the to
         \\        );
         \\        // The drafts the verify matched, for the yield and runtime gates: a stop cut keeps fewer, not by a mismatch.
         \\        const verify_matched = accepted;
-        \\        // MLX_SERVE_PLD_ROW_EXACT=1: end the round where one-row decode's per-tick stops would end it (the loop
+        \\        // LESTO_PLD_ROW_EXACT=1: end the round where one-row decode's per-tick stops would end it (the loop
         \\        // guard, the thinking budget, a forced tool call, an EOS or a third pad), as nextDrafter's per-token loop
         \\        // guard does. A cut round takes the partial-accept rollback below; under greedy the rejected slot's argmax
         \\        // is the matched draft[accepted], so the next t1 is one-row decode's next token and the next tick stops
@@ -10928,7 +10794,7 @@ test "boundedPrefillChunk: a long-context-gated MoE hd-256 arch offers the 8192 
 }
 
 test "boundedPrefillChunk: composed-causal (kill switch) keeps the 2048 cap + score formula" {
-    // MLX_SERVE_FUSED_256_CAUSAL=0 restores composed causal, where SMALLER
+    // LESTO_FUSED_256_CAUSAL=0 restores composed causal, where SMALLER
     // chunks measured faster on the 27B ladder (2026-07-12, M4 Max): 8K
     // prompt 225 -> 235.8 tok/s at chunk 2048 (peak 28.9 -> 19.8 GB).
     // Chunking IS block-level causal skipping for composed attention, and
@@ -10940,6 +10806,247 @@ test "boundedPrefillChunk: composed-causal (kill switch) keeps the 2048 cap + sc
     // The scores-budget formula still wins BELOW the cap: 64K on 24 heads
     // yields 1024 (measured better than 2048 there: 186 vs 182.3 tok/s).
     try testing.expectEqual(@as(usize, 1024), boundedPrefillChunk(8192, 256, 24, 65536, false, false, false));
+}
+
+test "forwardPrefillChunk: Gemma 4 26B-A4B defaults to 2048 at every prompt length and never widens" {
+    const saved = .{ prefill_chunk_override, prefill_chunk_explicit, machine_prefill_chunk_cap };
+    defer {
+        prefill_chunk_override = saved[0];
+        prefill_chunk_explicit = saved[1];
+        machine_prefill_chunk_cap = saved[2];
+    }
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    prefill_chunk_override = DEFAULT_PREFILL_CHUNK;
+    prefill_chunk_explicit = false;
+    machine_prefill_chunk_cap = std.math.maxInt(usize);
+
+    const cfg = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .num_attention_heads = 16,
+        .head_dim = 256,
+        .has_sliding_window = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .num_experts = 128,
+        .num_experts_per_tok = 8,
+    };
+    try testing.expectEqual(@as(u32, 2048), cfg.defaultPrefillChunk());
+    for ([_]usize{ 1024, 4096, 8192, 16384, 32768, 65536 }) |ctx| {
+        try testing.expectEqual(@as(usize, 2048), forwardPrefillChunk(&cfg, ctx, 0, 0));
+        // Even a wider pin (8192) cannot widen the default past 2048.
+        try testing.expectEqual(@as(usize, 2048), forwardPrefillChunk(&cfg, ctx, 8192, 0));
+    }
+    // A trailing remainder under 512 tokens still merges into the 2048-token chunk before it.
+    try testing.expectEqual(@as(usize, 2048 + 511), nextChunkEnd(0, 2048 + 511, 2048, false));
+    try testing.expectEqual(@as(usize, 2048), nextChunkEnd(0, 2048 + 512, 2048, false));
+}
+
+test "forwardPrefillChunk: both explicit forms restore 8192 and 4096 on Gemma 4 26B-A4B" {
+    const saved = .{ prefill_chunk_override, prefill_chunk_explicit, machine_prefill_chunk_cap };
+    defer {
+        prefill_chunk_override = saved[0];
+        prefill_chunk_explicit = saved[1];
+        machine_prefill_chunk_cap = saved[2];
+    }
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    machine_prefill_chunk_cap = std.math.maxInt(usize);
+
+    const cfg = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .num_attention_heads = 16,
+        .head_dim = 256,
+        .has_sliding_window = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .num_experts = 128,
+        .num_experts_per_tok = 8,
+    };
+
+    // --prefill-chunk 8192 and 4096 restore those widths and still cap on long contexts,
+    // while decode-share (1024) and prompt-logprobs (256) caps still lower them.
+    prefill_chunk_explicit = true;
+    prefill_chunk_override = 8192;
+    try testing.expectEqual(@as(usize, 8192), forwardPrefillChunk(&cfg, 8192, 2048, 0));
+    try testing.expectEqual(@as(usize, 8192), forwardPrefillChunk(&cfg, 16384, 2048, 0));
+    try testing.expectEqual(@as(usize, 4096), forwardPrefillChunk(&cfg, 32768, 2048, 0));
+    try testing.expectEqual(@as(usize, 1024), forwardPrefillChunk(&cfg, 100_000, 2048, 0));
+    try testing.expectEqual(@as(usize, 1024), forwardPrefillChunk(&cfg, 16384, 2048, 1024));
+    try testing.expectEqual(@as(usize, 256), forwardPrefillChunk(&cfg, 16384, 2048, 256));
+
+    prefill_chunk_override = 4096;
+    try testing.expectEqual(@as(usize, 4096), forwardPrefillChunk(&cfg, 16384, 2048, 0));
+    try testing.expectEqual(@as(usize, 1024), forwardPrefillChunk(&cfg, 100_000, 2048, 0));
+
+    // LESTO_PREFILL_CHUNK=8192 and 4096 are not lowered on long contexts,
+    // but decode-share (1024) and prompt-logprobs (256) caps still lower them.
+    prefill_chunk_explicit = false;
+    prefill_chunk_override = DEFAULT_PREFILL_CHUNK;
+    _ = setenv("LESTO_PREFILL_CHUNK", "8192", 1);
+    defer _ = unsetenv("LESTO_PREFILL_CHUNK");
+    try testing.expectEqual(@as(usize, 8192), forwardPrefillChunk(&cfg, 16384, 2048, 0));
+    try testing.expectEqual(@as(usize, 8192), forwardPrefillChunk(&cfg, 100_000, 2048, 0));
+    try testing.expectEqual(@as(usize, 1024), forwardPrefillChunk(&cfg, 16384, 2048, 1024));
+    try testing.expectEqual(@as(usize, 256), forwardPrefillChunk(&cfg, 16384, 2048, 256));
+
+    _ = setenv("LESTO_PREFILL_CHUNK", "4096", 1);
+    try testing.expectEqual(@as(usize, 4096), forwardPrefillChunk(&cfg, 16384, 2048, 0));
+    try testing.expectEqual(@as(usize, 4096), forwardPrefillChunk(&cfg, 100_000, 2048, 0));
+}
+
+test "forwardPrefillChunk: Gemma 4 26B-A4B still lowers below 2048 on long contexts and tight pins" {
+    const saved = .{ prefill_chunk_override, prefill_chunk_explicit, machine_prefill_chunk_cap };
+    defer {
+        prefill_chunk_override = saved[0];
+        prefill_chunk_explicit = saved[1];
+        machine_prefill_chunk_cap = saved[2];
+    }
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    prefill_chunk_override = DEFAULT_PREFILL_CHUNK;
+    prefill_chunk_explicit = false;
+    machine_prefill_chunk_cap = std.math.maxInt(usize);
+
+    const cfg = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .num_attention_heads = 16,
+        .head_dim = 256,
+        .has_sliding_window = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .num_experts = 128,
+        .num_experts_per_tok = 8,
+    };
+
+    // Long-context lowering: stays at 2048 up to 64k, drops to 1024 at 100k and 512 at 262k.
+    try testing.expectEqual(@as(usize, 2048), forwardPrefillChunk(&cfg, 65536, 2048, 0));
+    try testing.expectEqual(@as(usize, 1024), forwardPrefillChunk(&cfg, 100_000, 2048, 0));
+    try testing.expectEqual(@as(usize, 512), forwardPrefillChunk(&cfg, 262_144, 2048, 0));
+
+    // Memory-lowered pin (< 2048) narrows short prompts and still drops further at very long contexts.
+    try testing.expectEqual(@as(usize, 1024), forwardPrefillChunk(&cfg, 16384, 1024, 0));
+    try testing.expectEqual(@as(usize, 512), forwardPrefillChunk(&cfg, 262_144, 1024, 0));
+    try testing.expectEqual(@as(usize, 512), forwardPrefillChunk(&cfg, 16384, 512, 0));
+}
+
+test "forwardPrefillChunk: a model declaring a sliding window with only global layers keeps its old attention cap" {
+    const saved = .{ prefill_chunk_override, prefill_chunk_explicit, machine_prefill_chunk_cap, transformer_mod.fused256_override };
+    defer {
+        prefill_chunk_override = saved[0];
+        prefill_chunk_explicit = saved[1];
+        machine_prefill_chunk_cap = saved[2];
+        transformer_mod.fused256_override = saved[3];
+    }
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    prefill_chunk_override = DEFAULT_PREFILL_CHUNK;
+    prefill_chunk_explicit = false;
+    machine_prefill_chunk_cap = std.math.maxInt(usize);
+    transformer_mod.fused256_override = true;
+
+    // Declares has_sliding_window=true and sliding_window=1024, but every layer is global.
+    // Not Gemma 4 26B-A4B (hasSlidingLayers() is false), so default stays 8192, AND
+    // boundedPrefillChunk must still receive has_sliding_window=true (formula cap: 8192 at 16k,
+    // 4096 at 32k, 1024 at 100k, 512 at 262k), never the non-sliding MoE 4096 branch.
+    const all_global_moe = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .num_attention_heads = 16,
+        .head_dim = 256,
+        .has_sliding_window = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 1,
+        .num_experts = 128,
+        .num_experts_per_tok = 8,
+    };
+    try testing.expect(!all_global_moe.hasSlidingLayers());
+    try testing.expect(!all_global_moe.isGemma4SlidingMoe());
+    try testing.expectEqual(@as(u32, 8192), all_global_moe.defaultPrefillChunk());
+    try testing.expectEqual(@as(usize, 8192), forwardPrefillChunk(&all_global_moe, 16384, 8192, 0));
+    try testing.expectEqual(@as(usize, 4096), forwardPrefillChunk(&all_global_moe, 32768, 8192, 0));
+    try testing.expectEqual(@as(usize, 1024), forwardPrefillChunk(&all_global_moe, 100_000, 8192, 0));
+    try testing.expectEqual(@as(usize, 512), forwardPrefillChunk(&all_global_moe, 262_144, 8192, 0));
+
+    // Explicit layer_types with all layers global keeps the same cap for dense models too:
+    // with has_sliding_window=true, 100k drops to 1024 (not 8192 as !sliding_band_arch would).
+    var all_global_dense = all_global_moe;
+    all_global_dense.num_experts = 0;
+    all_global_dense.num_experts_per_tok = 0;
+    all_global_dense.has_explicit_layer_types = true;
+    for (0..30) |i| all_global_dense.layer_is_global[i] = true;
+    try testing.expect(!all_global_dense.hasSlidingLayers());
+    try testing.expectEqual(@as(usize, 8192), forwardPrefillChunk(&all_global_dense, 16384, 8192, 0));
+    try testing.expectEqual(@as(usize, 1024), forwardPrefillChunk(&all_global_dense, 100_000, 8192, 0));
+}
+
+test "forwardPrefillChunk: other models keep their old widths in every case" {
+    const saved = .{ prefill_chunk_override, prefill_chunk_explicit, machine_prefill_chunk_cap, transformer_mod.fused256_override };
+    defer {
+        prefill_chunk_override = saved[0];
+        prefill_chunk_explicit = saved[1];
+        machine_prefill_chunk_cap = saved[2];
+        transformer_mod.fused256_override = saved[3];
+    }
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    prefill_chunk_override = DEFAULT_PREFILL_CHUNK;
+    prefill_chunk_explicit = false;
+    machine_prefill_chunk_cap = std.math.maxInt(usize);
+    transformer_mod.fused256_override = true;
+
+    // Dense Gemma 4: 8192 at short contexts, 4096 at 32k, 1024 at 100k, 512 at 262k.
+    const dense_gemma = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 60,
+        .num_attention_heads = 16,
+        .head_dim = 256,
+        .has_sliding_window = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+    };
+    try testing.expectEqual(@as(usize, 8192), forwardPrefillChunk(&dense_gemma, 8192, 8192, 0));
+    try testing.expectEqual(@as(usize, 8192), forwardPrefillChunk(&dense_gemma, 16384, 8192, 0));
+    try testing.expectEqual(@as(usize, 4096), forwardPrefillChunk(&dense_gemma, 32768, 8192, 0));
+    try testing.expectEqual(@as(usize, 1024), forwardPrefillChunk(&dense_gemma, 100_000, 8192, 0));
+    try testing.expectEqual(@as(usize, 512), forwardPrefillChunk(&dense_gemma, 262_144, 8192, 0));
+
+    // MoE without sliding layers: 4096 under fused-256, 8192 when long_ctx_gated, 2048 under composed causal.
+    const nonsliding_moe = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .num_attention_heads = 24,
+        .head_dim = 256,
+        .has_sliding_window = false,
+        .num_experts = 128,
+        .num_experts_per_tok = 8,
+    };
+    try testing.expectEqual(@as(usize, 4096), forwardPrefillChunk(&nonsliding_moe, 8192, 8192, 0));
+    try testing.expectEqual(@as(usize, 4096), forwardPrefillChunk(&nonsliding_moe, 140_000, 8192, 0));
+    try testing.expectEqual(@as(usize, 8192), effectivePrefillChunkForConfig(&nonsliding_moe, 140_000, true, 8192));
+    transformer_mod.fused256_override = false;
+    try testing.expectEqual(@as(usize, 2048), forwardPrefillChunk(&nonsliding_moe, 8192, 8192, 0));
+    transformer_mod.fused256_override = null;
+
+    // Head width 128: 8192 at every context, both dense and sliding MoE.
+    const hd128_dense = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 32,
+        .num_attention_heads = 32,
+        .head_dim = 128,
+        .has_sliding_window = false,
+    };
+    const hd128_sliding_moe = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .num_attention_heads = 32,
+        .head_dim = 128,
+        .has_sliding_window = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .num_experts = 128,
+        .num_experts_per_tok = 8,
+    };
+    try testing.expectEqual(@as(usize, 8192), forwardPrefillChunk(&hd128_dense, 1_000_000, 8192, 0));
+    try testing.expectEqual(@as(usize, 8192), forwardPrefillChunk(&hd128_sliding_moe, 1_000_000, 8192, 0));
 }
 
 test "filteredProbsBlock: every draft row is the SAME density the sample is drawn from" {
@@ -11871,159 +11978,29 @@ test "dflash: nextDflash greedy equals serial decode, invariants exact each roun
     }
 }
 
-const PolicyArm = struct {
-    /// A DFlash2 assistant (selector confidence) instead of the v1 block drafter.
-    v2: bool,
-    /// Verify exactly this many rows whenever the draft has them (0 = the policy chooses).
-    pin_rows: u32 = 0,
-    /// Pre-train the calibration to trust every draft, so the policy verifies the whole block.
-    trust: bool = false,
-    sampled: bool = false,
-    /// A prompt that ends mid-repeat, so the first round copies the context's continuation.
-    copy: bool = false,
-};
-
-/// Ten distinct ids repeated, then the first nine again: `COPY_PATTERN[9]` as t1 continues the repeat.
-const COPY_PATTERN = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17 };
-
-/// One request through `nextDflash` under the round policy on the tiny fixture pair, three plain
-/// rounds first: the trunk and assistant cursors agree after EVERY round whatever mix of plain and
-/// drafted rounds ran, and a greedy stream is the serial stream. Returns the generator's stats.
-fn policyArm(arm: PolicyArm, serial: []const u32) !dflash_policy.PositionStats {
-    const allocator = testing.allocator;
-    const s = mlx.gpuStream();
-    const io = std.Io.Threaded.global_single_threaded.io();
-
-    var tmp_trunk = std.testing.tmpDir(.{});
-    defer tmp_trunk.cleanup();
-    var trunk_buf: [512]u8 = undefined;
-    const trunk_path = trunk_buf[0..try tmp_trunk.dir.realPath(io, &trunk_buf)];
-    try dflash_mod.TinyFix.writeTrunk(io, tmp_trunk.dir, trunk_path, s);
-    var config = try model_mod.parseConfig(io, allocator, trunk_path);
-    var weights = try model_mod.loadWeights(io, allocator, trunk_path);
-    defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
-
-    var tmp_asst = std.testing.tmpDir(.{});
-    defer tmp_asst.cleanup();
-    var asst_buf: [512]u8 = undefined;
-    const asst_path = asst_buf[0..try tmp_asst.dir.realPath(io, &asst_buf)];
-    if (arm.v2) try dflash_mod.TinyFix.writeAssistant2(io, tmp_asst.dir, asst_path, s, false) else try dflash_mod.TinyFix.writeAssistant(io, tmp_asst.dir, asst_path, s);
-
-    var xfm = try Transformer.init(io, allocator, config, &weights);
-    defer xfm.deinit();
-    var dm = try dflash_mod.loadDflash(io, allocator, s, asst_path);
-    defer dm.deinit();
-    try dm.bind(&xfm);
-
-    var tok_dummy: Tokenizer = undefined; // never read by the Generator
-    const copy_prompt = COPY_PATTERN ++ COPY_PATTERN ++ COPY_PATTERN[0..9].*;
-    const plain_prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
-    const prompt: []const u32 = if (arm.copy) &copy_prompt else &plain_prompt;
-    var copy_serial: [16]u32 = undefined;
-    if (arm.copy) {
-        var sx = try Transformer.init(io, allocator, config, &weights);
-        defer sx.deinit();
-        var sg = try Generator.initWithOptions(io, allocator, &sx, &tok_dummy, prompt, 16, SamplingParams{ .temperature = 0.0 }, &.{}, .{ .skip_lazy_preforward = true });
-        defer sg.deinit(allocator);
-        sg.next_token_id = COPY_PATTERN[9];
-        for (&copy_serial) |*t| t.* = (try sg.next(allocator)).?;
-    }
-    const reference: []const u32 = if (arm.copy) &copy_serial else serial;
-    const sampling = if (arm.sampled) SamplingParams{ .temperature = 1.0, .seed = 7 } else SamplingParams{ .temperature = 0.0 };
-    const want: u32 = 16;
-    var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, prompt, want, sampling, &.{}, .{
-        .dflash_enabled = true,
-        .dflash = &dm,
-        .dflash_policy = true,
-    });
-    defer gen.deinit(allocator);
-    const pol = &gen.dflash_pol.?;
-    pol.pin_rows = arm.pin_rows;
-    pol.drafting.owed = if (arm.copy) 0 else 3;
-    if (arm.copy) gen.next_token_id = COPY_PATTERN[9];
-    const plain_rounds: usize = if (arm.copy) 0 else 3;
-    if (arm.trust) for (0..10) |b| for (0..40) |_| pol.calib.observe((@as(f32, @floatFromInt(b)) + 0.5) / 10.0, true);
-
-    var got = std.ArrayList(u32).empty;
-    defer got.deinit(allocator);
-    var round: usize = 0;
-    while (true) : (round += 1) {
-        const plain_before = gen.dflash_plain;
-        const attempts_before = gen.dflash_attempted;
-        const last = gen.max_tokens -| gen.completion_tokens == 1;
-        const res = (try gen.nextDflash(allocator)) orelse break;
-        defer allocator.free(res.tokens);
-        try got.appendSlice(allocator, res.tokens);
-        if (round < plain_rounds) {
-            try testing.expectEqual(@as(usize, 1), res.tokens.len);
-            try testing.expectEqual(plain_before + 1, gen.dflash_plain);
-            try testing.expectEqual(attempts_before, gen.dflash_attempted);
-        }
-        // A plain stretch rides the serial pipeline: one lookahead token is in the trunk's cache, unemitted.
-        const lookahead: usize = if (gen.has_pending_logits or gen.has_pending_token) 1 else 0;
-        try testing.expectEqual(prompt.len + gen.generated_ids.items.len - gen.unforwarded_tail + lookahead, gen.ctx.cache.step);
-        // The assistant context reaches the trunk's cursor, appended or still parked.
-        try testing.expectEqual(gen.ctx.cache.step, gen.dflashContextLen());
-        // A drafted round appends whatever the plain ones left parked.
-        if (gen.dflash_attempted != attempts_before) try testing.expectEqual(gen.ctx.cache.step, gen.dflash_ctx.?.absLen());
-        _ = last;
-    }
-    try testing.expect(gen.dflash_plain >= plain_rounds);
-    if (arm.copy) try testing.expect(gen.dflash_copies > 0);
-    try testing.expect(!gen.spec_disabled_runtime);
-    try testing.expectEqual(@as(usize, want), got.items.len);
-    if (!arm.sampled) for (reference, got.items) |a, b| try testing.expectEqual(a, b);
-    // The scheduler settles the context to the committed prefix, whatever lookahead the run ended on.
-    const committed = prompt.len + gen.generated_ids.items.len - gen.unforwarded_tail;
-    try gen.dflashSettle(allocator, committed);
-    try testing.expectEqual(committed, gen.dflash_ctx.?.absLen());
-    return gen.dflash_stats;
+test "PositionStats: conditional acceptance counts only the positions a round reached" {
+    var st = PositionStats{};
+    st.record(7, 7); // every position reached and kept
+    st.record(7, 2); // 0 and 1 kept, 2 rejected, 3.. never reached
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("1.00/1.00/0.50/1.00/1.00/1.00/1.00", st.formatAcc(&buf));
+    try testing.expectEqualStrings("8:2", st.formatRows(&buf));
 }
 
-test "dflash: the round policy runs plain rounds between drafted ones, the stream stays serial's" {
-    // A plain round is the verify forward at one row (no assistant forward): it must advance the trunk
-    // and the assistant context exactly like a drafted round, so DFlash can resume after any stretch of
-    // them; a draft the policy verifies only in part must not shift the accept, rollback or q indexing.
-    if (mlx.noGpuBackend()) return;
-    const allocator = testing.allocator;
-    const s = mlx.gpuStream();
-    const io = std.Io.Threaded.global_single_threaded.io();
+test "PositionStats: the widest verify records without overflow" {
+    var st = PositionStats{};
+    st.record(15, 15);
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("16:1", st.formatRows(&buf));
+}
 
-    var tmp_trunk = std.testing.tmpDir(.{});
-    defer tmp_trunk.cleanup();
-    var trunk_buf: [512]u8 = undefined;
-    const trunk_path = trunk_buf[0..try tmp_trunk.dir.realPath(io, &trunk_buf)];
-    try dflash_mod.TinyFix.writeTrunk(io, tmp_trunk.dir, trunk_path, s);
-    var config = try model_mod.parseConfig(io, allocator, trunk_path);
-    var weights = try model_mod.loadWeights(io, allocator, trunk_path);
-    defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
-    var tok_dummy: Tokenizer = undefined;
-    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
-    var serial: [16]u32 = undefined;
-    {
-        var xfm = try Transformer.init(io, allocator, config, &weights);
-        defer xfm.deinit();
-        var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, 16, SamplingParams{ .temperature = 0.0 }, &.{}, .{ .skip_lazy_preforward = true });
-        defer gen.deinit(allocator);
-        for (&serial) |*t| t.* = (try gen.next(allocator)).?;
-    }
-
-    // The v1 block drafter verifies its whole block.
-    const v1 = try policyArm(.{ .v2 = false }, &serial);
-    try testing.expect(v1.rows[4] > 0);
-    // The DFlash2 selector: two rows of a three-draft block, then the whole block once it is trusted.
-    const two = try policyArm(.{ .v2 = true, .pin_rows = 2 }, &serial);
-    try testing.expect(two.rows[2] > 0 and two.rows[3] == 0 and two.rows[4] == 0);
-    const trusted = try policyArm(.{ .v2 = true, .trust = true }, &serial);
-    try testing.expect(trusted.rows[4] > 0);
-    // A copied continuation (no assistant forward) is verified like any draft.
-    _ = try policyArm(.{ .v2 = false, .copy = true }, &serial);
-    _ = try policyArm(.{ .v2 = false, .copy = true, .sampled = true }, &serial);
-    // Sampled requests: the Leviathan accept reads q at the draft's own stride, whatever was kept.
-    _ = try policyArm(.{ .v2 = true, .pin_rows = 2, .sampled = true }, &serial);
-    _ = try policyArm(.{ .v2 = true, .trust = true, .sampled = true }, &serial);
+test "PositionStats: a position no round reached is not listed" {
+    var st = PositionStats{};
+    st.record(3, 0);
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("0.00", st.formatAcc(&buf));
+    st.record(5, 5);
+    try testing.expectEqualStrings("0.50/1.00/1.00/1.00/1.00", st.formatAcc(&buf));
 }
 
 test "prefill chunk loop yields to the interleave hook between chunks, never after the last" {
@@ -12040,41 +12017,6 @@ test "prefill chunk loop yields to the interleave hook between chunks, never aft
     // The call sits INSIDE the guard (same statement block, before the loop
     // re-tests `pos`), not somewhere later in the file.
     try std.testing.expect(call_at - guard_at < 200);
-}
-
-test "countSpliceRows counts image, audio and video placeholders, extras only when declared" {
-    const ids = [_]i32{ 7, 99, 99, 8, 88, 9, 77 };
-    try testing.expectEqual(@as(usize, 2), countSpliceRows(&ids, 99, 0, 0));
-    try testing.expectEqual(@as(usize, 3), countSpliceRows(&ids, 99, 88, 0));
-    try testing.expectEqual(@as(usize, 4), countSpliceRows(&ids, 99, 88, 77));
-    try testing.expectEqual(@as(usize, 0), countSpliceRows(ids[0..1], 99, 88, 77));
-    // An audio-only model declares no image token: token 0 is text.
-    try testing.expectEqual(@as(usize, 1), countSpliceRows(&[_]i32{ 0, 88, 0 }, 0, 88, 0));
-}
-
-test "vision prefill chunks by default and the splice offset feeds every prefill forward" {
-    // Source scan: the chunk-size pick keys on the kill switch (not bare
-    // has_vision), the chunk loop and the final-span forward both set
-    // ctx.vision_splice_offset, and the loop advances the consumed-row count.
-    const src = @embedFile("generate.zig");
-    const marker = "const default_chunk = if (has_vision and !vision" ++ "_chunked) loop_end else PREFILL_CHUNK;";
-    try testing.expect(std.mem.indexOf(u8, src, marker) != null);
-    const set_off = "ctx.vision_splice" ++ "_offset = vision_rows_consumed;";
-    const first = std.mem.indexOf(u8, src, set_off) orelse return error.ChunkOffsetMissing;
-    try testing.expect(std.mem.indexOfPos(u8, src, first + 1, set_off) != null); // final-span site too
-    try testing.expect(std.mem.indexOf(u8, src, "vision_rows_consumed += countSplice" ++ "Rows(") != null);
-}
-
-test "dspark drafting backoff: prose rounds that lose to the plain step are skipped, copy-like rounds are not" {
-    // A round that commits few tokens for its cost loses to the plain step (costs in ms).
-    var prose = dflash_policy.Drafting{};
-    try testing.expect(prose.shouldDraft());
-    prose.record(3.2 * 17.6, 66);
-    try testing.expect(!prose.shouldDraft());
-    var echo = dflash_policy.Drafting{};
-    try testing.expect(echo.shouldDraft());
-    echo.record(5.5 * 17.6, 70);
-    try testing.expect(echo.shouldDraft());
 }
 
 test "a block decoder's entry token stops the round before it drafts" {
@@ -13070,7 +13012,7 @@ test "first-token-prebuild on a model: an adopted forward gives the shim's token
     const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
     defer first_token_prebuild_test_on = null;
 
-    // case 0: plain decode; case 1: next_token_id overwritten after init (the DFlash copy test's move);
+    // case 0: plain decode; case 1: next_token_id overwritten after init (what a caller that picks its own token does);
     // case 2: two forced tokens committed at tick 0 (a think-bound or tool force due at once), then decode.
     for (0..3) |case| {
         var out: [2][16]?u32 = undefined;
@@ -13505,7 +13447,7 @@ fn drafterFaultSweepWithTrunk(body: anytype, trunk: DrafterFaultSweepTrunk) !voi
     try body(&ctx);
 }
 
-// The drafter's init captures the prompt's last hidden before the head projection, the prompt logprobs and the tail slice.
+// The drafter's init captures the prompt's last hidden before the head projection.
 fn drafterFaultSweepBodyCapture(c: *DrafterFaultSweepCtx) !void {
     const allocator = c.allocator;
     // An unfaulted run warms the process-wide kernel caches, so every later run issues the same checked ops.
@@ -13880,7 +13822,7 @@ fn drafterFaultSweepStepOnce(c: *DrafterFaultSweepCtx, g: *Generator) !drafter_m
     const id_arr = mlx.mlx_array_new_data(&id_i32, &id_shape, 1, .int32);
     defer _ = mlx.mlx_array_free(id_arr);
     const rope_offset: c_int = drafter_mod.drafterCacheViewQueryPos(g.ctx.cache.step);
-    return drafter_mod.stepArr(c.drafter, c.xfm, g.ctx.cache, id_arr, g.last_hidden, rope_offset);
+    return drafter_mod.stepArr(c.drafter, c.xfm, g.ctx.cache, id_arr, g.last_hidden, rope_offset, .logits);
 }
 
 fn drafterFaultSweepBodyStepArr(c: *DrafterFaultSweepCtx) !void {
@@ -13930,4 +13872,302 @@ fn drafterFaultSweepBodyStepArr(c: *DrafterFaultSweepCtx) !void {
 
 test "drafter-fault-sweep: a failing op inside drafter.stepArr frees every intermediate" {
     try drafterFaultSweepWith(drafterFaultSweepBodyStepArr);
+}
+
+test "dense ne a stop inside a chunk saves only complete rows on every layer" {
+    // A client cannot interrupt this call, but a stop can, after attention.
+    try testing.expect(!@hasField(dense_ne.Prompt, "cancel"));
+    defer dense_ne.resetForTest();
+    var worker = dense_ne.Service{ .io = testing.io };
+    worker.ready.store(true, .release);
+    var prompt = dense_ne.Prompt.begin(&worker, dense_ne.width);
+    defer prompt.end();
+    const stream = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(stream);
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    const restored = 17;
+    const completed = restored + dense_ne.width;
+    var offset: usize = completed;
+    var ctx = ForwardCtx{ .cache = &cache, .moe_seq_offset = &offset, .capture_hidden = null };
+    var kv = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(kv);
+    try mlx.check(mlx.mlx_zeros(&kv, &.{ 1, 1, completed, 8 }, 4, .float32, stream));
+    for (0..3) |i| {
+        var view = try cache.update(@intCast(i), kv, kv, stream, 0);
+        defer view.deinit();
+    }
+    var view = try cache.update(0, kv, kv, stream, 0);
+    defer view.deinit();
+    try testing.expect(cache.step > completed and cache.entries[1].offset == completed);
+    var forwarded: usize = 0;
+    dense_ne.server_stop.store(true, .release);
+    try testing.expectError(error.Cancelled, prompt.submit(0, kv));
+    try rewindStoppedChunk(&ctx, stream, completed, &forwarded);
+    try testing.expectEqual(completed, forwarded);
+    try testing.expectEqual(forwarded, cache.step);
+    try testing.expectEqual(forwarded, offset);
+    for (cache.entries) |entry| {
+        try testing.expectEqual(forwarded, entry.offset);
+        try testing.expectEqual(completed, mlx.getShape(entry.key_view)[2]);
+        try testing.expectEqual(completed, mlx.getShape(entry.value_view)[2]);
+    }
+}
+
+fn denseTestConfig() model_mod.ModelConfig {
+    return .{
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .hidden_size = 2816,
+        .quant_bits = 4,
+        .num_experts = 128,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 704,
+        .intermediate_size = 2112,
+        .global_head_dim = 512,
+        .num_global_key_value_heads = 2,
+        .vocab_size = 262144,
+    };
+}
+
+test "dense ne switch unset preserves the original chunk graph" {
+    const saved = dense_ne.enabled;
+    defer dense_ne.enabled = saved;
+    dense_ne.enabled = false;
+    var cfg = denseTestConfig();
+    var worker = dense_ne.Service{ .io = testing.io };
+    worker.ready.store(true, .release);
+    try testing.expect(!dense_ne.selected(&cfg));
+    const off = beginDensePrompt(&worker, 2148, 2048);
+    try testing.expect(off.service == null);
+    try testing.expectEqual(@as(usize, 2148), promptChunkEnd(0, 2148, 2048, false, off.service != null));
+    dense_ne.enabled = true;
+    try testing.expect(dense_ne.selected(&cfg));
+    cfg.intermediate_size += 1;
+    try testing.expect(!dense_ne.selected(&cfg));
+    cfg.intermediate_size -= 1;
+    cfg.moe_intermediate_size += 1;
+    try testing.expect(!dense_ne.selected(&cfg));
+    try testing.expect(!dense_ne.selected(&.{}));
+}
+
+test "dense ne and the 2048 default agree except when the default joins a short tail" {
+    const saved = .{ dense_ne.enabled, prefill_chunk_explicit, machine_prefill_chunk_cap };
+    defer {
+        dense_ne.enabled = saved[0];
+        prefill_chunk_explicit = saved[1];
+        machine_prefill_chunk_cap = saved[2];
+    }
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    prefill_chunk_explicit = false;
+    machine_prefill_chunk_cap = std.math.maxInt(usize);
+    const cfg = denseTestConfig();
+
+    // The chunk loop reads N-1 tokens; the last token produces logits separately.
+    const Case = struct { prefix: usize, plain: []const usize, dense: []const usize };
+    for ([_]Case{
+        .{ .prefix = 2047, .plain = &.{2047}, .dense = &.{2047} },
+        .{ .prefix = 2048, .plain = &.{2048}, .dense = &.{2048} },
+        .{ .prefix = 2049, .plain = &.{2049}, .dense = &.{ 2048, 2049 } },
+        .{ .prefix = 2559, .plain = &.{2559}, .dense = &.{ 2048, 2559 } },
+        .{ .prefix = 2560, .plain = &.{ 2048, 2560 }, .dense = &.{ 2048, 2560 } },
+        .{ .prefix = 2561, .plain = &.{ 2048, 2561 }, .dense = &.{ 2048, 2561 } },
+        .{ .prefix = 4096, .plain = &.{ 2048, 4096 }, .dense = &.{ 2048, 4096 } },
+        .{ .prefix = 4607, .plain = &.{ 2048, 4607 }, .dense = &.{ 2048, 4096, 4607 } },
+        .{ .prefix = 4608, .plain = &.{ 2048, 4096, 4608 }, .dense = &.{ 2048, 4096, 4608 } },
+    }) |case| {
+        for ([_]bool{ false, true }) |on| {
+            dense_ne.enabled = on;
+            const fixed = dense_ne.selected(&cfg);
+            try testing.expectEqual(on, fixed);
+            const width = forwardPrefillChunk(&cfg, case.prefix + 1, 0, 0);
+            try testing.expectEqual(@as(usize, 2048), width);
+            var pos: usize = 0;
+            for (if (on) case.dense else case.plain) |end| {
+                pos = promptChunkEnd(pos, case.prefix, width, false, fixed);
+                try testing.expectEqual(end, pos);
+            }
+            try testing.expectEqual(case.prefix, pos);
+        }
+    }
+}
+
+test "dense ne width ignores the memory pin and honors the row floor and echo limit" {
+    const saved = dense_ne.enabled;
+    defer dense_ne.enabled = saved;
+    dense_ne.enabled = true;
+    var worker = dense_ne.Service{ .io = testing.io };
+    worker.ready.store(true, .release);
+    var cfg = model_mod.ModelConfig{ .pinned_prefill_chunk = 512 };
+    const narrow = denseWidth(&cfg, 4096, false);
+    cfg.pinned_prefill_chunk = 8192;
+    try testing.expectEqual(narrow, denseWidth(&cfg, 4096, false));
+    try testing.expect(narrow <= dense_ne.width);
+    try testing.expect(denseWidth(&cfg, 4096, true) < dense_ne.min_rows);
+    try testing.expect(beginDensePrompt(&worker, dense_ne.min_rows - 1, 2048).service == null);
+    try testing.expect(beginDensePrompt(&worker, 8492, 512).service == null);
+    {
+        var warm = beginDensePrompt(&worker, dense_ne.min_rows, dense_ne.min_rows);
+        defer warm.end();
+        try testing.expect(warm.service == &worker);
+    }
+    defer dense_ne.resetForTest();
+    dense_ne.server_stop.store(true, .release);
+    const late = beginDensePrompt(&worker, dense_ne.min_rows, dense_ne.min_rows);
+    try testing.expect(late.service == null);
+    try testing.expect(densePromptStopped(&late, dense_ne.min_rows, dense_ne.min_rows));
+    try testing.expect(!densePromptStopped(&late, dense_ne.min_rows - 1, 2048));
+    dense_ne.server_stop.store(false, .release);
+    try testing.expect(!densePromptStopped(&late, dense_ne.min_rows, dense_ne.min_rows));
+}
+
+test "dense ne chunks cover each row once, never wider than the engine's input" {
+    const w = dense_ne.width;
+    try testing.expectEqual(@as(usize, 2048), promptChunkEnd(0, 2712, 8192, false, true));
+    try testing.expectEqual(@as(usize, 2712), promptChunkEnd(2048, 2712, 8192, false, true));
+    // One row over: a chunk of its own, where the plain rule would join it.
+    try testing.expectEqual(@as(usize, 2048), promptChunkEnd(0, 2049, 8192, false, true));
+    for (0..4 * w + 1) |length| {
+        var pos: usize = 0;
+        var chunks: usize = 0;
+        while (pos < length) : (chunks += 1) {
+            const end = promptChunkEnd(pos, length, 8192, false, true);
+            try testing.expect(end > pos and end <= length and end - pos <= w);
+            pos = end;
+        }
+        try testing.expectEqual((length + w - 1) / w, chunks);
+    }
+}
+
+fn denseTestReply(xfm: *Transformer) ![8]u32 {
+    const a = testing.allocator;
+    try xfm.resetCache();
+    var prompt: [1025]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = @intCast(3 + i % 101);
+    var tok: Tokenizer = undefined;
+    var gen = try Generator.initWithOptions(testing.io, a, xfm, &tok, &prompt, 8, .{ .temperature = 0 }, &.{}, .{ .skip_lazy_preforward = true });
+    defer gen.deinit(a);
+    var reply: [8]u32 = undefined;
+    for (&reply) |*id| id.* = (try gen.next(a)) orelse return error.ShortReply;
+    return reply;
+}
+
+// Exercise the real N-1 loop and the exact positions seen by SSD salvage
+// and cancelled-prefill commits, not just arithmetic on a model of the loop.
+fn denseTestBoundaries(xfm: *Transformer, service: *dense_ne.Service) !void {
+    const Probe = struct {
+        end: usize = 0,
+        calls: usize = 0,
+        cancel: std.atomic.Value(bool) = .init(false),
+
+        fn save(raw: *anyopaque, end: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            self.end = end;
+            self.cancel.store(true, .release);
+        }
+    };
+    const a = testing.allocator;
+    var tok: Tokenizer = undefined;
+    var prompt: [2713]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = @intCast(3 + i % 101);
+    try xfm.resetCache();
+    // With only 100 extra rows the original 2048 pin absorbs the tail.
+    // The resulting 2149 rows (including logits) become a real warm prefix.
+    const offset = 2149;
+    {
+        dense_ne.enabled = false;
+        defer dense_ne.enabled = true;
+        var probe: Probe = .{};
+        var seed = try Generator.initWithOptions(testing.io, a, xfm, &tok, prompt[0..offset], 1, .{ .temperature = 0 }, &.{}, .{
+            .pinned_prefill_chunk = 2048,
+            .skip_lazy_preforward = true,
+            .write_through_hook = .{ .ctx = &probe, .call = Probe.save },
+        });
+        defer seed.deinit(a);
+        try testing.expectEqual(@as(usize, 1), probe.calls);
+        try testing.expectEqual(@as(usize, offset - 1), probe.end);
+    }
+    var probe: Probe = .{};
+    var forwarded: usize = 0;
+    var progress = std.atomic.Value(u64).init(0);
+    if (Generator.initWithOptions(testing.io, a, xfm, &tok, &prompt, 1, .{ .temperature = 0 }, &.{}, .{
+        .pinned_prefill_chunk = 2048,
+        .skip_lazy_preforward = true,
+        .prefix_pos_offset = offset,
+        .write_through_hook = .{ .ctx = &probe, .call = Probe.save },
+        .cancel_flag = &probe.cancel,
+        .cancelled_forwarded = &forwarded,
+        .prefill_progress = &progress,
+    })) |gen| {
+        var unexpected = gen;
+        unexpected.deinit(a);
+        return error.ExpectedCancellation;
+    } else |err| try testing.expect(err == error.Cancelled);
+    const first = dense_ne.width;
+    try testing.expectEqual(@as(usize, 1), probe.calls);
+    try testing.expectEqual(@as(usize, offset + first), probe.end);
+    try testing.expectEqual(probe.end, forwarded);
+    try testing.expectEqual(@as(u64, first), progress.load(.monotonic));
+    try testing.expect(!service.claimed.load(.acquire));
+}
+
+// Run on the serving Mac with DENSE_NE_TEST_MODEL pointing at the checkpoint.
+// Fatal cases need separate server lifetimes; reuse the installed models.
+test "dense ne checkpoint: engine padding, silent cuts, switch unset graph and forced error, over and late replies" {
+    const dir = try dense_ne.testModelPath();
+    try denseCheckpointCase(dir, .failed);
+    try denseCheckpointCase(dir, .late);
+}
+
+fn denseCheckpointCase(dir: []const u8, fatal: dense_ne.TestFault) !void {
+    const a = testing.allocator;
+    const io = testing.io;
+    const saved = dense_ne.enabled;
+    defer dense_ne.enabled = saved;
+    dense_ne.enabled = true;
+    defer dense_ne.resetForTest();
+    var cfg = try model_mod.parseConfig(io, a, dir);
+    defer cfg.deinit(a);
+    var weights = try model_mod.loadModelWeights(io, a, dir, &cfg, false);
+    defer weights.deinit();
+    model_mod.resolveWeightPrefix(&cfg, &weights);
+    var xfm = try Transformer.init(io, a, cfg, &weights);
+    defer xfm.deinit();
+    const service = xfm.dense_service orelse return error.NotDenseCheckpoint;
+    try testing.expect(service.ready.load(.acquire));
+    if (fatal == .failed) {
+        try dense_ne.testPredictions(service);
+        try denseTestBoundaries(&xfm, service);
+        try testing.expect(!dense_ne.disabled());
+    }
+
+    // With no switch, even a resident engine cannot change the forward.
+    // Warm up the same one-chunk GPU path before counting its MLX calls.
+    dense_ne.enabled = false;
+    _ = try denseTestReply(&xfm);
+    const before = mlx.op_count.load(.monotonic);
+    const expected = try denseTestReply(&xfm);
+    const calls = mlx.op_count.load(.monotonic) - before;
+    {
+        xfm.dense_service = null;
+        defer xfm.dense_service = service;
+        const start = mlx.op_count.load(.monotonic);
+        try testing.expectEqual(expected, try denseTestReply(&xfm));
+        try testing.expectEqual(calls, mlx.op_count.load(.monotonic) - start);
+    }
+    dense_ne.enabled = true;
+    for ([_]dense_ne.TestFault{ .guard, fatal }) |fault| {
+        dense_ne.test_fault = fault;
+        try testing.expectEqual(expected, try denseTestReply(&xfm));
+        const n = dense_ne.test_counts;
+        try testing.expect(n.engine == 0 and n.injected > 0);
+        try testing.expectEqual(fault == fatal, dense_ne.disabled());
+        try testing.expect(switch (fault) {
+            .failed => n.errors > 0,
+            .guard => n.guard > 0,
+            .late => n.late > 0,
+            .none => unreachable,
+        });
+    }
 }

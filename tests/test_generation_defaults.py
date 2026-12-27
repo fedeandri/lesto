@@ -11,7 +11,7 @@ import time
 import urllib.error
 import urllib.request
 
-binary = pathlib.Path(os.environ.get('MLX_SERVE_BINARY', './zig-out/bin/lesto')).resolve()
+binary = pathlib.Path(os.environ.get('LESTO_BINARY', './zig-out/bin/lesto')).resolve()
 model = pathlib.Path(sys.argv[1]).resolve()
 with socket.socket() as listener:
     listener.bind(('127.0.0.1', 0))
@@ -40,7 +40,7 @@ def check(condition, message):
 
 
 with tempfile.TemporaryDirectory(prefix='mlx-generation-defaults-') as home:
-    settings_dir = pathlib.Path(home, '.mlx-serve')
+    settings_dir = pathlib.Path(home, '.lesto')
     settings_dir.mkdir()
     global_file = settings_dir / 'generation-settings.json'
     model_file = settings_dir / 'model-settings.json'
@@ -77,16 +77,16 @@ with tempfile.TemporaryDirectory(prefix='mlx-generation-defaults-') as home:
                 raise RuntimeError('server did not start')
             message = [{'role': 'user', 'content': 'Count from 1 to 100, one number per line.'}]
             cases = [
-                ('/v1/chat/completions', {'model': 'mlx-serve', 'messages': message, 'max_completion_tokens': 64, 'enable_thinking': True, 'reasoning_effort': 'xhigh', 'stream_options': {'include_usage': True}}, 'completion_tokens'),
+                ('/v1/chat/completions', {'model': 'lesto', 'messages': message, 'max_completion_tokens': 64, 'enable_thinking': True, 'reasoning_effort': 'xhigh', 'stream_options': {'include_usage': True}}, 'completion_tokens'),
             ]
             for route, body, output_key in cases:
                 for stream in (False, True):
                     result = post(route, {**body, 'stream': stream})
                     check(result['usage'][output_key] <= 2, f'{route} stream={stream}: locked output cap wins')
             write(model_file, {str(model): {'generation_defaults': {'max_tokens': {'value': 3, 'ignore_client': False}}}})
-            result = post('/v1/chat/completions', {'model': 'mlx-serve', 'messages': message, 'max_tokens': 5})
+            result = post('/v1/chat/completions', {'model': 'lesto', 'messages': message, 'max_tokens': 5})
             check(result['usage']['completion_tokens'] == 5, 'model unlocked rule replaces inherited global lock')
-            result = post('/v1/chat/completions', {'model': 'mlx-serve', 'messages': message})
+            result = post('/v1/chat/completions', {'model': 'lesto', 'messages': message})
             check(result['usage']['completion_tokens'] == 3, 'model default fills client omission without reload')
             write(model_file, {})
             write(global_file, {
@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory(prefix='mlx-generation-defaults-') as home:
             })
             for stream in (False, True):
                 start = len(log_path.read_text())
-                post('/v1/chat/completions', {'model': 'mlx-serve', 'messages': message,
+                post('/v1/chat/completions', {'model': 'lesto', 'messages': message,
                                       'max_tokens': 8, 'stream': stream, 'stream_options': {'include_usage': True}})
                 caps = [line for line in log_path.read_text()[start:].splitlines()
                         if 'prompt=' in line and 'max_gen=' in line and 'ctx=' in line]
@@ -126,7 +126,7 @@ with tempfile.TemporaryDirectory(prefix='mlx-generation-defaults-') as home:
             check(len(lines) >= 1 and all('temp=0.25' in line for line in lines[-1:]),
                   'null client fields take the global default')
             write(model_file, {str(model): {'generation_defaults': {'top_k': {'value': -1, 'ignore_client': True}}}})
-            result = post('/v1/chat/completions', {'model': 'mlx-serve', 'messages': message})
+            result = post('/v1/chat/completions', {'model': 'lesto', 'messages': message})
             check(result['usage']['completion_tokens'] == 2 and 'generation_defaults ignored' in log_path.read_text(),
                   'malformed model policy is logged and ignored, the request is served')
             write(model_file, {})
@@ -136,20 +136,20 @@ with tempfile.TemporaryDirectory(prefix='mlx-generation-defaults-') as home:
             })
             tools = [{'type': 'function', 'function': {'name': 'lookup', 'parameters': {'type': 'object', 'properties': {}}}}]
             for stream in (False, True):
-                post('/v1/chat/completions', {'model': 'mlx-serve', 'messages': [{'role': 'user', 'content': 'Think carefully about 17 times 23, then answer.'}],
+                post('/v1/chat/completions', {'model': 'lesto', 'messages': [{'role': 'user', 'content': 'Think carefully about 17 times 23, then answer.'}],
                                               'enable_thinking': True, 'reasoning_effort': 'xhigh',
                                               'tools': tools, 'max_tokens': 96, 'stream': stream,
                                               'stream_options': {'include_usage': True}})
             check('[think-bound] reasoning budget 16 reached' in log_path.read_text(), 'xhigh request closes thought at forced budget')
             write(global_file, {'temperature': {'value': 0}, 'max_tokens': {'value': 2, 'ignore_client': True}})
             for stream in (False, True):
-                result = post('/v1/chat/completions', {'model': 'mlx-serve', 'messages': message, 'max_tokens': 64,
+                result = post('/v1/chat/completions', {'model': 'lesto', 'messages': message, 'max_tokens': 64,
                                                        'stream': stream, 'stream_options': {'include_usage': True}})
                 check(result['usage']['completion_tokens'] <= 2,
                       f'chat stream={stream}: sampling/output policy applies')
             global_file.write_text('{broken')
             time.sleep(1.1)
-            result = post('/v1/chat/completions', {'model': 'mlx-serve', 'messages': message, 'max_tokens': 8})
+            result = post('/v1/chat/completions', {'model': 'lesto', 'messages': message, 'max_tokens': 8})
             check(result['usage']['completion_tokens'] > 2 and 'generation-settings.json: malformed' in log_path.read_text(),
                   'malformed global file is logged and ignored, the request is served')
             print(f'{passed} checks passed', flush=True)

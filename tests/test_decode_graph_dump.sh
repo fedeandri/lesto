@@ -1,5 +1,5 @@
 #!/bin/bash
-# test_decode_graph_dump.sh — end-to-end guard for MLX_SERVE_DECODE_GRAPH_DUMP.
+# test_decode_graph_dump.sh — end-to-end guard for LESTO_DECODE_GRAPH_DUMP.
 #
 # Boots a real model with the decode forward micro-bench and the graph dump
 # armed, then checks that the dump names the primitives of one decode forward.
@@ -10,7 +10,7 @@
 #                             rerun on the same model and build and diff it
 #   server.log                the boot log
 #
-# Usage: ./tests/test_decode_graph_dump.sh [model-dir] [extra mlx-serve flags...]
+# Usage: ./tests/test_decode_graph_dump.sh [model-dir] [extra lesto flags...]
 
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -34,7 +34,7 @@ fail() { FAIL=$((FAIL + 1)); echo "  FAIL: $1"; }
 mkdir -p "$OUT"
 rm -f "$DUMP" "$SUMMARY"
 
-MLX_SERVE_DECODE_GRAPH_DUMP="$DUMP" MLX_SERVE_DECODE_FWD_UBENCH=2 \
+LESTO_DECODE_GRAPH_DUMP="$DUMP" LESTO_DECODE_FWD_UBENCH=2 \
   "$BIN" --model "$MODEL" --serve --host 127.0.0.1 --port "$PORT" --log-level info \
   --log-file off "$@" >"$LOG" 2>&1 &
 SRV=$!

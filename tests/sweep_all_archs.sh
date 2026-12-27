@@ -1,7 +1,7 @@
 #!/bin/bash
-# sweep_all_archs.sh — exercise every supported architecture against mlx-serve
+# sweep_all_archs.sh — exercise every supported architecture against lesto
 # AND benchmark each against mlx-lm. One model per turn — we never load
-# mlx-serve and mlx-lm at the same time (90 GB+ checkpoints OOM the GPU when
+# lesto and mlx-lm at the same time (90 GB+ checkpoints OOM the GPU when
 # loaded twice in one process, per CLAUDE.md gotcha).
 #
 # For each model the script:
@@ -34,7 +34,7 @@ RESULTS="${RESULTS:-BENCHMARK_RESULTS.md}"
 MODELS=(
     "gemma4-e2b-4bit|Gemma 4 E2B (4-bit)|$HOME/.lmstudio/models/mlx-community/gemma-4-e2b-it-4bit|mlx"
     "gemma4-e4b-4bit|Gemma 4 E4B (4-bit)|$HOME/.lmstudio/models/mlx-community/gemma-4-e4b-it-4bit|mlx"
-    "gemma4-26b-moe-4bit|Gemma 4 26B-A4B MoE (4-bit)|$HOME/.mlx-serve/models/mlx-community/gemma-4-26b-a4b-it-4bit|mlx"
+    "gemma4-26b-moe-4bit|Gemma 4 26B-A4B MoE (4-bit)|$HOME/.lesto/models/mlx-community/gemma-4-26b-a4b-it-4bit|mlx"
     "gemma4-31b-4bit|Gemma 4 31B (4-bit)|$HOME/.lmstudio/models/mlx-community/gemma-4-31b-it-4bit|mlx"
     "qwen36-27b-4bit|Qwen 3.6 27B dense (4-bit)|$HOME/.lmstudio/models/mlx-community/Qwen3.6-27B-4bit|mlx"
     "qwen36-35b-moe-ud|Qwen 3.6 35B-A3B MoE UD (4-bit)|$HOME/.lmstudio/models/unsloth/Qwen3.6-35B-A3B-UD-MLX-4bit|mlx"
@@ -60,7 +60,7 @@ if [[ ! -x "$BINARY" ]]; then
 fi
 
 # Make sure nothing else is occupying our port.
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" >/dev/null 2>&1 || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" >/dev/null 2>&1 || true
 sleep 1
 
 echo "# Architecture sweep — $(date '+%Y-%m-%d %H:%M')" > "$RESULTS"
@@ -68,7 +68,7 @@ echo "" >> "$RESULTS"
 echo "Binary: \`$BINARY\` ($(du -h "$BINARY" | awk '{print $1}'))" >> "$RESULTS"
 echo "Methodology: warm-vs-warm — each engine gets an 8-token warmup on the same prompt before the timed run." >> "$RESULTS"
 echo "" >> "$RESULTS"
-echo "| Architecture | mlx-serve sanity | 3-turn recall | prefill tok/s | decode tok/s | mlx-lm decode tok/s | Δ |" >> "$RESULTS"
+echo "| Architecture | lesto sanity | 3-turn recall | prefill tok/s | decode tok/s | mlx-lm decode tok/s | Δ |" >> "$RESULTS"
 echo "|---|---|---|---|---|---|---|" >> "$RESULTS"
 
 GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'; BLUE='\033[1;34m'; NC='\033[0m'
@@ -106,7 +106,7 @@ run_one() {
     echo "  booting on port $PORT (log: $log)…"
     "$BINARY" --model "$path" --serve --port "$PORT" --max-tokens "$MAX_TOKENS" > "$log" 2>&1 &
     local sp=$!
-    # mlx-serve safety: scheduler does eager warmup; large MoE models can take
+    # lesto safety: scheduler does eager warmup; large MoE models can take
     # 90+ s on cold weights pages, so allow a generous timeout.
     if ! wait_for_health "$PORT" 180 "$sp"; then
         echo -e "${RED}[fail]${NC} server didn't come up; tail of log:"
@@ -122,7 +122,7 @@ run_one() {
     local sanity_resp
     sanity_resp=$(curl -sf -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
         -H 'Content-Type: application/json' \
-        -d '{"model":"mlx-serve","messages":[{"role":"user","content":"What is 2+2? Reply with one short sentence."}],"max_tokens":32,"temperature":0.0}' \
+        -d '{"model":"lesto","messages":[{"role":"user","content":"What is 2+2? Reply with one short sentence."}],"max_tokens":32,"temperature":0.0}' \
         2>/dev/null || true)
     local sanity_text
     sanity_text=$(printf '%s' "$sanity_resp" | python3 -c 'import json,sys
@@ -152,7 +152,7 @@ RECALL = "What's the favorite codename I told you a moment ago? Reply with just 
 
 def call(messages, n=64):
     body = json.dumps({
-        "model": "mlx-serve",
+        "model": "lesto",
         "messages": messages,
         "max_tokens": n,
         "temperature": 0.0,
@@ -198,8 +198,8 @@ PY
     # shape, so JIT-compile / page-fault costs for the bench prompt's shape
     # still land on the first measurement otherwise.
     local bench_payload warmup_payload
-    bench_payload=$(BENCH_PROMPT="$BENCH_PROMPT" MAX_TOKENS="$MAX_TOKENS" python3 -c 'import json,os; print(json.dumps({"model":"mlx-serve","messages":[{"role":"user","content":os.environ["BENCH_PROMPT"]}],"max_tokens":int(os.environ["MAX_TOKENS"]),"temperature":0.0}))')
-    warmup_payload=$(BENCH_PROMPT="$BENCH_PROMPT" python3 -c 'import json,os; print(json.dumps({"model":"mlx-serve","messages":[{"role":"user","content":os.environ["BENCH_PROMPT"]}],"max_tokens":8,"temperature":0.0}))')
+    bench_payload=$(BENCH_PROMPT="$BENCH_PROMPT" MAX_TOKENS="$MAX_TOKENS" python3 -c 'import json,os; print(json.dumps({"model":"lesto","messages":[{"role":"user","content":os.environ["BENCH_PROMPT"]}],"max_tokens":int(os.environ["MAX_TOKENS"]),"temperature":0.0}))')
+    warmup_payload=$(BENCH_PROMPT="$BENCH_PROMPT" python3 -c 'import json,os; print(json.dumps({"model":"lesto","messages":[{"role":"user","content":os.environ["BENCH_PROMPT"]}],"max_tokens":8,"temperature":0.0}))')
     # Warmup — discard timing.
     curl -sf -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
         -H 'Content-Type: application/json' \
@@ -269,7 +269,7 @@ PY
         if [[ "$decode_tps" != "—" && "$mlx_lm_tps" != "—" ]]; then
             delta=$(python3 -c "print(f'{(float('$decode_tps') / float('$mlx_lm_tps') - 1) * 100:+.1f}%')")
         fi
-        echo "  mlx-lm: $mlx_lm_tps tok/s   Δ vs mlx-serve: $delta"
+        echo "  mlx-lm: $mlx_lm_tps tok/s   Δ vs lesto: $delta"
     fi
 
     echo "| $display | $sanity_status | $recall_label | $prefill_tps | $decode_tps | $mlx_lm_tps | $delta |" >> "$RESULTS"
@@ -277,12 +277,12 @@ PY
     return 0
 }
 
-trap 'pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true' EXIT
+trap 'pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true' EXIT
 
 for entry in "${MODELS[@]}"; do
     IFS='|' read -r name display path type <<< "$entry"
     run_one "$name" "$display" "$path" "$type" || true
-    pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+    pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
     sleep 3
 done
 

@@ -547,9 +547,9 @@ pub fn fromValue(alloc: std.mem.Allocator, io: std.Io, fake_path: ?[]const u8) !
     return .{ .scripted = .{ .s = s, .path = try alloc.dupe(u8, path) } };
 }
 
-/// Reads only `MLX_SERVE_TUNE_FAKE_SIGNALS` and calls `fromValue` (an empty value means unset).
+/// Reads only `LESTO_TUNE_FAKE_SIGNALS` and calls `fromValue` (an empty value means unset).
 pub fn fromEnv(alloc: std.mem.Allocator, io: std.Io) !Choice {
-    const raw = std.c.getenv("MLX_SERVE_TUNE_FAKE_SIGNALS");
+    const raw = std.c.getenv("LESTO_TUNE_FAKE_SIGNALS");
     const v: ?[]const u8 = if (raw) |r| std.mem.sliceTo(r, 0) else null;
     return fromValue(alloc, io, if (v) |s| (if (s.len == 0) null else s) else null);
 }

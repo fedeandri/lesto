@@ -3,7 +3,7 @@
 #
 # Background: bench runs (#6, #8) showed Gemma producing ```json``` code-fences
 # and additionalProperties violations on a person_record schema. Probing
-# mlx-serve confirmed:
+# lesto confirmed:
 #   • tools + tool_choice:"none" + schema → mask is also skipped (incorrect)
 #
 # This test asserts decoder enforcement under the chat shapes plus a prompt
@@ -12,7 +12,7 @@
 
 set -u
 
-MODEL_DIR=${1:-~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}
+MODEL_DIR=${1:-~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit}
 PORT=${2:-8099}
 BASE="http://127.0.0.1:$PORT"
 PASS=0
@@ -42,7 +42,7 @@ echo ""
 echo "Starting server..."
 ./zig-out/bin/lesto \
     --model "$MODEL_DIR" --serve --port $PORT --log-level info \
-    >/tmp/mlx-serve-schema-test.log 2>&1 &
+    >/tmp/lesto-schema-test.log 2>&1 &
 SERVER_PID=$!
 sleep 2
 
@@ -115,7 +115,7 @@ print("ok")
 # ── Case A: /v1/chat/completions + response_format ──
 echo "--- Case A: /v1/chat/completions + response_format ---"
 BODY=$(jq -n --arg input "$ADV_INPUT" --argjson schema "$SCHEMA" '{
-    model:"mlx-serve",
+    model:"lesto",
     messages:[
         {role:"system",content:"Reply with only the JSON object, no commentary."},
         {role:"user",content:$input}
@@ -131,7 +131,7 @@ echo ""
 # ── Case B: /v1/chat/completions + tools + tool_choice:"none" + schema ──
 echo "--- Case B: /v1/chat/completions + tools + tool_choice:none + schema ---"
 BODY=$(jq -n --arg input "$ADV_INPUT" --argjson schema "$SCHEMA" '{
-    model:"mlx-serve",
+    model:"lesto",
     messages:[
         {role:"system",content:"Reply with only the JSON object."},
         {role:"user",content:$input}
@@ -151,12 +151,12 @@ echo ""
 echo "--- Case C: /v1/chat/completions + \$ref into \$defs ---"
 REF_SCHEMA='{"type":"object","additionalProperties":false,"required":["facts"],"properties":{"facts":{"type":"array","items":{"$ref":"#/$defs/Fact"}}},"$defs":{"Fact":{"type":"object","additionalProperties":false,"required":["kind","what"],"properties":{"kind":{"enum":["fact"]},"what":{"type":"string"}}}}}'
 BODY=$(jq -n --argjson schema "$REF_SCHEMA" '{
-    model:"mlx-serve",
+    model:"lesto",
     messages:[{role:"user",content:"Return one fact with kind \"opinion\", what \"cats are great\" and a source field set to null."}],
     response_format:{type:"json_schema",json_schema:{name:"facts",schema:$schema,strict:true}},
     max_tokens:256, temperature:0
 }')
-LOG_MARK=$(wc -l < /tmp/mlx-serve-schema-test.log)
+LOG_MARK=$(wc -l < /tmp/lesto-schema-test.log)
 RESULT=$(curl -sf "$BASE/v1/chat/completions" -H "Content-Type: application/json" -d "$BODY" || true)
 OK=$(echo "$RESULT" | python3 -c '
 import sys, json
@@ -170,7 +170,7 @@ for f in obj.get("facts", []):
         print("fail:item_off_schema:" + repr(f)); sys.exit()
 print("ok")
 ')
-if tail -n +"$((LOG_MARK + 1))" /tmp/mlx-serve-schema-test.log | grep -q "disabling further mask enforcement"; then
+if tail -n +"$((LOG_MARK + 1))" /tmp/lesto-schema-test.log | grep -q "disabling further mask enforcement"; then
     OK="fail:mask_disabled"
 fi
 run_test "chat \$ref into \$defs" "$( [ "$OK" = ok ] && echo PASS || echo FAIL )" "$OK"

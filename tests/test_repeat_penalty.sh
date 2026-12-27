@@ -11,16 +11,16 @@
 # Any chat model works; defaults to gemma-4-e4b-it-4bit. SKIPs without one.
 set -uo pipefail
 
-MODEL="${PENALTY_TEST_MODEL:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}"
+MODEL="${PENALTY_TEST_MODEL:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}"
 PORT="${1:-11294}"
 BIN="${BINARY:-./zig-out/bin/lesto}"
 BASE="http://127.0.0.1:$PORT"
 
 [ -d "$MODEL" ] || { echo "SKIP: no model at $MODEL"; exit 0; }
-[ -x "$BIN" ]   || { echo "fail: build mlx-serve first"; exit 1; }
+[ -x "$BIN" ]   || { echo "fail: build lesto first"; exit 1; }
 
 LOG="$(mktemp)"
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
 for _ in $(seq 1 30); do lsof -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1 || break; sleep 1; done
 "$BIN" --serve --model "$MODEL" --host 127.0.0.1 --port "$PORT" >"$LOG" 2>&1 &
 SRV=$!

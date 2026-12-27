@@ -22,7 +22,7 @@
 #
 # Requires:
 #   - A built lesto binary (zig build -Doptimize=ReleaseFast)
-#   - BATCH_TEST_MODEL or ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit
+#   - BATCH_TEST_MODEL or ~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit
 #
 # Usage:
 #   ./tests/test_batched_transition.sh [port]
@@ -36,15 +36,15 @@ GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 
-MODEL="${BATCH_TEST_MODEL:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}"
+MODEL="${BATCH_TEST_MODEL:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit}"
 
 if [ ! -d "$MODEL" ]; then
     echo -e "${YELLOW}SKIP${NC} test_batched_transition: model directory not found."
-    echo "  Set BATCH_TEST_MODEL or place a checkpoint at ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit."
+    echo "  Set BATCH_TEST_MODEL or place a checkpoint at ~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit."
     exit 0
 fi
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found. Build with 'zig build -Doptimize=ReleaseFast'."
     exit 1
@@ -56,7 +56,7 @@ OTHER_PROMPT="Name the largest ocean on Earth. Reply with just the name."
 STREAM_BODY=$(python3 -c "
 import json
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': '$PROMPT'}],
     'max_tokens': 64,
     'temperature': 0.0,
@@ -66,7 +66,7 @@ print(json.dumps({
 OTHER_BODY=$(python3 -c "
 import json
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': '$OTHER_PROMPT'}],
     'max_tokens': 16,
     'temperature': 0.0,

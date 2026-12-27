@@ -144,6 +144,24 @@ Modifications by mlx-serve: `value.cpp` and `value.h` were changed to add
 `jinja_wrapper.*` is an mlx-serve addition providing the C interface the Zig
 side calls.
 
+--------------------------------------------------------------------------------
+Gemma 4 26B-A4B assistant, by Google
+https://huggingface.co/google/gemma-4-26B-A4B-it-assistant
+Licensed under the Apache License, Version 2.0.
+
+`src/drafter_low_rank_projection.bin` holds averaged directions of this
+drafter's internal vectors, computed while the model answered prompts made from
+these public texts:
+
+  * CohereLabs/aya_dataset (https://huggingface.co/datasets/CohereLabs/aya_dataset),
+    Apache License, Version 2.0.
+  * openai/openai_humaneval (https://huggingface.co/datasets/openai/openai_humaneval),
+    MIT License.
+  * Ten books that Project Gutenberg lists as public domain in the USA.
+
+The file contains none of these texts and no vector of a single token.
+docs/drafter-low-rank-head.md says how it was made.
+
 ================================================================================
 MIT License
 ================================================================================
@@ -164,10 +182,11 @@ https://github.com/ml-explore/mlx
 Copyright (c) 2023 Apple Inc.
 
 Vendored source tree at `lib/mlx-src`, built by `scripts/build-mlx.sh` and linked
-into the lesto binary. Modified in two places: MLX PR 4516's affine input sums in
-float (`kernels/quantized.h`, `kernels/quantized_nax.h`), and a per-thread switch
+into the lesto binary. Modifications: MLX PR 4516's affine input sums in
+float (`kernels/quantized.h`, `kernels/quantized_nax.h`), a per-thread switch
 for the command-buffer byte limit with a commit count (`backend/metal/device.cpp`,
-`device.h`).
+`device.h`), and renewal of Metal residency requests (`backend/metal/resident.cpp`,
+`resident.h`).
 
 Separately, Metal source from MLX was ported into `src/transformer.zig`: the
 fused head-dim-256 prefill attention kernel (`msv_attn_p256`) began as a
@@ -226,7 +245,7 @@ Vendored source tree at `lib/mlxc-src`, built by `scripts/build-mlx.sh` and link
 into the lesto binary. Taken from an upstream commit chosen for compatibility
 with the vendored MLX version. Modified by one upstream compile fix,
 `patches/mlxc-gather-qmm-global-scale.patch`, and by Lesto's own additions in
-`mlx/c/array.cpp` and `mlx/c/metal.cpp`.
+`mlx/c/array.cpp`, `mlx/c/metal.cpp` and `mlx/c/metal.h`.
 
 --------------------------------------------------------------------------------
 nlohmann/json
@@ -249,9 +268,10 @@ Copyright (c) 2026 Layr Labs, Inc.
 Three decode fast paths in `src/transformer.zig` were derived from their tree
 over two porting rounds in July 2026:
 
-  * Decode-only dense-attention requant (`--decode-attn-quant`): int8 side
-    copies of dense attention weights served at decode widths, with real
-    nvfp4-g16 copies on the tail layers at their measured split point.
+  * Decode-only dense-attention requant: int8 side copies of dense attention
+    weights served at decode widths, with real nvfp4-g16 copies on the tail
+    layers at their measured split point. No longer in this tree: Lesto
+    removed it in December 2026, because no Gemma 4 path reached it.
   * The fused decode QK-norm + RoPE kernel, from their
     `laguna_sliding_qk_norm_rope_*`.
   * The fused MoE down + router-weighting + K-reduction tail, from their fused
@@ -281,11 +301,11 @@ ported in August 2026 (each item names the submission's co-author handle):
     vendored `quantized.h` as widened to M 2..9 at 08897af (hadakang): one
     packed-weight read serves two input rows, with /16-power prescaled
     activations against masked (unshifted) nibbles. Ships opt-in
-    (`MLX_SERVE_VERIFY_QMM_CROSSROW=1`) - measured slower than stock in our
+    (`LESTO_VERIFY_QMM_CROSSROW=1`) - measured slower than stock in our
     stack, retained as an A/B lever.
 
 Modifications by mlx-serve: reimplemented in Zig against mlx-c; the query
-split is gated per shape and kill-switched (`MLX_SERVE_SDPA_SPLIT`), and the
+split is gated per shape and kill-switched (`LESTO_SDPA_SPLIT`), and the
 crossrow kernel is emitted by comptime codegen with our own host dispatch
 (paired input groups instead of their idle-odd-threadgroup reuse).
 
@@ -303,6 +323,8 @@ Ported into mlx-serve:
   - `src/lane_qmm.zig`: the row-exact tensor-unit lane matmul of `lane_qmm.py`
     and the 5/6/8-bit group widening of `lane_widen.py`.
   - `src/generate.zig`: the backed context-copy rounds of the DFlash proposer.
+    The separate copy round in the round policy is no longer in the tree.
+    Draft trees still use backed context copies.
   - `src/lane_attn.zig`: the lane/stream attention of `lane_attention.py` and
     `stream_attention.py`.
   - `src/keyed_sample.zig`: the keyed Gumbel-max GPU sampler of
@@ -515,15 +537,15 @@ MLX's own LICENSE.
 
 
 ================================================================================
-Benchmark conversation set (general-70)
+Benchmark conversation sets (general-70 and general-80)
 ================================================================================
 
-The conversation files in scripts/bench-sets/general-70/ are adapted from Wikipedia article text (Italian and English,
-Wikipedia contributors) and are licensed under the Creative Commons Attribution-ShareAlike 4.0 International License,
-not under the MIT License of the code beside them. The full legal code is in scripts/bench-sets/general-70/LICENSE.
-ShareAlike applies to that set, an adapted work, and not to the rest of Lesto.
+The conversation files in scripts/bench-sets/general-70/ and scripts/bench-sets/general-80/ are adapted from Wikipedia
+article text (Italian and English, Wikipedia contributors) and are licensed under the Creative Commons
+Attribution-ShareAlike 4.0 International License, not under the MIT License of the code beside them. The full legal code
+is in each folder's LICENSE. ShareAlike applies to those sets, adapted works, and not to the rest of Lesto.
 
-The folder's SOURCES.md lists every article with its page address and its revision at 2023-11-01, and states the changes
+Each folder's SOURCES.md lists every article with its page address and its revision at 2023-11-01, and states the changes
 made to the text (excerpts, normalized whitespace and line breaks, em dashes written as " - ") and the limit on
 quotations inside the articles. The system prompts and user tasks around the excerpts were written for the set and are
 released under the same licence.

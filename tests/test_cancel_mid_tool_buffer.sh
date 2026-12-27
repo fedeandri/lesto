@@ -32,7 +32,7 @@ bad() { echo -e "  ${RED}FAIL${NC} $1"; shift; for l in "$@"; do echo "        $
 [ -x ./zig-out/bin/lesto ] || { echo "FAIL: build first"; exit 1; }
 
 LOG=$(mktemp /tmp/cancel_toolbuf.XXXXXX)
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null; sleep 1
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null; sleep 1
 ./zig-out/bin/lesto --model "$MODEL" --serve --port "$PORT" --log-level debug > "$LOG" 2>&1 &
 SERVER_PID=$!
 cleanup() { kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; rm -f "$LOG"; }
@@ -48,7 +48,7 @@ mem_bytes() { curl -sf -m 10 "$BASE/props" 2>/dev/null \
 # It must outlast the 3 s drop on the fastest box (an eight-paragraph page finished in 2.9 s on an M5).
 REQ=$(python3 <<'PY'
 import json
-print(json.dumps({"model": "mlx-serve",
+print(json.dumps({"model": "lesto",
  "messages": [{"role": "user", "content":
    "Use write_file RIGHT NOW to create a complete standalone HTML page saved as "
    "mars.html about Mars: full <!DOCTYPE html>, a <head> with a <title>, an "
@@ -113,7 +113,7 @@ fi
 
 # Not wedged: the next request must work, with tools and without.
 R=$(curl -sf -m 120 "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
-    -d '{"model":"mlx-serve","messages":[{"role":"user","content":"Say OK."}],"max_tokens":8,"temperature":0}' 2>/dev/null \
+    -d '{"model":"lesto","messages":[{"role":"user","content":"Say OK."}],"max_tokens":8,"temperature":0}' 2>/dev/null \
     | python3 -c "import json,sys; print((json.load(sys.stdin)['choices'][0]['message'].get('content') or '').strip())" 2>/dev/null)
 [ -n "$R" ] && ok "plain request works after the cancels (${R:0:30})" || bad "server wedged: plain request returned nothing"
 

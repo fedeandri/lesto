@@ -4822,7 +4822,8 @@ array quantized_matmul(
           transpose,
           quantized_matmul_row_exact(),
           quantized_matmul_wide_rows(),
-          quantized_matmul_served_rows()),
+          quantized_matmul_served_rows(),
+          quantized_matmul_split_k_pin()),
       std::move(inputs));
 }
 
@@ -4830,7 +4831,16 @@ namespace {
 thread_local bool quantized_matmul_row_exact_on = false;
 thread_local bool quantized_matmul_wide_rows_on = false;
 thread_local bool quantized_matmul_served_rows_on = false;
+thread_local int quantized_matmul_split_k_pin_value = 0;
 } // namespace
+
+void set_quantized_matmul_split_k_pin(int pin) {
+  quantized_matmul_split_k_pin_value = pin;
+}
+
+int quantized_matmul_split_k_pin() {
+  return quantized_matmul_split_k_pin_value;
+}
 
 void set_quantized_matmul_served_rows(bool on) {
   quantized_matmul_served_rows_on = on;

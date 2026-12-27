@@ -357,10 +357,10 @@ const THRESHOLD_SELECT_TGM: c_int = 1024;
 const THRESHOLD_SELECT_HCM: c_int = 8;
 var threshold_select_off: ?bool = null;
 
-/// MLX_SERVE_HEAD_SHORTLIST_THRESHOLD_OFF=1 keeps the sorted chunks for every dtype.
+/// LESTO_HEAD_SHORTLIST_THRESHOLD_OFF=1 keeps the sorted chunks for every dtype.
 fn thresholdSelectOff() bool {
     if (threshold_select_off) |v| return v;
-    const v = if (std.c.getenv("MLX_SERVE_HEAD_SHORTLIST_THRESHOLD_OFF")) |p| std.mem.eql(u8, std.mem.span(p), "1") else false;
+    const v = if (std.c.getenv("LESTO_HEAD_SHORTLIST_THRESHOLD_OFF")) |p| std.mem.eql(u8, std.mem.span(p), "1") else false;
     threshold_select_off = v;
     if (!v) std.debug.print("[threshold-select] top-k pick: threshold select on bf16 rows (chunk {d})\n", .{THRESHOLD_SELECT_C});
     return v;
@@ -421,8 +421,8 @@ pub fn topk(s: mlx.mlx_stream, y: mlx.mlx_array, k: c_int) !?mlx.mlx_array {
     // A bf16 row (the served 2-bit product's scores) takes the threshold select; its 16-bit key is the bf16 bits
     if (mlx.mlx_array_dtype(y) == .bfloat16 and !thresholdSelectOff()) return try thresholdTopk(s, y, k, sh, n);
     const groups = @divFloor(n - 1, CH) + 1;
-    const pk = try kernel(&part_kernel, "mlxserve_shortlist_select_topk_part", &.{"y"}, &.{ "cv", "ci" }, PART_SOURCE);
-    const mk = try kernel(&merge_kernel, "mlxserve_shortlist_select_topk_merge", &.{ "cv", "ci" }, &.{"out"}, MERGE_SOURCE);
+    const pk = try kernel(&part_kernel, "lesto_shortlist_select_topk_part", &.{"y"}, &.{ "cv", "ci" }, PART_SOURCE);
+    const mk = try kernel(&merge_kernel, "lesto_shortlist_select_topk_merge", &.{ "cv", "ci" }, &.{"out"}, MERGE_SOURCE);
 
     const c1 = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c1);
@@ -461,8 +461,8 @@ pub fn topk(s: mlx.mlx_stream, y: mlx.mlx_array, k: c_int) !?mlx.mlx_array {
 /// GPU stream and n up to 1024 x CH (262,144), so there are at most 64 chunks and 4,096 candidates (4 a merge thread).
 fn thresholdTopk(s: mlx.mlx_stream, y: mlx.mlx_array, k: c_int, sh: []const c_int, n: c_int) !mlx.mlx_array {
     const groups = @divFloor(n - 1, THRESHOLD_SELECT_C) + 1;
-    const pk = try kernelWith(&threshold_select_part_kernel, "mlxserve_threshold_select_part", &.{"y"}, &.{ "ck", "ci" }, THRESHOLD_SELECT_PART_SOURCE, THRESHOLD_SELECT_HEADER);
-    const mk = try kernelWith(&threshold_select_merge_kernel, "mlxserve_threshold_select_merge", &.{ "ck", "ci" }, &.{"out"}, THRESHOLD_SELECT_MERGE_SOURCE, THRESHOLD_SELECT_HEADER);
+    const pk = try kernelWith(&threshold_select_part_kernel, "lesto_threshold_select_part", &.{"y"}, &.{ "ck", "ci" }, THRESHOLD_SELECT_PART_SOURCE, THRESHOLD_SELECT_HEADER);
+    const mk = try kernelWith(&threshold_select_merge_kernel, "lesto_threshold_select_merge", &.{ "ck", "ci" }, &.{"out"}, THRESHOLD_SELECT_MERGE_SOURCE, THRESHOLD_SELECT_HEADER);
 
     const c1 = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c1);
@@ -507,7 +507,7 @@ pub fn headTail64(s: mlx.mlx_stream, v: mlx.mlx_array, sel: mlx.mlx_array, idx: 
     if (k < 1 or k > MAX_K or mlx.mlx_array_size(v) != @as(usize, @intCast(k)) or mlx.mlx_array_size(sel) != @as(usize, @intCast(k))) return error.HeadTail64Shape;
     const nk = mlx.getShape(idx)[0];
     if (nk < k) return error.HeadTail64Shape;
-    const hk = try kernel(&ht64_kernel, "mlxserve_shortlist_select_head_tail64", &.{ "v", "sel", "idx", "cmask", "fv", "dv", "di" }, &.{"out"}, HT64_SOURCE);
+    const hk = try kernel(&ht64_kernel, "lesto_shortlist_select_head_tail64", &.{ "v", "sel", "idx", "cmask", "fv", "dv", "di" }, &.{"out"}, HT64_SOURCE);
     const c = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     const one = [_]c_int{1};

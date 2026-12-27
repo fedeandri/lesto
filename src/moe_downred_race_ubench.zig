@@ -274,7 +274,7 @@ test "drrace identity: the race hook's MoE down output and the MoE output it end
     const s = mlx.gpuStream();
     defer ma.drrace_override = false;
     defer ma.drrace_ideas = .{};
-    // the reference and the cur arm are the current kernel whatever MLX_SERVE_DOWNRED_ROWS_SPLIT says
+    // the reference and the cur arm are the current kernel whatever LESTO_DOWNRED_ROWS_SPLIT says
     ma.downred_rows_split_override = false;
     defer ma.downred_rows_split_override = null;
     ma.override = true;
@@ -386,11 +386,11 @@ test "drrace identity: the race hook's MoE down output and the MoE output it end
         }
 
         // end to end through decodeRowsAct with every idea the version uses, the switch on against off
-        const want = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, null, shared, inds, scores, p.ks[0..k.nt], table, GS, true, pes)) orelse return error.KernelDeclined;
+        const want = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, shared, inds, scores, p.ks[0..k.nt], table, GS, true, pes)) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(want);
         ma.drrace_ideas = ideasOf(used);
         ma.drrace_override = true;
-        const have = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, null, shared, inds, scores, p.ks[0..k.nt], table, GS, true, pes)) orelse return error.KernelDeclined;
+        const have = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, shared, inds, scores, p.ks[0..k.nt], table, GS, true, pes)) orelse return error.KernelDeclined;
         ma.drrace_override = false;
         defer _ = mlx.mlx_array_free(have);
         try outs.add(have, want, s);
@@ -416,7 +416,7 @@ test "drrace identity: the race hook's MoE down output and the MoE output it end
     try outs.expectIdentical("drrace decodeRowsAct output, every used idea, switch on against off");
 }
 
-test "drrace served split: MLX_SERVE_DOWNRED_ROWS_SPLIT on gives the MoE down output and the MoE output of the switch off bit for bit" {
+test "drrace served split: LESTO_DOWNRED_ROWS_SPLIT on gives the MoE down output and the MoE output of the switch off bit for bit" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     ma.drrace_override = false;
@@ -489,13 +489,13 @@ test "drrace served split: MLX_SERVE_DOWNRED_ROWS_SPLIT on gives the MoE down ou
         ma.downred_rows_split_override = false;
         const ref = try ma.downredRowsRun(&din);
         defer _ = mlx.mlx_array_free(ref);
-        const want = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, null, shared, inds, scores, p.ks[0..k.nt], gelu, GS, true, pes)) orelse return error.KernelDeclined;
+        const want = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, shared, inds, scores, p.ks[0..k.nt], gelu, GS, true, pes)) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(want);
         ma.downred_rows_split_override = true;
         const t0 = ma.downred_rows_split_taken;
         const got = try ma.downredRowsRun(&din);
         defer _ = mlx.mlx_array_free(got);
-        const have = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, null, shared, inds, scores, p.ks[0..k.nt], gelu, GS, true, pes)) orelse return error.KernelDeclined;
+        const have = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, shared, inds, scores, p.ks[0..k.nt], gelu, GS, true, pes)) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(have);
         ma.downred_rows_split_override = false;
         const took = ma.downred_rows_split_taken - t0;
@@ -607,7 +607,7 @@ fn batch(b: *const Bench, banks: []const [3]ma.Bank, pes: mlx.mlx_array, table: 
                 const din = ma.DownredRowsIn{ .s = s, .act = x, .down = bk[2], .inds = b.inds[ti], .ks = b.ks[ti], .ks_host = b.picks[ti].ks[0..b.k.nt], .scores = b.scores, .pes = pes, .shared = null, .nt = nt, .topk = topk, .inter = I, .hidden = H, .gs = GS, .dt = .bfloat16 };
                 break :blk try ma.downredRowsRun(&din);
             },
-            .layer => (try ma.decodeRowsAct(s, x, bk[0], bk[1], bk[2], null, null, b.inds[ti], b.scores, b.picks[ti].ks[0..b.k.nt], table, GS, true, pes)) orelse return error.KernelDeclined,
+            .layer => (try ma.decodeRowsAct(s, x, bk[0], bk[1], bk[2], null, b.inds[ti], b.scores, b.picks[ti].ks[0..b.k.nt], table, GS, true, pes)) orelse return error.KernelDeclined,
         };
         defer _ = mlx.mlx_array_free(y);
         const nx = try chainNext(base, y, s);
@@ -669,7 +669,7 @@ test "drrace ubench: MoE down at 2 and 3 rows, the current kernel against the ra
     const io = std.Io.Threaded.global_single_threaded.io();
     defer ma.drrace_override = false;
     defer ma.drrace_ideas = .{};
-    // the reference and the cur arm are the current kernel whatever MLX_SERVE_DOWNRED_ROWS_SPLIT says
+    // the reference and the cur arm are the current kernel whatever LESTO_DOWNRED_ROWS_SPLIT says
     ma.downred_rows_split_override = false;
     defer ma.downred_rows_split_override = null;
     ma.override = true;

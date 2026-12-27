@@ -15,7 +15,7 @@
 
 set -u
 
-MODEL_DIR=${1:-~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}
+MODEL_DIR=${1:-~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit}
 PORT=${2:-8099}
 BASE="http://127.0.0.1:$PORT"
 PASS=0
@@ -39,7 +39,7 @@ echo ""
 echo "Starting server..."
 ./zig-out/bin/lesto \
     --model "$MODEL_DIR" --serve --port $PORT --log-level info \
-    >/tmp/mlx-serve-models-test.log 2>&1 &
+    >/tmp/lesto-models-test.log 2>&1 &
 SERVER_PID=$!
 sleep 2
 

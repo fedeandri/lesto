@@ -24,7 +24,7 @@ set -u
 
 PORT="${1:-11488}"
 BINARY="${BINARY:-./zig-out/bin/lesto}"
-MODEL="${BOUNDARY_TEST_MODEL:-$HOME/.mlx-serve/models/mlx-community/gemma-4-E2B-it-qat-4bit}"
+MODEL="${BOUNDARY_TEST_MODEL:-$HOME/.lesto/models/mlx-community/gemma-4-E2B-it-qat-4bit}"
 B_WORDS="${B_WORDS:-4000}"
 WORK="$(mktemp -d)"
 SERVER_PID=""
@@ -80,7 +80,7 @@ def stream(payload, out, abort_after=None):
 
 
 def payload(content, max_tokens):
-    return {"model": "mlx-serve", "temperature": 0.0, "max_tokens": max_tokens, "stream": True,
+    return {"model": "lesto", "temperature": 0.0, "max_tokens": max_tokens, "stream": True,
             "messages": [{"role": "user", "content": content}]}
 
 

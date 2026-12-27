@@ -12,9 +12,9 @@
 set -u
 PORT="${1:-11441}"
 BASE="http://127.0.0.1:$PORT"
-MODEL_A="$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit"
-MODEL_B="$HOME/.mlx-serve/models/mlx-community/gemma-4-e2b-it-4bit"
-BIN="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+MODEL_A="$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit"
+MODEL_B="$HOME/.lesto/models/mlx-community/gemma-4-e2b-it-4bit"
+BIN="${LESTO_BINARY:-./zig-out/bin/lesto}"
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; NC='\033[0m'
 for m in "$MODEL_A" "$MODEL_B"; do
     [ -d "$m" ] || { echo -e "${YELLOW}SKIP${NC} test_prefix_cache_budget_revisit: $m not found"; exit 0; }
@@ -22,8 +22,8 @@ done
 [ -x "$BIN" ] || { echo -e "${RED}FAIL${NC} $BIN missing"; exit 1; }
 
 LOG=$(mktemp)
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null; sleep 0.5
-"$BIN" --serve --model "$MODEL_A" --model-dir "$HOME/.mlx-serve/models" --host 127.0.0.1 --port "$PORT" \
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null; sleep 0.5
+"$BIN" --serve --model "$MODEL_A" --model-dir "$HOME/.lesto/models" --host 127.0.0.1 --port "$PORT" \
     --ctx-size 8192 --prefix-cache-mem 0 --prefix-cache-disk off --log-level info >"$LOG" 2>&1 &
 SRV=$!
 cleanup() { kill $SRV 2>/dev/null; wait $SRV 2>/dev/null; rm -f "$LOG"; }

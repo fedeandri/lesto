@@ -17,7 +17,7 @@
 
 set -u
 
-MODEL="${1:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e2b-it-8bit}"
+MODEL="${1:-$HOME/.lesto/models/mlx-community/gemma-4-e2b-it-8bit}"
 PORT="${2:-11293}"
 BINARY="${BINARY:-./zig-out/bin/lesto}"
 FAKE="/tmp/test_oom_preflight_model"
@@ -41,7 +41,7 @@ if [ ! -x "$BINARY" ]; then
     exit 0
 fi
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 
 # Build the fake-OOM model: symlink the real (small) files so CPU-side setup

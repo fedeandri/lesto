@@ -133,6 +133,11 @@ pub const ModelConfig = struct {
     has_sliding_window: bool = true,
     sliding_window: u32 = 1024,
     sliding_window_pattern: u32 = 6,
+    /// Resolved on the inference thread, after a real band-kernel dispatch.
+    /// All copies of the loaded config bill the same layout the forwards use.
+    sliding_ring: bool = false,
+    /// Additional fixed storage on each sliding KV producer, resolved with the ring.
+    sliding_ring_sink_rows: usize = 0,
 
     // Quantization. 0 = dense bf16 (config.json has no "quantization" key);
     // quantized checkpoints always set this from that key (see parseConfig).
@@ -191,7 +196,7 @@ pub const ModelConfig = struct {
     /// `kv_quant_override` null = the process `--kv-quant`.
     ctx_override: u32 = 0,
     kv_quant_override: ?kv_quant_mod.KVQuantConfig = null,
-    /// null = the process default (`MLX_SERVE_BONSAI_INT8_PREFILL`).
+    /// null = the process default (`LESTO_BONSAI_INT8_PREFILL`).
     int8_prefill_override: ?bool = null,
     /// LOSSY MXFP8 copy of a dense head; null = `--lm-head-mxfp8`, else off.
     lm_head_mxfp8_override: ?bool = null,
@@ -206,7 +211,7 @@ pub const ModelConfig = struct {
 
     /// The prefill chunk this model was sized for, FROZEN at load
     /// (`server.pinPrefillChunk`). 0 = not pinned yet, which keeps the
-    /// launch/base chunk.
+    /// model's default/launch chunk.
     ///
     /// The chunk is the multiplier on the biggest transient in the memory bill
     /// (`8 x chunk x max(hidden, ffn) x 2`, three of them). Nothing used to size
@@ -304,6 +309,38 @@ pub const ModelConfig = struct {
         return null;
     }
 
+    /// Default prefill chunk ceiling when neither --prefill-chunk nor
+    /// LESTO_PREFILL_CHUNK is set.
+    pub const DEFAULT_PREFILL_CHUNK: u32 = 8192;
+    /// Default prefill chunk ceiling for Gemma 4 26B-A4B (a Gemma 4 MoE with
+    /// sliding-window layers and head_dim 256).
+    pub const SLIDING_MOE_PREFILL_CHUNK: u32 = 2048;
+    /// Default prefill chunk ceiling for an arch that builds no prefill score
+    /// tensor (score width 0).
+    pub const WIDE_PREFILL_CHUNK: u32 = 16384;
+
+    /// Whether this config actually has at least one sliding-window layer.
+    pub fn hasSlidingLayers(self: *const ModelConfig) bool {
+        if (!self.has_sliding_window or self.sliding_window == 0) return false;
+        if (!self.has_explicit_layer_types and self.sliding_window_pattern == 0) return false;
+        return self.firstSlidingLayer() != null;
+    }
+
+    /// Whether this config is Gemma 4 26B-A4B (a Gemma 4 mixture-of-experts
+    /// model with sliding-window layers and head_dim 256), recognised from its
+    /// configuration fields rather than a path or model name.
+    pub fn isGemma4SlidingMoe(self: *const ModelConfig) bool {
+        return self.isGemma4Layers() and self.isMoe() and self.hasSlidingLayers() and self.prefillScoreHeadDim() == 256;
+    }
+
+    /// The model's default prefill chunk ceiling when neither --prefill-chunk
+    /// nor LESTO_PREFILL_CHUNK is set.
+    pub fn defaultPrefillChunk(self: *const ModelConfig) u32 {
+        if (self.prefillScoreHeadDim() == 0) return WIDE_PREFILL_CHUNK;
+        if (self.isGemma4SlidingMoe()) return SLIDING_MOE_PREFILL_CHUNK;
+        return DEFAULT_PREFILL_CHUNK;
+    }
+
     pub fn isGlobalLayer(self: ModelConfig, layer_idx: u32) bool {
         if (!self.has_sliding_window) return true;
         if (self.has_explicit_layer_types and layer_idx < 128) {
@@ -365,14 +402,36 @@ pub const ModelConfig = struct {
         return self.longCtxGated();
     }
 
-    /// Dense (bf16) KV-cache bytes ONE token occupies across the whole model: every layer
-    /// caches, K and V are both head_dim wide. Every memory estimate that sizes a KV cache
-    /// reads this one helper so the auto-context sizer and the prefill admission guard
-    /// cannot disagree.
+    pub const ring_slack = 2048;
+
+    pub fn slidingRingKeep(self: *const ModelConfig) usize {
+        return @as(usize, self.sliding_window) + ring_slack;
+    }
+
+    /// Charge only real K/V producers, using the global layers' own geometry.
+    fn denseRowBytes(self: *const ModelConfig, global: bool) u64 {
+        var total: u64 = 0;
+        for (0..self.num_hidden_layers) |i| {
+            const li: u32 = @intCast(i);
+            if (self.isGlobalLayer(li) != global or self.getKVSourceLayer(li) != null) continue;
+            total += 4 * @as(u64, self.layerKVHeads(li)) * self.layerHeadDim(li);
+        }
+        return total;
+    }
+
+    /// Dense bytes which grow with absolute context. Preserve the historical
+    /// uniform-layer estimate exactly for models without the bounded cache.
     pub fn kvBytesPerToken(self: *const ModelConfig) u64 {
+        if (self.sliding_ring) return self.denseRowBytes(true);
         const widths: u64 = 2 * @as(u64, self.head_dim);
         const heads: u64 = @as(u64, self.num_key_value_heads);
         return @as(u64, self.num_hidden_layers) * heads * widths * 2;
+    }
+
+    /// Per-slot dense bytes independent of context, including space for the next chunk.
+    pub fn kvFixedBytes(self: *const ModelConfig, chunk: u64) u64 {
+        if (!self.sliding_ring) return 0;
+        return self.denseRowBytes(false) *| (self.slidingRingKeep() +| chunk +| self.sliding_ring_sink_rows);
     }
 
     /// Activation dtype: f16 for a Prism Hadamard pack (its own contract: f16
@@ -1613,7 +1672,7 @@ pub fn narrowsLoadedF32Norm(key: []const u8, ndim: usize, dtype: mlx.mlx_dtype) 
         (std.mem.endsWith(u8, key, "layernorm.weight") or std.mem.endsWith(u8, key, "language_model.norm.weight"));
 }
 
-/// Kill switch for the 1-D arm (`MLX_SERVE_F16_NARROW_1D=0`). A load-time
+/// Kill switch for the 1-D arm (`LESTO_F16_NARROW_1D=0`). A load-time
 /// dtype normalization is invisible once the model is up, so a one-boot A/B
 /// switch is the only way to attribute a future f16-checkpoint regression to
 /// it. The side-tensor arm predates this and is not switchable.
@@ -1631,7 +1690,7 @@ test "f16 1-D tables narrow to bf16 on Metal only" {
 fn narrow1dEnabled() bool {
     if (narrow_1d_env) |v| return v;
     const on = blk: {
-        const raw = std.c.getenv("MLX_SERVE_F16_NARROW_1D") orelse
+        const raw = std.c.getenv("LESTO_F16_NARROW_1D") orelse
             break :blk narrow1dDefault(builtin.os.tag.isDarwin());
         break :blk !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0");
     };
@@ -1646,7 +1705,7 @@ var narrowed_1d: usize = 0;
 
 pub fn reportF16Narrowing() void {
     if (narrowed_1d == 0) return;
-    log.info("[dtype] narrowed {d} 1-D f16 tables to bf16 (MLX_SERVE_F16_NARROW_1D=0 disables)\n", .{narrowed_1d});
+    log.info("[dtype] narrowed {d} 1-D f16 tables to bf16 (LESTO_F16_NARROW_1D=0 disables)\n", .{narrowed_1d});
     narrowed_1d = 0;
 }
 
@@ -1907,7 +1966,7 @@ test "loadWeights reads an affine weight packed as uint8 (a vendor export) as ML
 }
 
 test "loadWeights on a weightless dir (incomplete download) errors clearly, not empty map" {
-    // Reproduces the live misdiagnosis: an interrupted `hf download`/`mlx-serve
+    // Reproduces the live misdiagnosis: an interrupted `hf download`/`lesto
     // pull` lands config + tokenizer but never finalizes the *.safetensors
     // weight shards. Before the guard, loadWeights returned an empty map and
     // the caller crashed with a misleading "MISSING WEIGHT:
@@ -3105,4 +3164,73 @@ test "Weights.dropPrefix drops one block's tensors and nothing that merely start
     try std.testing.expect(w.get("blocks.10.attn.q.weight") != null and w.get("blocks.2.attn.q.weight") != null and w.get("norm.weight") != null);
     w.dropPrefix("absent.");
     try std.testing.expectEqual(@as(u32, 3), w.count());
+}
+
+test "ModelConfig.defaultPrefillChunk: Gemma 4 sliding MoE defaults to 2048, every other config keeps its old default" {
+    const gemma_moe = ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .head_dim = 256,
+        .has_sliding_window = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .num_experts = 128,
+        .num_experts_per_tok = 8,
+    };
+    try testing.expect(gemma_moe.isGemma4SlidingMoe());
+    try testing.expectEqual(@as(u32, 2048), gemma_moe.defaultPrefillChunk());
+
+    // Explicit layer_types with mixed sliding + full attention matches too.
+    var explicit_types = gemma_moe;
+    explicit_types.has_explicit_layer_types = true;
+    explicit_types.layer_is_global[5] = true;
+    try testing.expect(explicit_types.isGemma4SlidingMoe());
+    try testing.expectEqual(@as(u32, 2048), explicit_types.defaultPrefillChunk());
+
+    // Dense Gemma 4 keeps 8192.
+    var dense_gemma = gemma_moe;
+    dense_gemma.num_experts = 0;
+    dense_gemma.num_experts_per_tok = 0;
+    try testing.expect(!dense_gemma.isGemma4SlidingMoe());
+    try testing.expectEqual(@as(u32, 8192), dense_gemma.defaultPrefillChunk());
+
+    // MoE without sliding layers keeps 8192 (however sliding is absent).
+    var no_sliding_flag = gemma_moe;
+    no_sliding_flag.has_sliding_window = false;
+    try testing.expect(!no_sliding_flag.isGemma4SlidingMoe());
+    try testing.expectEqual(@as(u32, 8192), no_sliding_flag.defaultPrefillChunk());
+
+    var zero_window = gemma_moe;
+    zero_window.sliding_window = 0;
+    try testing.expect(!zero_window.isGemma4SlidingMoe());
+    try testing.expectEqual(@as(u32, 8192), zero_window.defaultPrefillChunk());
+
+    var all_global_pattern = gemma_moe;
+    all_global_pattern.sliding_window_pattern = 1;
+    try testing.expect(!all_global_pattern.isGemma4SlidingMoe());
+    try testing.expectEqual(@as(u32, 8192), all_global_pattern.defaultPrefillChunk());
+
+    var all_global_explicit = gemma_moe;
+    all_global_explicit.has_explicit_layer_types = true;
+    for (0..30) |i| all_global_explicit.layer_is_global[i] = true;
+    try testing.expect(!all_global_explicit.isGemma4SlidingMoe());
+    try testing.expectEqual(@as(u32, 8192), all_global_explicit.defaultPrefillChunk());
+
+    // Head width 128 keeps 8192 even on a Gemma 4 sliding MoE shape.
+    var hd128 = gemma_moe;
+    hd128.head_dim = 128;
+    try testing.expect(!hd128.isGemma4SlidingMoe());
+    try testing.expectEqual(@as(u32, 8192), hd128.defaultPrefillChunk());
+
+    // Non-Gemma-4 model_type keeps 8192.
+    var other_family = gemma_moe;
+    other_family.model_type = "other";
+    try testing.expect(!other_family.isGemma4SlidingMoe());
+    try testing.expectEqual(@as(u32, 8192), other_family.defaultPrefillChunk());
+
+    // Score-less arch (head_dim 0) keeps WIDE_PREFILL_CHUNK (16384).
+    var scoreless = gemma_moe;
+    scoreless.head_dim = 0;
+    try testing.expect(!scoreless.isGemma4SlidingMoe());
+    try testing.expectEqual(@as(u32, 16384), scoreless.defaultPrefillChunk());
 }

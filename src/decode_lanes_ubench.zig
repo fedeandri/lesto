@@ -1,4 +1,4 @@
-//! Env-gated microbench of MLX_SERVE_DECODE_LANES on the projection shapes one-row decode really serves: the joined
+//! Env-gated microbench of LESTO_DECODE_LANES on the projection shapes one-row decode really serves: the joined
 //! Q|K|V, global Q|K and shared gate|up matmuls, plus O and down, each called through the served entry point
 //! `qmatmulBits` with the switch off (MLX's one-row qmv or qmv_fast) and on (the verify lanes' split-K kernel), and the
 //! joined shapes also as their separate parts. The earlier lab bench timed only the separate parts, which decode does

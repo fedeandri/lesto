@@ -17,7 +17,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/zig-out/bin/lesto"
 [ -x "$BIN" ] || { echo "FAIL: build first (zig build -Doptimize=ReleaseFast)"; exit 1; }
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/mlxserve-roots.XXXXXX")"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/lesto-roots.XXXXXX")"
 SRV=""
 trap 'rm -rf "$TMP"; [ -n "$SRV" ] && kill "$SRV" 2>/dev/null' EXIT
 

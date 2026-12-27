@@ -173,7 +173,7 @@ fn dispatch(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_ar
 /// Head dim 256 with int8 Q and K (SageAttention): Q per 64-row tile, K per
 /// 32-key block after removing each KV head's mean key (a constant offset on
 /// every key moves each score row by a constant, which softmax ignores).
-/// P and V stay in the activation dtype. Opt-in and lossy (`MLX_SERVE_INT8_QK`).
+/// P and V stay in the activation dtype. Opt-in and lossy (`LESTO_INT8_QK`).
 const SOURCE_256Q8 =
     \\  threadgroup float xchg[WM * 2 * 16 * 32];
     \\  omlx_nax::attention_nax_bdv_qt<
@@ -209,7 +209,7 @@ pub fn int8QkOn(cli: bool, raw: ?[*:0]const u8) bool {
 }
 
 fn int8QkEnabled() bool {
-    if (int8_qk_env == null) int8_qk_env = int8QkOn(int8_qk_cli, std.c.getenv("MLX_SERVE_INT8_QK"));
+    if (int8_qk_env == null) int8_qk_env = int8QkOn(int8_qk_cli, std.c.getenv("LESTO_INT8_QK"));
     return int8_qk_env.?;
 }
 
@@ -236,7 +236,7 @@ pub fn attention256Int8(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v
     @import("log.zig").debug("[attn] int8 QK call qL={d} kL={d}\n", .{ mlx.getShape(q)[2], mlx.getShape(k)[2] });
     if (!engaged_256q8) {
         engaged_256q8 = true;
-        @import("log.zig").info("[attn] int8 QK hd-256 prefill attention engaged (MLX_SERVE_INT8_QK; lossy)\n", .{});
+        @import("log.zig").info("[attn] int8 QK hd-256 prefill attention engaged (LESTO_INT8_QK; lossy)\n", .{});
     }
     return out;
 }
@@ -500,7 +500,7 @@ test "nax attention 256 int8 QK: causal prefill tracks fp32 attention, tails and
     }
 }
 
-test "nax attention 256 int8 QK: off unless MLX_SERVE_INT8_QK is set and not 0; verify widths decline" {
+test "nax attention 256 int8 QK: off unless LESTO_INT8_QK is set and not 0; verify widths decline" {
     try testing.expect(!int8QkEnabledFrom(null));
     try testing.expect(!int8QkEnabledFrom("0"));
     try testing.expect(!int8QkEnabledFrom(""));

@@ -1,5 +1,5 @@
 #!/bin/bash
-# bench.sh — the performance bench. llmprobe measures; this drives mlx-serve.
+# bench.sh — the performance bench. llmprobe measures; this drives lesto.
 #
 # One `llmprobe --bench-only` run per model gives the decode/prefill/TTFT
 # medians AND the context ladder. The numbers go into a results file by hand,
@@ -10,7 +10,7 @@
 #   ./tests/bench.sh --url 127.0.0.1:1234 -m <id>   # a server someone else started
 #   ./tests/bench.sh --full                         # median of 3 per rung, to 64k
 #
-# Each cell is mlx-serve at its FASTEST: a DFlash drafter is named where one
+# Each cell is lesto at its FASTEST: a DFlash drafter is named where one
 # ships separately, PLD is on by default. The mode that actually engaged is
 # printed beside the number, from the server's own log - a mode that silently
 # stops engaging shows up as a bare cell.
@@ -19,7 +19,7 @@
 # llama-server, whatever), then point --url at it. Same protocol, same probe,
 # one less thing in this script to keep in sync.
 #
-# Requirements: node (npx), curl, mlx-serve built ReleaseFast (Debug is 2-4x
+# Requirements: node (npx), curl, lesto built ReleaseFast (Debug is 2-4x
 # slower = a fake regression).
 set -u
 
@@ -69,9 +69,9 @@ TARGETS=(
 )
 
 # Only ever called on the path that STARTED a server: --url may be pointed at
-# a local mlx-serve someone else is using, and a bench must not kill it.
+# a local lesto someone else is using, and a bench must not kill it.
 stop_server() {
-    pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+    pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
     for _ in $(seq 1 30); do
         lsof -ti tcp:"$PORT" >/dev/null 2>&1 || return 0
         sleep 1
@@ -106,7 +106,7 @@ if [[ -n "$URL" ]]; then
     probe "$(echo "$URL_MODEL" | tr '/ ' '__')" "$URL" "$URL_MODEL"
 else
     [[ -x "$BINARY" ]] || { echo "no $BINARY — build ReleaseFast first" >&2; exit 1; }
-    echo "=== bench: mlx-serve, tag=$TAG, reports → $OUT ==="
+    echo "=== bench: lesto, tag=$TAG, reports → $OUT ==="
     trap 'stop_server' EXIT
     stop_server
     for row in "${TARGETS[@]}"; do

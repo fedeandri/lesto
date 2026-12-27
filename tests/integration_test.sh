@@ -1,5 +1,5 @@
 #!/bin/bash
-# Integration tests for mlx-serve API endpoints.
+# Integration tests for lesto API endpoints.
 # Usage: ./tests/integration_test.sh [model_dir] [port]
 #
 # Requires a model to be available. Defaults to gemma-4-e4b-it-8bit.
@@ -8,7 +8,7 @@
 set -euo pipefail
 
 source "$(dirname "$0")/_lib_models.sh"
-MODEL_DIR="${1:-${MLX_SERVE_TEST_MODEL:-$(find_model mlx-community/gemma-4-e4b-it-8bit)}}"
+MODEL_DIR="${1:-${LESTO_TEST_MODEL:-$(find_model mlx-community/gemma-4-e4b-it-8bit)}}"
 PORT="${2:-8095}"
 BASE="http://localhost:$PORT"
 BINARY="./zig-out/bin/lesto"
@@ -106,7 +106,7 @@ fi
 
 # ── Start server ──
 echo -e "${YELLOW}Starting server on port $PORT...${NC}"
-"$BINARY" --model "$MODEL_DIR" --serve --port "$PORT" --log-level warn --ctx-size 4096 ${MLX_SERVE_TEST_EXTRA_ARGS:-} &
+"$BINARY" --model "$MODEL_DIR" --serve --port "$PORT" --log-level warn --ctx-size 4096 ${LESTO_TEST_EXTRA_ARGS:-} &
 SERVER_PID=$!
 
 # Wait for health (a cold start can take ~45 s)

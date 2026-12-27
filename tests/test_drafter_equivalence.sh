@@ -7,8 +7,8 @@
 # a Gemma 4 checkpoint paired with the matching assistant drafter.
 #
 # Default pair (Apple Silicon, ~3.3 GB peak RSS):
-#   target  = ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit
-#   drafter = ~/.mlx-serve/models/mlx-community/gemma-4-E4B-it-assistant-bf16
+#   target  = ~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit
+#   drafter = ~/.lesto/models/mlx-community/gemma-4-E4B-it-assistant-bf16
 #
 # Override with env vars:
 #   DRAFTER_TEST_TARGET=/path/to/gemma-4-target
@@ -28,14 +28,14 @@ GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 
-TARGET="${DRAFTER_TEST_TARGET:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}"
-DRAFTER="${DRAFTER_TEST_DRAFTER:-$HOME/.mlx-serve/models/mlx-community/gemma-4-E4B-it-assistant-bf16}"
+TARGET="${DRAFTER_TEST_TARGET:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit}"
+DRAFTER="${DRAFTER_TEST_DRAFTER:-$HOME/.lesto/models/mlx-community/gemma-4-E4B-it-assistant-bf16}"
 
 if [ ! -d "$TARGET" ]; then
     echo -e "${YELLOW}SKIP${NC} test_drafter_equivalence: target directory not found ($TARGET)."
     echo
     echo "  Set DRAFTER_TEST_TARGET to a Gemma 4 checkpoint, or download"
-    echo "  ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit."
+    echo "  ~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit."
     exit 0
 fi
 
@@ -43,7 +43,7 @@ if [ ! -d "$DRAFTER" ]; then
     echo -e "${YELLOW}SKIP${NC} test_drafter_equivalence: drafter directory not found ($DRAFTER)."
     echo
     echo "  Set DRAFTER_TEST_DRAFTER to a gemma4_assistant drafter checkpoint, or"
-    echo "  download ~/.mlx-serve/models/mlx-community/gemma-4-E4B-it-assistant-bf16."
+    echo "  download ~/.lesto/models/mlx-community/gemma-4-E4B-it-assistant-bf16."
     exit 0
 fi
 
@@ -61,7 +61,7 @@ if [ "$DRAFTER_TYPE" != "gemma4_assistant" ]; then
     exit 1
 fi
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found or not executable. Build first with 'zig build -Doptimize=ReleaseFast'."
     exit 1
@@ -84,7 +84,7 @@ EOF
 JSON_PAYLOAD=$(python3 -c "
 import json, sys
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': '''$PROMPT'''}],
     'max_tokens': 96,
     'temperature': 0.0,
@@ -99,7 +99,7 @@ run_request() {
     echo "  starting server ($label)..." >&2
     local logfile
     logfile=$(mktemp)
-    "$BINARY" --model "$TARGET" --serve --port "$PORT" "${extra_args[@]}" ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$logfile" 2>&1 &
+    "$BINARY" --model "$TARGET" --serve --port "$PORT" "${extra_args[@]}" ${LESTO_TEST_EXTRA_ARGS:-} > "$logfile" 2>&1 &
     local pid=$!
     local up=0
     for i in $(seq 1 60); do
@@ -138,7 +138,7 @@ echo "  prompt:  <echo-heavy code rename>"
 echo
 
 # Pre-emptively kill any stale server on the test port.
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 
 OUT_NODRAFTER=$(run_request "without --drafter") || exit 1

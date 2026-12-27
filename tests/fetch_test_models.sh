@@ -2,7 +2,7 @@
 # fetch_test_models.sh — download the checkpoints the release tests use that
 # this Mac can load and does not already have on any model root.
 #
-#   ./tests/fetch_test_models.sh                        # into ~/.mlx-serve/models
+#   ./tests/fetch_test_models.sh                        # into ~/.lesto/models
 #   ./tests/fetch_test_models.sh --dest /Volumes/X/Models
 #   ./tests/fetch_test_models.sh --dry-run              # list, download nothing
 #
@@ -13,7 +13,7 @@ set -u
 cd "$(dirname "$0")/.."
 source tests/_lib_models.sh
 
-DEST="$HOME/.mlx-serve/models"
+DEST="$HOME/.lesto/models"
 DRY=0
 while [[ $# -gt 0 ]]; do
     case "$1" in

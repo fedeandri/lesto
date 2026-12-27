@@ -831,9 +831,9 @@ fn templatePreservesMidSystem(
     extra_json: []const u8,
     empty_content: EmptyContent,
 ) !bool {
-    const before = "mlxserve_before_note_7c91";
-    const note = "mlxserve_system_note_a83d";
-    const after = "mlxserve_after_note_b462";
+    const before = "lesto_before_note_7c91";
+    const note = "lesto_system_note_a83d";
+    const after = "lesto_after_note_b462";
     const calls = [_]ToolCall{.{ .id = "probe_call", .name = "probe", .arguments = "{}" }};
     const Role = enum { user, assistant, tool, tail };
     var checked: u16 = 0;
@@ -935,7 +935,7 @@ fn templateReferencesToolRole(tpl: []const u8) bool {
 /// and keep it native when its content survives.
 fn templateRendersToolTurn(allocator: std.mem.Allocator, tpl: []const u8) !bool {
     if (std.mem.indexOf(u8, tpl, "tool_calls") == null) return false;
-    const marker = "__mlx_serve_tool_turn_probe__";
+    const marker = "__lesto_tool_turn_probe__";
     const tpl_z = try allocator.dupeSentinel(u8, tpl, 0);
     defer allocator.free(tpl_z);
     var len: usize = 0;
@@ -8799,7 +8799,7 @@ test "parseToolCalls: empty body + attribute-args + explicit </tool_call> close"
     const allocator = testing.allocator;
     const text =
         \\<tool_calls>
-        \\<tool_call name="cwd" arguments="{"path": "/Users/example/.mlx-serve/workspace"}"></tool_call>
+        \\<tool_call name="cwd" arguments="{"path": "/Users/example/.lesto/workspace"}"></tool_call>
         \\</tool_calls>
     ;
     const calls = (try parseToolCalls(allocator, text)) orelse return error.NoCalls;
@@ -8813,7 +8813,7 @@ test "parseToolCalls: empty body + attribute-args + explicit </tool_call> close"
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("cwd", calls[0].name);
     try testing.expect(std.mem.indexOf(u8, calls[0].arguments, "\"path\"") != null);
-    try testing.expect(std.mem.indexOf(u8, calls[0].arguments, ".mlx-serve/workspace") != null);
+    try testing.expect(std.mem.indexOf(u8, calls[0].arguments, ".lesto/workspace") != null);
 }
 
 test "parseToolCalls: <tool_call>{JSON} truncated before </tool_call>" {
@@ -9018,7 +9018,7 @@ fn parseArgsObj(allocator: std.mem.Allocator, args: []const u8) !std.json.Parsed
 
 test "coerceToolArgsToSchema: Python-style False on a boolean param becomes JSON false" {
     // VERBATIM capture, 2026-07-09, via Claude Code on
-    // ~/.mlx-serve/logs/mlx-serve-11234.log:109471. The model emits the Hermes
+    // ~/.lesto/logs/lesto-11234.log:109471. The model emits the Hermes
     // XML parameter form with Python's `False`; parseHermesToolCall's
     // isJsonLiteral only knows lowercase, so it shipped the STRING "False" and
     // Claude Code rejected every Edit with
@@ -9449,7 +9449,7 @@ test "coerceToolArgsToSchema: a MANGLED array-typed param is tolerantly repaired
 // ── Misplaced required param (buried-`path` class) ──────────────────────────
 //
 // VERBATIM captured arguments, 2026-07-13 pi session (gemma-4-26B-A4B-it-qat-4bit,
-// ~/.mlx-serve/logs/mlx-serve-11234.log around the us_presidents run). The model
+// ~/.lesto/logs/lesto-11234.log around the us_presidents run). The model
 // put `path` INSIDE each edits[] item and emitted no top-level `path`, so pi
 // answered
 //     Validation failed for tool "edit":

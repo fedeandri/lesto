@@ -19,7 +19,7 @@ head -c 2048 /dev/zero > "$TMP/a/org/small/model.safetensors"
 touch "$TMP/b/gguf-dir/m.gguf"
 mkdir -p "$TMP/b/org/linked"
 ln -s "$TMP/a/org/small/model.safetensors" "$TMP/b/org/linked/model.safetensors"
-export MLX_SERVE_MODEL_ROOTS="$TMP/a:$TMP/b"
+export LESTO_MODEL_ROOTS="$TMP/a:$TMP/b"
 
 echo "── find_model ──"
 ok "first root wins for one candidate"   "$(find_model org/small)"               "$TMP/a/org/small"
@@ -53,11 +53,11 @@ ok "skips a present pack past the budget" "$(MAX_MODEL_GB=0 find_fitting_model o
 ok "first fitting candidate wins"         "$(MAX_MODEL_GB=1 find_fitting_model org/none org/big org/small)" "$TMP/b/org/big"
 MAX_MODEL_GB=0 find_fitting_model org/small >/dev/null; ok "nothing fits returns 1" "$?" "1"
 
-unset MLX_SERVE_MODEL_ROOTS
+unset LESTO_MODEL_ROOTS
 echo "── default roots ──"
-ok "~/.mlx-serve/models listed first when present" \
-    "$(HOME="$TMP/home" bash -c 'mkdir -p "$HOME/.mlx-serve/models"; source "'"$(dirname "$0")"'/_lib_models.sh"; model_roots | head -1')" \
-    "$TMP/home/.mlx-serve/models"
+ok "~/.lesto/models listed first when present" \
+    "$(HOME="$TMP/home" bash -c 'mkdir -p "$HOME/.lesto/models"; source "'"$(dirname "$0")"'/_lib_models.sh"; model_roots | head -1')" \
+    "$TMP/home/.lesto/models"
 
 echo ""
 TOTAL=$((PASS + FAIL))

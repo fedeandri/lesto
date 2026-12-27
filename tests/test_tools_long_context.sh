@@ -35,7 +35,7 @@ bad() { echo -e "  ${RED}FAIL${NC} $1"; shift; for l in "$@"; do echo "        $
 
 RUNGS="${LONGCTX_RUNGS:-16000,32000,64000}"
 LOG=$(mktemp /tmp/tools_longctx.XXXXXX)
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null; sleep 1
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null; sleep 1
 ./zig-out/bin/lesto --model "$MODEL" --serve --port "$PORT" --ctx-size 131072 \
     --log-level debug > "$LOG" 2>&1 &
 SERVER_PID=$!
@@ -64,7 +64,7 @@ prompt = (filler
           + "Now call the write_file tool exactly once to save the archive identifier "
             "to notes.txt. Put the identifier in the content argument.")
 print(json.dumps({
-    "model": "mlx-serve",
+    "model": "lesto",
     "messages": [{"role": "user", "content": prompt}],
     "tools": [{"type": "function", "function": {
         "name": "write_file", "description": "Write a file",

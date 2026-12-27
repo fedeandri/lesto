@@ -8,7 +8,7 @@
 //! one at a time. The state machines for tool-call detection, thinking
 //! blocks, SSE streaming, etc. live on the connection thread, unchanged.
 //!
-//! Per-slot state (KVCache, moe_seq_offset, ssm_entries, vision_embeddings)
+//! Per-slot state (KVCache and moe_seq_offset)
 //! lives on `Slot` itself; each slot's `ForwardCtx` points at those fields,
 //! and the `Generator` constructed for the slot stores the ctx so
 //! `xfm.forwardWith(&self.ctx, ...)` routes through slot-local state. The
@@ -32,6 +32,7 @@
 //! plus a cv broadcast.
 
 const std = @import("std");
+const dense_ne = @import("dense_ne.zig");
 const mlx = @import("mlx.zig");
 const transformer_mod = @import("transformer.zig");
 const tokenizer_mod = @import("tokenizer.zig");
@@ -54,6 +55,7 @@ const log = @import("log.zig");
 const io_util = @import("io_util.zig");
 const status = @import("status.zig");
 const sleep_inhibit = @import("sleep_inhibit.zig");
+const keep_resident = @import("keep_resident.zig");
 
 const Transformer = transformer_mod.Transformer;
 const KVCache = transformer_mod.KVCache;
@@ -82,7 +84,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 ///
 /// CPU-only state (parsed config, tokenizer, chat config) is loaded by main
 /// and passed in by reference. The mlx-allocating pieces (weights tensors,
-/// Transformer, vision encoder, drafter, JIT compile, warmup) all run on the
+/// Transformer, drafter, JIT compile, warmup) all run on the
 /// inference thread before `init()` returns.
 pub const LoadParams = struct {
     /// Registry that owns the entry to populate + provides snapshot/eviction
@@ -90,7 +92,7 @@ pub const LoadParams = struct {
     registry: *ModelRegistry,
     /// The (pre-registered) LoadedModel stub that will be promoted to
     /// `.ready` by the inference-thread load. Holds id/path on entry;
-    /// `loadModelOnInferenceThread` installs weights/transformer/vision/
+    /// `loadModelOnInferenceThread` installs weights/transformer/
     /// drafter/tokenizer/chat_config/config into this slot. Lifetime
     /// matches the registry.
     entry: *LoadedModel,
@@ -137,7 +139,7 @@ pub const LoadParams = struct {
     prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64 = null,
     /// SSD tier byte budget for the hot prefix cache (`--prefix-cache-disk`).
     /// 0 disables persistence. Attached per model at load for pure-attention
-    /// archs; entries live under `~/.mlx-serve/kv-cache/<fingerprint>`.
+    /// archs; entries live under `~/.lesto/kv-cache/<fingerprint>`.
     prefix_cache_disk_bytes: u64 = 0,
     /// Iteration 2 (perf-plan Phase 4 #3): per-LoadedModel LRU cache
     /// of chat-template render+tokenize results. 0 disables the cache
@@ -161,9 +163,7 @@ pub const LoadParams = struct {
 };
 
 /// Submit-time parameters. `prompt_ids` and `eos_token_ids` are duped into the
-/// slot so callers can free their copies immediately. `vision_embeddings`
-/// ownership transfers into the slot when non-null (the slot will free on
-/// deinit).
+/// slot so callers can free their copies immediately.
 pub const SubmitParams = struct {
     prompt_ids: []const u32,
     /// Full original prompt for PLD lookup. When null, defaults to
@@ -192,11 +192,6 @@ pub const SubmitParams = struct {
     /// instead of dequant + dense SDPA. No effect when the cache scheme
     /// isn't `.affine`. Default false → unchanged behavior.
     kv_attn_fused: bool = false,
-    /// Vision embeddings spliced at image-token positions during prefill.
-    /// Ownership transferred to the slot; freed on slot.deinit.
-    vision_embeddings: ?mlx.mlx_array = null,
-    /// Media items in the prompt, for the prefix-cache key. Borrowed; the slot copies it.
-    media: []const prefix_cache_mod.MediaSpan = &.{},
     /// Workload key for hot-cache eviction (`server.requestCacheKey`, 0 = anonymous).
     cache_key: u64 = 0,
     client: metrics_mod.Client = .other,
@@ -224,7 +219,7 @@ pub const SubmitParams = struct {
 /// arguments are the restored rows, their capacity, and whether the restore checked the
 /// entry out (the only restore whose rows the request will not allocate).
 /// {needed, available} of the same cold bill, for the sibling ledger.
-pub var prefill_admission_numbers: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool) [2]u64 = null;
+pub var prefill_admission_numbers: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig) [2]u64 = null;
 
 /// Bytes admitted requests were promised and have not allocated yet. A restored prefix shares
 /// the cached buffers until its first append, so live memory does not show a sibling's claim
@@ -258,11 +253,11 @@ pub fn promiseMaterialized(completion_tokens: usize) bool {
     return completion_tokens >= PROMISE_MATERIALIZED_TOKENS;
 }
 
-pub var prefill_admission_fits: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool, u64, u64, bool) bool = null;
+pub var prefill_admission_fits: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool) bool = null;
 
 /// The prefill width this request should run at, chosen against live post-eviction memory
 /// (`server.requestPrefillChunkNow`). Null keeps the model's load-time pin.
-pub var prefill_request_chunk: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool, u64, u64, bool) u32 = null;
+pub var prefill_request_chunk: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool) u32 = null;
 
 pub const PostEvictionWidth = struct {
     /// The width the prefill runs at. Always the re-ask.
@@ -316,7 +311,7 @@ pub var prefill_chunk_widen_ok: ?*const fn (
 ) bool = null;
 
 /// Logs the numbers the estimator compared on a refusal and returns them, {needed, available} bytes.
-pub var prefill_admission_refused_log: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool, u64, u64, bool) [2]u64 = null;
+pub var prefill_admission_refused_log: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool) [2]u64 = null;
 
 /// Invalidate the published hot-cache budget on unload/switch (`server.clearResolvedPrefixCacheMem`).
 pub var hot_cache_budget_invalidate: ?*const fn () void = null;
@@ -357,9 +352,6 @@ pub const Slot = struct {
     /// Absolute prompt-token count a prefill the client cancelled had forwarded into the KV
     /// (`Generator.InitOptions.cancelled_forwarded`); consumed by `commitCancelledPrefillSlot`.
     cancelled_forwarded: usize = 0,
-    vision_embeddings: ?mlx.mlx_array,
-    /// Media items in `full_prompt` (owned): the prefix-cache key of their rows.
-    media: []prefix_cache_mod.MediaSpan,
     cache_key: u64 = 0,
     client: metrics_mod.Client = .other,
     request_id: u64 = 0,
@@ -515,8 +507,6 @@ pub const Slot = struct {
         const full_prompt_src = params.full_prompt orelse params.prompt_ids;
         const full_prompt_owned = try allocator.dupe(u32, full_prompt_src);
         errdefer allocator.free(full_prompt_owned);
-        const media_owned = try allocator.dupe(prefix_cache_mod.MediaSpan, params.media);
-        errdefer allocator.free(media_owned);
         const eos_owned = try allocator.dupe(u32, params.eos_token_ids);
         errdefer allocator.free(eos_owned);
 
@@ -526,8 +516,6 @@ pub const Slot = struct {
             .model = params.model,
             .cache = cache,
             .moe_seq_offset = 0,
-            .vision_embeddings = params.vision_embeddings,
-            .media = media_owned,
             .cache_key = params.cache_key,
             .client = params.client,
             .request_id = metrics_mod.nextRequestId(),
@@ -542,9 +530,7 @@ pub const Slot = struct {
             .has_tools = params.has_tools,
             .enable_thinking = params.enable_thinking,
             .enable_pld = params.enable_pld,
-            // An external drafter that lacks M-RoPE positions: a vision request
-            // never takes a sidecar.
-            .enable_drafter = assistantSidecarEnabledForRequest(params.enable_drafter, params.vision_embeddings != null),
+            .enable_drafter = params.enable_drafter,
             .drafter = params.drafter,
             .dflash = params.dflash,
             .drafter_block_size = params.drafter_block_size,
@@ -590,7 +576,6 @@ pub const Slot = struct {
         slot.ctx = .{
             .cache = &slot.cache,
             .moe_seq_offset = &slot.moe_seq_offset,
-            .vision_embeddings = slot.vision_embeddings,
             .capture_hidden = null,
             .kv_attn_fused = params.kv_attn_fused,
         };
@@ -607,10 +592,8 @@ pub const Slot = struct {
             gen.deinit(self.allocator);
         }
         self.cache.deinit();
-        if (self.vision_embeddings) |ve| _ = mlx.mlx_array_free(ve);
         self.allocator.free(self.prompt_ids);
         self.allocator.free(self.full_prompt);
-        self.allocator.free(self.media);
         self.allocator.free(self.eos_token_ids);
         if (self.error_code) |code| self.allocator.free(code);
         if (self.generated_ids) |g| self.allocator.free(g);
@@ -870,7 +853,7 @@ pub const EmbedRequest = struct {
 /// inference thread drains the queue between ticks. The conn thread parses
 /// `config.json` / tokenizer / chat_config on its own thread (CPU only,
 /// no mlx ops) and hands the pre-parsed CPU state to the inference thread,
-/// which does the mlx-allocating work (weights + Transformer + vision +
+/// which does the mlx-allocating work (weights + Transformer +
 /// drafter + JIT + warmup) and installs everything on `entry`.
 ///
 /// Eviction: when set, `evict_entry` is unloaded on the inference thread
@@ -962,6 +945,9 @@ pub const Scheduler = struct {
     //    views on every model swap inside `pickNextTickWork`.
     registry: *ModelRegistry,
     current_model: ?*LoadedModel,
+    // Protected by registry.mutex, like entry.state. Several different
+    // checkpoints can be claimed before the inference thread runs any one.
+    dense_loads: usize = 0,
 
     // ── Borrowed views (non-owning). Cleared on shutdown via
     //    `clearCurrentModelViews`. Null only before load completes or after
@@ -1050,7 +1036,7 @@ pub const Scheduler = struct {
 
     max_concurrent: u32,
     /// Phase A7 test hook: when true, `runDecodeTick` forces the batched
-    /// kernel even at `active.len == 1`. Set via the `MLX_SERVE_FORCE_BATCHED`
+    /// kernel even at `active.len == 1`. Set via the `LESTO_FORCE_BATCHED`
     /// environment variable (`=1` to enable). Test-only — production uses
     /// the auto-gate that drops to `runSingleDecodeTick` for single-slot
     /// requests because that path is bit-identical to legacy and supports
@@ -1150,17 +1136,17 @@ pub const Scheduler = struct {
 
         const cap = if (max_concurrent == 0) 1 else max_concurrent;
         // Phase A7: force-batched test hook. The byte-equivalence test sets
-        // `MLX_SERVE_FORCE_BATCHED=1` to verify that the batched-kernel
+        // `LESTO_FORCE_BATCHED=1` to verify that the batched-kernel
         // output matches the single-slot path token-for-token at temp=0,
         // single client. Uses libc getenv to stay allocator-free.
         const force_batched = blk: {
-            const raw = std.c.getenv("MLX_SERVE_FORCE_BATCHED");
+            const raw = std.c.getenv("LESTO_FORCE_BATCHED");
             if (raw == null) break :blk false;
             const slice = std.mem.sliceTo(raw.?, 0);
             break :blk std.mem.eql(u8, slice, "1");
         };
         if (force_batched) {
-            log.info("[scheduler] force_batched=on (MLX_SERVE_FORCE_BATCHED=1) - single-slot ticks will route through batched kernel\n", .{});
+            log.info("[scheduler] force_batched=on (LESTO_FORCE_BATCHED=1) - single-slot ticks will route through batched kernel\n", .{});
         }
         // Each switch resolved once, here, before the inference thread reads it.
         {
@@ -1244,6 +1230,7 @@ pub const Scheduler = struct {
     }
 
     pub fn deinit(self: *Scheduler) void {
+        if (dense_ne.enabled) dense_ne.server_stop.store(true, .release);
         self.shutdown.store(true, .release);
         // Wake inference thread if it's waiting on queue_cond.
         self.queue_mu.lockUncancelable(self.io);
@@ -1282,6 +1269,7 @@ pub const Scheduler = struct {
         // server is shutting down. They roll back their entry state and
         // free pre-loaded CPU resources.
         for (self.load_queue.items) |req| {
+            self.rollbackQueuedLoad(req);
             req.done_mu.lockUncancelable(self.io);
             req.error_name = self.allocator.dupe(u8, "Shutdown") catch null;
             req.done = true;
@@ -1308,6 +1296,8 @@ pub const Scheduler = struct {
         // `Scheduler.deinit` directly. Walk EVERY .ready entry in the
         // registry (multi-model: more than just `current_model`).
         {
+            const guarded = keep_resident.lockForUnload();
+            defer if (guarded) keep_resident.unlockAfterUnload(true);
             self.registry.mutex.lockUncancelable(self.io);
             defer self.registry.mutex.unlock(self.io);
             var it = self.registry.entries.valueIterator();
@@ -1472,7 +1462,41 @@ pub const Scheduler = struct {
         for (self.decoding.items) |slot| slot.cancel();
     }
 
-    /// Plan 05 Phase D: resolve `id_or_empty` ("" / "lesto" / "mlx-serve" → default)
+    pub fn denseLoading(self: *Scheduler) bool {
+        self.registry.mutex.lockUncancelable(self.io);
+        defer self.registry.mutex.unlock(self.io);
+        return self.dense_loads != 0;
+    }
+
+    // Use the parsed config, not entry.config (which can still be null
+    // or from a previous load). Selection is independent of the breaker.
+    pub fn beginLoadLocked(self: *Scheduler, entry: *LoadedModel, cfg: *const ModelConfig) void {
+        const claimed = self.registry.tryBeginLoadLocked(entry);
+        std.debug.assert(claimed);
+        if (dense_ne.selected(cfg)) self.dense_loads += 1;
+    }
+
+    pub fn endLoadLocked(self: *Scheduler, entry: *LoadedModel, cfg: *const ModelConfig, result: union(enum) {
+        ready: u64,
+        failed: []const u8,
+        unloaded,
+    }) void {
+        if (dense_ne.selected(cfg)) self.dense_loads -= 1;
+        switch (result) {
+            .ready => |bytes| self.registry.markReadyLocked(entry, bytes),
+            .failed => |name| self.registry.markErrorLocked(entry, name),
+            .unloaded => self.registry.markUnloadedLocked(entry),
+        }
+    }
+
+    fn rollbackQueuedLoad(self: *Scheduler, req: *LoadRequest) void {
+        self.registry.mutex.lockUncancelable(self.io);
+        defer self.registry.mutex.unlock(self.io);
+        for (req.evict_entries) |victim| self.registry.unmarkEvictingLocked(victim);
+        self.endLoadLocked(req.entry, req.config, .unloaded);
+    }
+
+    /// Plan 05 Phase D: resolve `id_or_empty` ("" / "lesto" → default)
     /// to a refcounted, ready `*LoadedModel`. Cold-loads on demand: if the
     /// entry is `.unloaded`, parses CPU state, picks an LRU victim if
     /// over caps, and posts a `LoadRequest` to the inference thread,
@@ -1514,7 +1538,7 @@ pub const Scheduler = struct {
         defer settings.deinit(self.allocator);
         const cpu_state = preloadCpuState(self.allocator, self.io, entry.path) catch |err| {
             self.registry.mutex.lockUncancelable(self.io);
-            self.registry.markErrorLocked(entry, @errorName(err));
+            if (entry.state == .unloaded) self.registry.markErrorLocked(entry, @errorName(err));
             self.registry.mutex.unlock(self.io);
             return error.LoadFailed;
         };
@@ -1549,14 +1573,13 @@ pub const Scheduler = struct {
         // ── Stage 1 (registry mutex): claim .loading, plan eviction.
         {
             self.registry.mutex.lockUncancelable(self.io);
-            errdefer self.registry.mutex.unlock(self.io); // bail on early returns
+            defer self.registry.mutex.unlock(self.io);
 
             // Wait out any concurrent .loading / .evicting state.
             wait_loop: while (true) {
                 switch (entry.state) {
                     .ready => {
                         _ = entry.refcount.fetchAdd(1, .acq_rel);
-                        self.registry.mutex.unlock(self.io);
                         return entry;
                     },
                     .loading, .evicting => {
@@ -1565,7 +1588,6 @@ pub const Scheduler = struct {
                     },
                     .error_state => {
                         const load_err = ModelRegistry.loadErrorFromName(entry.error_name);
-                        self.registry.mutex.unlock(self.io);
                         return load_err;
                     },
                     .unloaded => break :wait_loop,
@@ -1573,7 +1595,7 @@ pub const Scheduler = struct {
             }
 
             // Claim the slot.
-            std.debug.assert(self.registry.tryBeginLoadLocked(entry));
+            self.beginLoadLocked(entry, owned.config);
             // From the claim: while victims unload or the queue waits, not the last load's numbers.
             entry.load_progress.start(io_util.nowMsMonotonic(self.io));
             _ = entry.refcount.fetchAdd(1, .acq_rel);
@@ -1616,14 +1638,12 @@ pub const Scheduler = struct {
                     self.registry.max_resident_models,
                     @as(f64, @floatFromInt(self.registry.max_resident_mem)) / gb,
                 });
-                self.registry.markUnloadedLocked(entry); // releases the reservation
-                self.registry.mutex.unlock(self.io);
+                self.endLoadLocked(entry, owned.config, .unloaded); // releases the reservation
                 return error.NotEnoughMemory;
             };
             n_victims = n;
             // Drain readers on each victim before the inference thread frees it.
             for (victims_buf[0..n_victims]) |v| self.registry.waitForRefcountZeroLocked(v);
-            self.registry.mutex.unlock(self.io);
         }
 
         // ── Stage 2: build + post LoadRequest, wait for completion.
@@ -1655,6 +1675,7 @@ pub const Scheduler = struct {
         };
 
         {
+            errdefer self.rollbackQueuedLoad(&req);
             self.queue_mu.lockUncancelable(self.io);
             defer self.queue_mu.unlock(self.io);
             if (self.shutdown.load(.acquire)) return error.Shutdown;
@@ -2038,7 +2059,7 @@ fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
     // A prefill hosting a nested admission holds memory but is in no list: it is company too.
     const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null);
     if (live == 0) sch.promise_ledger = .{};
-    const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, generate_mod.visionPrefillUnchunked(slot.vision_embeddings != null));
+    const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config);
     var active_now: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_now);
     const fits = admissionFits(bill[0], bill[1], sch.promise_ledger.outstanding(active_now), live);
@@ -2057,7 +2078,7 @@ fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
 }
 
 test "boundaryEligible: a small plain request is admitted only under a share, never nested, never beside an exclusive model" {
-    const base_cand: BoundaryCand = .{ .exclusive = false, .has_media = false, .prompt_logprobs = false, .generator_path = true, .module_state = false, .tail = 31 };
+    const base_cand: BoundaryCand = .{ .exclusive = false, .prompt_logprobs = false, .generator_path = true, .module_state = false, .tail = 31 };
     const base_ctx: BoundaryCtx = .{ .share = 0.5, .nested = false, .outer_exclusive = false, .decoding = 2, .max_concurrent = 8, .max_tail = BOUNDARY_MAX_TAIL };
     try testing.expect(boundaryEligible(base_cand, base_ctx));
 
@@ -2076,9 +2097,6 @@ test "boundaryEligible: a small plain request is admitted only under a share, ne
 
     var c = base_cand;
     c.exclusive = true;
-    try testing.expect(!boundaryEligible(c, base_ctx));
-    c = base_cand;
-    c.has_media = true;
     try testing.expect(!boundaryEligible(c, base_ctx));
     c = base_cand;
     c.prompt_logprobs = true;
@@ -2304,7 +2322,7 @@ const TEXT_GATE_MARGIN_CAP_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 
 /// The post-load residency bill the eviction gate reserves, in bytes.
 ///
-/// A text bill is weights only, so it takes 10% headroom for KV / vision /
+/// A text bill is weights only, so it takes 10% headroom for KV /
 /// drafter overhead, up to `TEXT_GATE_MARGIN_CAP_BYTES`: that overhead does not
 /// grow with the weights.
 pub fn gateEstimateBytes(bytes_on_disk: ?u64, num_hidden_layers: u32, hidden_size: u32) u64 {
@@ -2475,8 +2493,7 @@ test "modelDiskBytes bills only the shards the index names (issue #274)" {
 /// block a load.
 /// Set by `--skip-mem-preflight` (main.zig) to bypass the model-load memory
 /// pre-flight below. A module global, not a `LoadParams` field, so it applies
-/// uniformly to startup loads AND later hot-loads — matching the env var
-/// (`MLX_SERVE_SKIP_MEM_PREFLIGHT`) it replaced.
+/// uniformly to startup loads and later hot-loads.
 pub var skip_mem_preflight: bool = false;
 
 /// Which drafter directory a COLD load should use.
@@ -2726,6 +2743,12 @@ pub fn drafterResidentBytes(disk_bytes: u64, bits: u32) u64 {
 
 const PreflightVerdict = enum { fits, drop_drafter, refuse };
 
+// Dropping the checkpoint's DFlash sidecar changes captures and the
+// final prefill tail. This graph stays fixed even on a GPU-only reload.
+fn optionalInDirDrafter(cfg: *const ModelConfig, found: bool) bool {
+    return found and !dense_ne.selected(cfg);
+}
+
 /// The load preflight over the model AND its sidecar: a sidecar the checkpoint
 /// brought along (`drafter_optional`) is dropped before the model is refused.
 fn preflightVerdict(weights_bytes: u64, drafter_bytes: u64, avail_bytes: u64, drafter_optional: bool) PreflightVerdict {
@@ -2814,6 +2837,34 @@ test "a sidecar bills its loaded width, and only an in-dir one is dropped to fit
     try std.testing.expectEqual(PreflightVerdict.refuse, preflightVerdict(20 * GB, 3 * GB, 25 * GB, false));
     try std.testing.expectEqual(PreflightVerdict.refuse, preflightVerdict(20 * GB, 3 * GB, 20 * GB, true));
     try std.testing.expectEqual(PreflightVerdict.fits, preflightVerdict(20 * GB, 0, 25 * GB, true));
+}
+
+test "dense ne the in-directory drafter is still required on GPU-only reload" {
+    const saved = dense_ne.enabled;
+    defer dense_ne.enabled = saved;
+    dense_ne.enabled = true;
+    defer dense_ne.resetForTest();
+    const cfg = ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .hidden_size = 2816,
+        .quant_bits = 4,
+        .num_experts = 128,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 704,
+        .intermediate_size = 2112,
+        .global_head_dim = 512,
+        .num_global_key_value_heads = 2,
+        .vocab_size = 262144,
+    };
+    const gb: u64 = 1 << 30;
+    try testing.expect(!optionalInDirDrafter(&cfg, true));
+    dense_ne.startFailed("startup", dense_ne.now());
+    try testing.expect(dense_ne.disabled());
+    try testing.expectEqual(PreflightVerdict.refuse, preflightVerdict(20 * gb, 3 * gb, 25 * gb, optionalInDirDrafter(&cfg, true)));
+    try testing.expect(optionalInDirDrafter(&.{}, true));
+    dense_ne.enabled = false;
+    try testing.expect(optionalInDirDrafter(&cfg, true));
 }
 
 test "memInsufficientForLoad: headroom + unknown-query guards" {
@@ -2907,7 +2958,7 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             @as(f64, @floatFromInt(avail_bytes)) / gb,
         });
         if (drafter_bytes > 0) log.info("[preflight] drafter ~{d:.2} GB at {s}\n", .{ @as(f64, @floatFromInt(drafter_bytes)) / gb, sidecar });
-        switch (preflightVerdict(model_bytes, drafter_bytes, avail_bytes, in_dir_drafter != null)) {
+        switch (preflightVerdict(model_bytes, drafter_bytes, avail_bytes, optionalInDirDrafter(params.config, in_dir_drafter != null))) {
             .fits => {},
             .drop_drafter => {
                 log.warn("[dflash] sidecar at {s} skipped: model + drafter need ~{d:.1} GB free, {d:.1} GB available; the model loads without it\n", .{
@@ -2919,7 +2970,7 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 in_dir_drafter = null;
             },
             .refuse => {
-                log.err("Insufficient memory to load model: needs ~{d:.1} GB free ({d:.1} GB of weights{s} plus headroom for warmup buffers and a baseline KV cache) but only {d:.1} GB is available. Close other models/apps (or wait for a prior mlx-serve to fully exit) and retry; pass --skip-mem-preflight to override.\n", .{
+                log.err("Insufficient memory to load model: needs ~{d:.1} GB free ({d:.1} GB of weights{s} plus headroom for warmup buffers and a baseline KV cache) but only {d:.1} GB is available. Close other models/apps (or wait for a prior lesto to fully exit) and retry; pass --skip-mem-preflight to override.\n", .{
                     @as(f64, @floatFromInt(loadRequirementBytes(weights_bytes))) / gb,
                     @as(f64, @floatFromInt(weights_bytes)) / gb,
                     if (drafter_bytes > 0) " and drafter" else "",
@@ -2957,8 +3008,12 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Transformer — owns the bulk of the GPU memory.
     const xfm_ptr = try sch.allocator.create(Transformer);
     errdefer sch.allocator.destroy(xfm_ptr);
-    xfm_ptr.* = try Transformer.init(sch.io, sch.allocator, params.config.*, weights_ptr);
+    xfm_ptr.* = try Transformer.initWithPrefixCacheDisk(sch.io, sch.allocator, params.config.*, weights_ptr, params.prefix_cache_disk_bytes);
     errdefer xfm_ptr.deinit();
+    if (dense_ne.selected(params.config) and dense_ne.server_stop.load(.acquire)) return error.Cancelled;
+    // The slot and load/admission bills must see the kernel probe's result too.
+    params.config.sliding_ring = xfm_ptr.config.sliding_ring;
+    params.config.sliding_ring_sink_rows = xfm_ptr.config.sliding_ring_sink_rows;
 
     // Reserved-token suppression mask (never sample `<|fim_hole|>`-class
     // specials): derived per model from tokenizer + template + eos.
@@ -2999,7 +3054,7 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 
     // Phase 2 experiment: opt-in full-forward Metal fusion via
-    // MLX_SERVE_COMPILE_FORWARD=1. This wraps the entire forward pass in
+    // LESTO_COMPILE_FORWARD=1. This wraps the entire forward pass in
     // mlx_compile so the chunked-prefill loop dispatches a fused graph
     // instead of ~hundreds of separate ops per chunk. Gated because
     // (a) the compiled closure captures `xfm.cache` / `xfm.ssm_entries`
@@ -3009,8 +3064,8 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // per unique input shape, which thrashes if the prefill loop sees
     // many different chunk sizes. Tied to byte-equivalence pin in
     // tests/test_phase2_forward_equivalence.sh.
-    if (std.c.getenv("MLX_SERVE_COMPILE_FORWARD") != null) {
-        const raw = std.c.getenv("MLX_SERVE_COMPILE_FORWARD").?;
+    if (std.c.getenv("LESTO_COMPILE_FORWARD") != null) {
+        const raw = std.c.getenv("LESTO_COMPILE_FORWARD").?;
         const slice = std.mem.sliceTo(raw, 0);
         if (std.mem.eql(u8, slice, "1")) {
             xfm_ptr.compileForward();
@@ -3059,9 +3114,9 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     };
     const drafter_dir: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
     if (drafter_dir.len > 0 and dflash_mod.probeIsDflash(sch.io, sch.allocator, drafter_dir)) {
-        const env_off = if (std.c.getenv("MLX_SERVE_DFLASH")) |v| v[0] == '0' else false;
+        const env_off = if (std.c.getenv("LESTO_DFLASH")) |v| v[0] == '0' else false;
         if (env_off) {
-            log.info("[dflash] sidecar at {s} skipped (MLX_SERVE_DFLASH=0)\n", .{drafter_dir});
+            log.info("[dflash] sidecar at {s} skipped (LESTO_DFLASH=0)\n", .{drafter_dir});
         } else {
             const d = try sch.allocator.create(DflashModel);
             d.* = dflash_mod.loadDflash(sch.io, sch.allocator, mlx.gpuStream(), drafter_dir) catch |err| {
@@ -3166,28 +3221,28 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     params.config.dflash_bound = xfm_ptr.config.dflash_bound;
 
     // After the drafter binds: an exact-mode arch runs its row kernels only then.
-    // DIAGNOSTIC (MLX_SERVE_DECODE_FWD_UBENCH=N): time N decode-width forward
+    // DIAGNOSTIC (LESTO_DECODE_FWD_UBENCH=N): time N decode-width forward
     // passes back to back, with NO sampling, detokenization, stop-checking or
     // cache bookkeeping around them. The server reports `predicted_ms` around
     // the whole decode LOOP, so this is the only way to say how much of a
     // token is the model and how much is everything else. Resets the KV cache
     // afterwards so the probe cannot pollute real requests.
-    if (std.c.getenv("MLX_SERVE_DECODE_FWD_UBENCH")) |raw| {
+    if (std.c.getenv("LESTO_DECODE_FWD_UBENCH")) |raw| {
         const n = std.fmt.parseInt(usize, std.mem.sliceTo(raw, 0), 10) catch 0;
         if (n > 0) {
             const io_u = @import("io_util.zig");
             const tio = std.Io.Threaded.global_single_threaded.io();
             var ctx = xfm_ptr.defaultCtx();
-            // MLX_SERVE_DECODE_FWD_UBENCH_S=<rows>: verify-width forwards
+            // LESTO_DECODE_FWD_UBENCH_S=<rows>: verify-width forwards
             // (per-position state capture on, as spec verify runs them).
-            // MLX_SERVE_DECODE_FWD_UBENCH_KV=<tokens>: prefill that many
+            // LESTO_DECODE_FWD_UBENCH_KV=<tokens>: prefill that many
             // tokens first so the meter runs at a real context length.
             const rows: usize = blk: {
-                const r = std.c.getenv("MLX_SERVE_DECODE_FWD_UBENCH_S") orelse break :blk 1;
+                const r = std.c.getenv("LESTO_DECODE_FWD_UBENCH_S") orelse break :blk 1;
                 break :blk @max(1, std.fmt.parseInt(usize, std.mem.sliceTo(r, 0), 10) catch 1);
             };
             const kv_pre: usize = blk: {
-                const r = std.c.getenv("MLX_SERVE_DECODE_FWD_UBENCH_KV") orelse break :blk 0;
+                const r = std.c.getenv("LESTO_DECODE_FWD_UBENCH_KV") orelse break :blk 0;
                 break :blk std.fmt.parseInt(usize, std.mem.sliceTo(r, 0), 10) catch 0;
             };
             const tok_slice = try sch.allocator.alloc(i32, @min(rows, 4096));
@@ -3214,14 +3269,14 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             }
             // Rows past 16 are a prefill chunk unless `_KV` says a context stands behind them (verify widths up to 32).
             const prefill_rows = rows > 16 and kv_pre == 0;
-            // MLX_SERVE_DECODE_FWD_UBENCH_TREE=1 at 16 rows: verify a fixed draft
+            // LESTO_DECODE_FWD_UBENCH_TREE=1 at 16 rows: verify a fixed draft
             // tree (a 9-row trunk, siblings at depths 1-4, their children), as a round does.
             const tree_parents = [16]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 9, 10, 11 };
             var tree_depth: [16]i32 = undefined;
             for (tree_parents, 0..) |p, i| tree_depth[i] = if (p < 0) 0 else tree_depth[@intCast(p)] + 1;
             const spec_tree = generate_mod.Generator.specTreeFor(&tree_parents, &tree_depth, 8);
             defer spec_tree.deinit();
-            if (rows == 16 and std.c.getenv("MLX_SERVE_DECODE_FWD_UBENCH_TREE") != null) ctx.tree = &spec_tree;
+            if (rows == 16 and std.c.getenv("LESTO_DECODE_FWD_UBENCH_TREE") != null) ctx.tree = &spec_tree;
             // Prefill widths: every forward starts from an empty cache (else each
             // one attends over the previous ones' rows) and skips the lm_head,
             // which a real intermediate chunk never evaluates.
@@ -3236,10 +3291,10 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 _ = mlx.mlx_array_eval(lg);
                 _ = mlx.mlx_array_free(lg);
             }
-            // DIAGNOSTIC (MLX_SERVE_DECODE_GRAPH_DUMP=<path>): print the lazy
+            // DIAGNOSTIC (LESTO_DECODE_GRAPH_DUMP=<path>): print the lazy
             // graph of ONE forward (every primitive with its shape) before it
             // is evaluated, to map which ops a decode step dispatches.
-            if (std.c.getenv("MLX_SERVE_DECODE_GRAPH_DUMP")) |path| {
+            if (std.c.getenv("LESTO_DECODE_GRAPH_DUMP")) |path| {
                 const ti = mlx.mlx_array_new_data(tok, &tsh, 2, .int32);
                 defer _ = mlx.mlx_array_free(ti);
                 if (xfm_ptr.forwardWith(&ctx, ti)) |lg| {
@@ -3326,11 +3381,11 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             const ms_nolm = @as(f64, @floatFromInt(sw_nolm.read())) / 1.0e6 / @as(f64, @floatFromInt(@max(done_nolm, 1)));
             ctx.skip_lm_head = false;
             log.info("[fwd-ubench] without lm_head: {d:.3} ms/forward  => lm_head = {d:.3} ms\n", .{ ms_nolm, ms - ms_nolm });
-            // MLX_SERVE_DRAFT_UBENCH=<block>, with a drafter loaded): time the drafter's chained
+            // LESTO_DRAFT_UBENCH=<block>, with a drafter loaded): time the drafter's chained
             // draft steps at this context as `nextDrafter` runs them (each step's lazy argmax feeds the next, one eval a
             // block), from a zero target hidden. Reports ms a draft and which arms the drafter holds.
             if (drafter_ptr) |dp| draft_ub: {
-                const draw = std.c.getenv("MLX_SERVE_DRAFT_UBENCH") orelse break :draft_ub;
+                const draw = std.c.getenv("LESTO_DRAFT_UBENCH") orelse break :draft_ub;
                 const blk_n: usize = @max(1, std.fmt.parseInt(usize, std.mem.sliceTo(draw, 0), 10) catch 5);
                 var hid = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(hid);
@@ -3350,7 +3405,7 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                     var h_owner: ?mlx.mlx_array = null;
                     var ok = true;
                     for (0..blk_n) |_| {
-                        const out = drafter_mod.stepArr(dp, xfm_ptr, ctx.cache, prev, h_owner orelse hid, rope_off) catch {
+                        const out = drafter_mod.stepArr(dp, xfm_ptr, ctx.cache, prev, h_owner orelse hid, rope_off, .logits) catch {
                             ok = false;
                             break;
                         };
@@ -3382,7 +3437,7 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                     drafter_mod.drafterBf16ScalarsOn(),
                     ctx.cache.step,
                 });
-                if (std.c.getenv("MLX_SERVE_DRAFT_UBENCH_PARTS") != null) drafter_mod.draftPartsUbenchParts(dp) catch |err| log.warn("[draft-parts] failed: {s}\n", .{@errorName(err)});
+                if (std.c.getenv("LESTO_DRAFT_UBENCH_PARTS") != null) drafter_mod.draftPartsUbenchParts(dp) catch |err| log.warn("[draft-parts] failed: {s}\n", .{@errorName(err)});
             }
             xfm_ptr.diagProjBench(20);
             log.info("[fwd-ubench] done\n", .{});
@@ -3448,7 +3503,9 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     entry.chat_config = params.chat_config;
     // Per-model hot prefix cache (Plan 03 → Plan 05 move).
     const ram_prefix_cache = params.prefix_cache_ram_enabled;
-    const disk_prefix_cache = params.prefix_cache_disk_bytes > 0;
+    // DiskTier only stores zero-based full sequences and refuses ring writes.
+    // Do not import an unbounded allocation from an earlier full-cache run.
+    const disk_prefix_cache = params.prefix_cache_disk_bytes > 0 and !params.config.sliding_ring;
     if (params.prefix_cache_capacity > 0 and (ram_prefix_cache or disk_prefix_cache)) {
         // The weights are resident here, so the resolver's active-memory read
         // is honest; the raw launch budget never reaches initWithMem (a 40 GB
@@ -3469,30 +3526,10 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         entry.prefix_cache.?.ssd_idle_mem = ssd_idle_mem;
         // SSD tier (`--prefix-cache-disk`). Every failure mode is caught: persistence silently
         // stays off, the RAM cache is unaffected.
-        if (params.prefix_cache_disk_bytes > 0) attach: {
-            const fp = kv_disk_cache.modelFingerprintWithLayout(
-                sch.allocator,
-                sch.io,
-                entry.path,
-                params.config.cacheLayoutNamespace(),
-            ) catch |err| {
-                log.warn("[disk-cache] fingerprint failed: {s} - persistence off for this model\n", .{@errorName(err)});
-                break :attach;
-            };
-            defer sch.allocator.free(fp);
+        if (disk_prefix_cache) attach: {
             const base = kv_disk_cache.defaultBaseDir(sch.allocator) catch break :attach;
             defer sch.allocator.free(base);
-            entry.prefix_cache.?.disk = kv_disk_cache.DiskTier.init(
-                sch.allocator,
-                sch.io,
-                base,
-                fp,
-                params.prefix_cache_disk_bytes,
-                kv_disk_cache.DEFAULT_CHUNK_TOKENS,
-            ) catch |err| {
-                log.warn("[disk-cache] init failed: {s} - persistence off for this model\n", .{@errorName(err)});
-                break :attach;
-            };
+            entry.prefix_cache.?.disk = openPrefixDisk(sch, entry, base, params.prefix_cache_disk_bytes);
         }
         // SSD-first: arch + env switch + a live disk tier. Below the attach because the tier
         // is part of the answer.
@@ -3516,7 +3553,7 @@ fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const bytes_resident = committedTextBytes(model_bytes, params.config);
 
     sch.registry.mutex.lockUncancelable(sch.io);
-    sch.registry.markReadyLocked(entry, bytes_resident);
+    sch.endLoadLocked(entry, params.config, .{ .ready = bytes_resident });
     sch.registry.mutex.unlock(sch.io);
 
     // Set borrowed views for scheduler-internal code (and `current_model`
@@ -3587,6 +3624,69 @@ fn moveHotCacheViewOff(sch: *Scheduler, leaving: *LoadedModel) void {
         const hc = if (entry.prefix_cache) |*h| h else continue;
         sch.hot_prefix_cache = hc;
         if (std.mem.eql(u8, sch.registry.default_id, entry.id)) break;
+    }
+}
+
+fn openPrefixDisk(sch: *Scheduler, entry: *LoadedModel, base: []const u8, bytes: u64) ?kv_disk_cache.DiskTier {
+    const fp = kv_disk_cache.modelFingerprintWithLayout(
+        sch.allocator,
+        sch.io,
+        entry.path,
+        if (dense_ne.engineCache(entry.transformer.?.dense_service)) dense_ne.prefix_layout else entry.config.?.cacheLayoutNamespace(),
+    ) catch |err| {
+        log.warn("[disk-cache] fingerprint failed: {s} - persistence off for this model\n", .{@errorName(err)});
+        return null;
+    };
+    defer sch.allocator.free(fp);
+    return kv_disk_cache.DiskTier.init(sch.allocator, sch.io, base, fp, bytes, kv_disk_cache.DEFAULT_CHUNK_TOKENS) catch |err| {
+        log.warn("[disk-cache] init failed: {s} - persistence off for this model\n", .{@errorName(err)});
+        return null;
+    };
+}
+
+// Inference thread only. Replace the cache in place: the borrowed hot
+// view still names the same resident model, or stays on another model.
+// Live slots own their MLX references and keep their original namespace.
+fn retireDensePrefixes(raw: *anyopaque) void {
+    const sch: *Scheduler = @ptrCast(@alignCast(raw));
+    while (true) {
+        var retired: prefix_cache_mod.HotPrefixCache = undefined;
+        var owner: ?*LoadedModel = null;
+        var evicting = false;
+        {
+            sch.registry.mutex.lockUncancelable(sch.io);
+            defer sch.registry.mutex.unlock(sch.io);
+            var it = sch.registry.entries.valueIterator();
+            while (it.next()) |p| {
+                const entry = p.*;
+                if (entry.state != .ready and entry.state != .evicting) continue;
+                const xf = entry.transformer orelse continue;
+                const worker = xf.dense_service orelse continue;
+                if (!worker.ready.swap(false, .acq_rel)) continue;
+                xf.clearPromptCache();
+                const hc = if (entry.prefix_cache) |*h| h else continue;
+                retired = hc.*;
+                const clamped_prefix_mem = hc.max_kv_bytes;
+                hc.* = prefix_cache_mod.HotPrefixCache.initWithMem(hc.allocator, hc.max_entries, clamped_prefix_mem);
+                hc.ssd_idle_mem = retired.ssd_idle_mem;
+                owner = entry;
+                evicting = entry.state == .evicting;
+                break;
+            }
+        }
+        const entry = owner orelse break;
+        // Both the handoff and metrics publication can take registry.mutex.
+        if (evicting) moveHotCacheViewOff(sch, entry);
+        publishHotCacheResidency(sch);
+        const fresh = &entry.prefix_cache.?;
+        if (retired.disk) |*disk| {
+            // Open a separate index, never retarget the old pending writes.
+            const base = std.fs.path.dirname(disk.root).?;
+            fresh.disk = openPrefixDisk(sch, entry, base, disk.operator_cap);
+        }
+        // Drain the old writer before the new tier sweeps sibling roots.
+        retired.deinit();
+        if (fresh.disk != null) fresh.armDiskTier(entry.config.?);
     }
 }
 
@@ -3743,6 +3843,10 @@ pub fn idleEvictTickMs(window_ms: i64) i64 {
 fn inferenceLoop(ctx: ThreadCtx) void {
     const sch = ctx.scheduler;
     const params = ctx.params;
+    if (dense_ne.enabled) dense_ne.retirement = .{ .context = sch, .run = retireDensePrefixes };
+    defer if (dense_ne.enabled) {
+        dense_ne.retirement = null;
+    };
     // Covers shutdown and startup-load failure.
     defer sleep_inhibit.release();
 
@@ -3763,7 +3867,7 @@ fn inferenceLoop(ctx: ThreadCtx) void {
         sleep_inhibit.setActive(true);
         // `.loading` while it runs, so the startup responder's `/v1/load-progress` lists it.
         sch.registry.mutex.lockUncancelable(sch.io);
-        _ = sch.registry.tryBeginLoadLocked(params.entry);
+        sch.beginLoadLocked(params.entry, params.config);
         sch.registry.mutex.unlock(sch.io);
         if (doLoadOnInferenceThread(sch, params)) |_| {
             log.info("Model ready (loaded on inference thread).\n", .{});
@@ -3771,7 +3875,7 @@ fn inferenceLoop(ctx: ThreadCtx) void {
         } else |err| {
             recordLoadError(sch, @errorName(err));
             sch.registry.mutex.lockUncancelable(sch.io);
-            sch.registry.markErrorLocked(params.entry, @errorName(err));
+            sch.endLoadLocked(params.entry, params.config, .{ .failed = @errorName(err) });
             sch.registry.mutex.unlock(sch.io);
             signalStarted(sch);
             return;
@@ -3813,9 +3917,8 @@ fn inferenceLoop(ctx: ThreadCtx) void {
 fn drainSideQueues(sch: *Scheduler) bool {
     // 0a. Drain slots queued for cleanup. Conn threads hand finished
     //     slots here in `complete()` — we own the mlx stream binding,
-    //     so freeing per-slot KVCache + vision_embeddings + ssm_entries
-    //     is safe here even though those slots' arrays might trigger
-    //     real GPU memory release on refcount-zero.
+    //     so freeing the per-slot KVCache is safe even if dropping
+    //     the last reference releases GPU memory.
     var cleanup_batch: [16]*Slot = undefined;
     var cleanup_n: usize = 0;
     // 0b. Drain any pending embed work. These run synchronously on
@@ -3841,11 +3944,10 @@ fn drainSideQueues(sch: *Scheduler) bool {
         // into the cleanup queue, so it never went through finishSlot
         // and its committed KV (prompt + every emitted token) would die
         // right here with the slot. Commit it first — the same guards
-        // as a normal finish apply inside (pad-only / error / vision /
-        // empty all decline) — then flush what was committed to the
-        // SSD tier, since no finishSlot will. Normally-finished slots
-        // arrive here with `finished` already set (finishSlot committed
-        // them) and skip; errored slots decline via the error guard.
+        // as a normal finish apply inside (pad-only / error).
+        // Then flush to the SSD tier, since no finishSlot will.
+        // Normally finished slots skip this step: finishSlot already
+        // committed them. Errored slots decline via the error guard.
         // Runs on the inference thread — the sole mlx caller — which is
         // what makes the refcount-sharing snapshot legal here.
         if (s.cancelled.load(.acquire) and !s.finished and s.error_code == null) {
@@ -3899,7 +4001,8 @@ fn prefillAdmitted(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     prefill: while (true) {
         runPrefill(sch, slot) catch |err| {
             if (err == error.Cancelled) {
-                log.info("[scheduler] prefill aborted: client disconnected\n", .{});
+                const stopping = dense_ne.enabled and dense_ne.server_stop.load(.acquire);
+                log.info("[scheduler] prefill aborted: {s}\n", .{if (stopping) "server stopping" else "client disconnected"});
                 finishSlot(sch, slot, "cancelled");
                 return .finished;
             }
@@ -3964,7 +4067,7 @@ fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         }
         if (sch.shutdown.load(.acquire)) return .shutdown;
 
-        // If only vision/embed/cleanup/load work is pending, loop back to drain it.
+        // If only embed/cleanup/load work is pending, loop back to drain it.
         if (sch.pending.items.len == 0 and sch.decoding.items.len == 0) return if (ran) .ran else .idle;
 
         // Single-flight admission (the module-owned class): a model with
@@ -4177,7 +4280,9 @@ fn slotStateBytes(s: *const Slot) u64 {
 /// the global xfm.cache before every sub-batch, and wakes the conn thread.
 fn runEmbedRequest(sch: *Scheduler, req: *EmbedRequest) void {
     const xfm_ptr = req.model.transformer.?;
-    const results = generate_mod.computeEmbeddingsBatchWith(req.allocator, xfm_ptr, req.token_seqs) catch |err| {
+    keep_resident.request();
+    defer keep_resident.touch();
+    const results = generate_mod.computeEmbeddingsBatch(req.allocator, xfm_ptr, req.token_seqs) catch |err| {
         finishEmbedRequest(sch, req, @errorName(err));
         return;
     };
@@ -4216,8 +4321,18 @@ fn logWiredPolicy(r: mlx.WiredPolicyResult) void {
     }
 }
 
+// The sets are shared. Keep the original deadline if any model survived.
+fn unlockAfterUnload(sch: *Scheduler) void {
+    sch.registry.mutex.lockUncancelable(sch.io);
+    const empty = sch.registry.countLoadedLocked() == 0;
+    sch.registry.mutex.unlock(sch.io);
+    keep_resident.unlockAfterUnload(empty);
+}
+
 /// Free `victims` (each marked `.evicting`, nobody holding it) on this thread.
 fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
+    const guarded = victims.len != 0 and keep_resident.lockForUnload();
+    defer if (guarded) unlockAfterUnload(sch);
     for (victims) |victim| {
         const victim_bytes = victim.bytes_resident; // unloadResident zeroes it
         log.info("[registry] evicting model id={s} ({d:.2} GB resident)\n", .{
@@ -4274,7 +4389,7 @@ fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
         return failLoadRequest(sch, req, err);
     };
     // Re-apply so `fit` capacity covers everything this load brought in
-    // (drafter / vision land after the mid-load apply).
+    // (the drafter lands after the mid-load apply).
     logWiredPolicy(mlx.applyWiredPolicy());
     readyLoadRequest(sch, req);
 }
@@ -4297,11 +4412,11 @@ fn failLoadRequest(sch: *Scheduler, req: *LoadRequest, err: anyerror) void {
         // checkpoint: the 503 tells the user to free memory and retry, so
         // the entry must go back to .unloaded — stuck in .error_state the
         // retry would fail fast until a server restart (#144).
-        sch.registry.markUnloadedLocked(req.entry);
+        sch.endLoadLocked(req.entry, req.config, .unloaded);
     } else {
         // markErrorLocked dupes the error name onto the entry; the
         // conn thread reads it back from the entry, not from req.
-        sch.registry.markErrorLocked(req.entry, @errorName(err));
+        sch.endLoadLocked(req.entry, req.config, .{ .failed = @errorName(err) });
     }
     sch.registry.mutex.unlock(sch.io);
     finishLoadRequest(sch, req, @errorName(err));
@@ -4323,6 +4438,8 @@ fn finishLoadRequest(sch: *Scheduler, req: *LoadRequest, err_name: ?[]const u8) 
 /// accounting. The conn thread already marked the entry `.evicting` and
 /// drained its refcount in `unloadModelIfIdle`.
 fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
+    const guarded = keep_resident.lockForUnload();
+    defer if (guarded) unlockAfterUnload(sch);
     const entry = req.entry;
     const bytes = entry.bytes_resident; // unloadResident zeroes it
     log.info("[registry] unloading model id={s} ({d:.2} GB resident)\n", .{
@@ -4375,9 +4492,10 @@ fn commitDeclinesPadOnly(n_gen: usize, all_pad: bool) bool {
 /// Phase A6: commit a successfully completed slot's KV cache to the hot
 /// prefix cache. Called from the inference thread BEFORE `markFinished`
 /// broadcasts, so the slot is still alive (the conn thread is blocked in
-/// `waitNext`). Skipped for pad-only generations, vision-bearing slots
-/// (stale embeddings would be reused), and slots with no generated tokens.
+/// `waitNext`). Skipped for pad-only generations.
 fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
+    // Covers normal, deferred, decode-cancel and partial-prefill commits.
+    if (dense_ne.enabled and !prefixAllowed(slot)) return;
     // Phase D: per-model prefix cache — read off the slot's LoadedModel.
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
     if (slot.error_code != null) return;
@@ -4410,8 +4528,7 @@ fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     @memcpy(total_tokens[0..slot.full_prompt.len], slot.full_prompt);
     @memcpy(total_tokens[slot.full_prompt.len..], gen_ptr.generated_ids.items[0 .. total_len - slot.full_prompt.len]);
 
-    // Plain DFlash rounds park their captures; they join the context before it is paired with the prefix.
-    gen_ptr.dflashSettle(slot.allocator, total_len) catch |err| log.warn("[hot-cache] dflash context settle failed: {s} - not committed\n", .{@errorName(err)});
+    gen_ptr.dflashSettle(total_len) catch |err| log.warn("[hot-cache] dflash context settle failed: {s} - not committed\n", .{@errorName(err)});
     // A runtime fallback leaves the dormant assistant context at its last
     // speculative boundary while serial decode continues growing the trunk.
     // Only pair the assistant payload with this prefix when both end at the
@@ -4423,7 +4540,7 @@ fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             null
     else
         null;
-    const finish_st = hc.commitWithMediaState(&slot.cache, total_tokens, slot.has_tools, slot.media, slot.cache_key, dflash_commit) catch |err| {
+    const finish_st = hc.commitWithMediaState(&slot.cache, total_tokens, slot.has_tools, &.{}, slot.cache_key, dflash_commit) catch |err| {
         log.warn("[hot-cache] commit failed: {s}\n", .{@errorName(err)});
         return;
     };
@@ -4453,13 +4570,12 @@ fn cancelledPrefillCommitLen(step: usize, prompt_len: usize) ?usize {
 ///
 /// The slot's `cancelled_forwarded` (set by `initWithOptions` on the abort) is the length.
 fn commitCancelledPrefillSlot(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache) void {
-    // `cancelled_forwarded` is the authoritative length: `cache.step` only advances when
-    // Generator init completes, so it reads 0 on every aborted prefill.
+    // The chunk loop counts complete forwards, not layer zero's writes.
     const len = cancelledPrefillCommitLen(slot.cancelled_forwarded, slot.full_prompt.len) orelse {
         log.debug("[hot-cache] cancelled prefill forwarded < {d} tokens - below the commit floor; not committed\n", .{prefix_cache_mod.MIN_CANCELLED_COMMIT_TOKENS});
         return;
     };
-    const st = hc.commitWithMediaState(&slot.cache, slot.full_prompt[0..len], slot.has_tools, slot.media, slot.cache_key, null) catch |err| {
+    const st = hc.commitWithMediaState(&slot.cache, slot.full_prompt[0..len], slot.has_tools, &.{}, slot.cache_key, null) catch |err| {
         log.warn("[hot-cache] cancelled-prefill commit failed: {s}\n", .{@errorName(err)});
         return;
     };
@@ -4528,12 +4644,12 @@ fn loopRecoveryAction(tb: ?*generate_mod.ThinkBound, ids: []const u32, completio
 }
 
 var loop_trim_env: ?bool = null;
-/// `MLX_SERVE_LOOP_TRIM=0` keeps the whole degenerate tail in the response —
+/// `LESTO_LOOP_TRIM=0` keeps the whole degenerate tail in the response —
 /// the A/B arm, and the escape hatch for anyone who needs to see exactly what
 /// the model emitted. The cut itself is unaffected either way.
 pub fn loopTrimEnabled() bool {
     if (loop_trim_env) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_LOOP_TRIM");
+    const raw = std.c.getenv("LESTO_LOOP_TRIM");
     const enabled = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
     loop_trim_env = enabled;
     return enabled;
@@ -4712,6 +4828,8 @@ fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
     // captured exactly at prefill completion); recordRequest derives
     // e2e = first_token_ns + decode_ns.
     recordSlotEnd(sch.metrics, slot, finishOutcome(reason, latched));
+    // A slot cancelled before prefill never reached the model.
+    if (slot.legacy_gen != null or slot.cancelled_forwarded != 0) keep_resident.touch();
     publishSlotTerminator(slot, reason, latched);
     if (!commit_deferred) {
         if (hc_opt) |hc| {
@@ -4823,7 +4941,7 @@ var deferred_commit_env: ?drafter_mod.EnvValue = null;
 /// thread runs).
 fn deferredClearEnv() drafter_mod.EnvValue {
     if (deferred_clear_env) |v| return v;
-    const v = drafter_mod.parseEnv(std.c.getenv("MLX_SERVE_DEFERRED_TURN_CLEAR"));
+    const v = drafter_mod.parseEnv(std.c.getenv("LESTO_DEFERRED_TURN_CLEAR"));
     deferred_clear_env = v;
     return v;
 }
@@ -4831,7 +4949,7 @@ fn deferredClearEnv() drafter_mod.EnvValue {
 /// The parsed value of the deferred hot-cache commit's variable, read once.
 fn deferredCommitEnv() drafter_mod.EnvValue {
     if (deferred_commit_env) |v| return v;
-    const v = drafter_mod.parseEnv(std.c.getenv("MLX_SERVE_DEFERRED_CACHE_COMMIT"));
+    const v = drafter_mod.parseEnv(std.c.getenv("LESTO_DEFERRED_CACHE_COMMIT"));
     deferred_commit_env = v;
     return v;
 }
@@ -4853,12 +4971,12 @@ fn modelDraftsOnMoe(lm: *const LoadedModel) bool {
 }
 
 /// The end-of-turn clear moves off `complete()`'s wait for a model that drafts on the MoE target, unless
-/// MLX_SERVE_DEFERRED_TURN_CLEAR=0 (any value other than 1 is off); any other model keeps the inline clear unless it is 1.
+/// LESTO_DEFERRED_TURN_CLEAR=0 (any value other than 1 is off); any other model keeps the inline clear unless it is 1.
 fn deferredClearOn(model_drafts_on_moe: bool) bool {
     return drafter_mod.switchOn(deferredClearEnv(), model_drafts_on_moe);
 }
 
-/// A finished slot's hot-cache commit moves to the cleanup drain on the same rule, with MLX_SERVE_DEFERRED_CACHE_COMMIT.
+/// A finished slot's hot-cache commit moves to the cleanup drain on the same rule, with LESTO_DEFERRED_CACHE_COMMIT.
 fn deferredCommitOn(model_drafts_on_moe: bool) bool {
     return drafter_mod.switchOn(deferredCommitEnv(), model_drafts_on_moe);
 }
@@ -4918,23 +5036,23 @@ fn dflashGateMinimum(block_size: u32, enable_thinking: bool, moe_target: bool) f
 /// the per-slot Generator via `Generator.initWithOptions(.{ .ctx = slot.ctx,
 /// .skip_lazy_preforward = true_for_regular, ... })`, and store it on the
 /// slot. After return, the slot is ready for decode ticks.
-/// Kill switch for prefill-side interleaving (MLX_SERVE_PREFILL_INTERLEAVE=0
+/// Kill switch for prefill-side interleaving (LESTO_PREFILL_INTERLEAVE=0
 /// restores whole-prefill-then-decode scheduling). Default ON: the hook
 /// no-ops when nothing is decoding, so an idle or single-stream server never
 /// pays for it.
 var prefill_interleave_cached: ?bool = null;
 pub fn prefillInterleaveEnabled() bool {
     if (prefill_interleave_cached) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_PREFILL_INTERLEAVE");
+    const raw = std.c.getenv("LESTO_PREFILL_INTERLEAVE");
     const on = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
     prefill_interleave_cached = on;
     return on;
 }
 
 /// Target fraction of wall time the decoding streams get while another slot prefills,
-/// set once by `main` from `--prefill-decode-share` or MLX_SERVE_PREFILL_DECODE_SHARE
+/// set once by `main` from `--prefill-decode-share` or LESTO_PREFILL_DECODE_SHARE
 /// (`resolveDecodeShare`). 0 = one boundary's `interleaveTicksFor` ticks and the company
-/// width, as before. Reads 0 under the MLX_SERVE_PREFILL_INTERLEAVE=0 kill switch: no
+/// width, as before. Reads 0 under the LESTO_PREFILL_INTERLEAVE=0 kill switch: no
 /// hook, nothing to share.
 pub var prefill_decode_share: f32 = 0;
 pub fn prefillDecodeShare() f32 {
@@ -5000,7 +5118,7 @@ pub const PREFILL_DECODE_SHARE_MAX: f32 = 0.9;
 /// Prefill width while a decode share is live and someone decodes.
 pub const DECODE_SHARE_PREFILL_CHUNK: u32 = 1024;
 
-/// `--prefill-decode-share` / MLX_SERVE_PREFILL_DECODE_SHARE text to a share in [0, 0.9].
+/// `--prefill-decode-share` / LESTO_PREFILL_DECODE_SHARE text to a share in [0, 0.9].
 /// Above 0.9 clamps; anything that is not a number >= 0 is an error.
 pub fn parseDecodeShare(text: []const u8) error{InvalidDecodeShare}!f32 {
     const v = std.fmt.parseFloat(f32, text) catch return error.InvalidDecodeShare;
@@ -5022,7 +5140,7 @@ pub fn resolveDecodeShare(flag: ?[]const u8, env: ?[]const u8) error{InvalidDeco
 /// An echo prefill ranks every row against the whole vocab: the top-k sort peaks at five
 /// [chunk, vocab] 4-byte arrays (1.25 GiB at 256 rows of Gemma's 262k vocab), beside the
 /// chunk's own bf16 logits (128 MiB).
-const PROMPT_LOGPROBS_CHUNK: u32 = 256;
+const PROMPT_LOGPROBS_CHUNK: u32 = generate_mod.prompt_logprobs_chunk;
 
 fn promptLogprobsWidthCap(echo: bool, cap: u32) u32 {
     if (!echo) return cap;
@@ -5067,7 +5185,6 @@ pub const BOUNDARY_MAX_COUNT: u32 = 4;
 /// What the boundary gate reads about a pending request.
 pub const BoundaryCand = struct {
     exclusive: bool,
-    has_media: bool,
     prompt_logprobs: bool,
     generator_path: bool,
     /// Module-side per-request state that a declined restore would reset under the outer.
@@ -5089,7 +5206,7 @@ pub const BoundaryCtx = struct {
 /// May this pending request be prefilled at the outer prefill's chunk boundary?
 pub fn boundaryEligible(c: BoundaryCand, x: BoundaryCtx) bool {
     if (x.share <= 0 or x.nested or x.outer_exclusive) return false;
-    if (c.exclusive or c.has_media or c.prompt_logprobs or !c.generator_path or c.module_state) return false;
+    if (c.exclusive or c.prompt_logprobs or !c.generator_path or c.module_state) return false;
     if (x.decoding >= x.max_concurrent) return false;
     return c.tail <= x.max_tail;
 }
@@ -5136,6 +5253,7 @@ fn emptySlotCache(slot: *Slot) void {
         slot.cache.truncate(0, xf.s) catch {};
     }
     slot.moe_seq_offset = 0;
+    slot.cache.dense_prefix = false;
     slot.cached_tokens = 0;
 }
 
@@ -5152,7 +5270,9 @@ fn takeBoundaryCandidate(sch: *Scheduler, outer: *Slot) ?*Slot {
     const x: BoundaryCtx = .{
         .share = prefillDecodeShare(),
         .nested = sch.boundary_depth > 0,
-        .outer_exclusive = modelExclusiveDecode(outer.model),
+        // A nested prefill must not contend for the single predictor.
+        .outer_exclusive = modelExclusiveDecode(outer.model) or
+            (dense_ne.enabled and dense_ne.selected(&outer.model.transformer.?.config)),
         .decoding = decoding,
         .max_concurrent = sch.max_concurrent,
         .max_tail = BOUNDARY_MAX_TAIL,
@@ -5162,7 +5282,6 @@ fn takeBoundaryCandidate(sch: *Scheduler, outer: *Slot) ?*Slot {
         if (s.cancelled.load(.acquire)) continue;
         const c: BoundaryCand = .{
             .exclusive = modelExclusiveDecode(s.model),
-            .has_media = s.vision_embeddings != null or s.media.len > 0,
             .prompt_logprobs = s.prompt_logprobs,
             .generator_path = s.model.transformer != null,
             .module_state = false,
@@ -5216,10 +5335,10 @@ fn admitSmallAtBoundary(ic: *InterleaveCtx, share: f32, budget: *BoundaryBudget)
 }
 
 /// The tokens `slot` would still have to prefill, from a read-only peek at the hot cache. A slot
-/// that skips the cache, or carries media (media rows are never matched by token), counts whole.
+/// that skips the cache counts whole.
 fn slotUncachedTail(slot: *Slot) usize {
     const total = slot.full_prompt.len;
-    if (slot.skip_prefix_cache or slot.media.len > 0) return total;
+    if (slot.skip_prefix_cache or (dense_ne.enabled and !prefixAllowed(slot))) return total;
     const hc = if (slot.model.prefix_cache) |*p| p else return total;
     return total - @min(total, hc.peekMatchedTokens(slot.full_prompt, slot.has_tools, slot.cache.config));
 }
@@ -5273,8 +5392,7 @@ fn prefillWriteThroughCb(opaque_ctx: *anyopaque, abs_kv_pos: usize) void {
         slot.cache.config,
         slot.full_prompt[0..abs_kv_pos],
         slot.has_tools,
-        // The items whose rows this chunk boundary covers; their keys travel with the rows.
-        prefix_cache_mod.spansBelow(slot.media, abs_kv_pos),
+        &.{},
         s,
         if (hc.ram_enabled) WRITE_THROUGH_FLUSH_BOUND_BYTES else std.math.maxInt(u64),
     ) catch |err| {
@@ -5301,7 +5419,7 @@ var write_through_span_declined_logged = std.atomic.Value(bool).init(false);
 var write_through_off_logged = std.atomic.Value(bool).init(false);
 var write_through_env_cached: ?bool = null;
 
-/// `MLX_SERVE_SSD_WRITE_THROUGH=0` takes the write-through out of the prefill loop; the
+/// `LESTO_SSD_WRITE_THROUGH=0` takes the write-through out of the prefill loop; the
 /// end-of-request commit then persists the whole turn. A real two-arm tradeoff (crash-safe
 /// prefix vs TTFT) and the only way to A/B its cost.
 pub fn writeThroughEnabledFromEnv(raw: ?[]const u8) bool {
@@ -5313,7 +5431,7 @@ pub fn writeThroughEnabledFromEnv(raw: ?[]const u8) bool {
 fn writeThroughEnabled() bool {
     if (write_through_env_cached) |v| return v;
     const v = blk: {
-        const raw = std.c.getenv("MLX_SERVE_SSD_WRITE_THROUGH") orelse break :blk writeThroughEnabledFromEnv(null);
+        const raw = std.c.getenv("LESTO_SSD_WRITE_THROUGH") orelse break :blk writeThroughEnabledFromEnv(null);
         break :blk writeThroughEnabledFromEnv(std.mem.sliceTo(raw, 0));
     };
     write_through_env_cached = v;
@@ -5323,10 +5441,13 @@ fn writeThroughEnabled() bool {
 /// The one gate for the write-through: SSD-first + a live writer + a disk tier + a new span
 /// worth at least one chunk.
 fn writeThroughArmed(slot: *Slot, new_span: usize) bool {
+    // A later layer can still fail: only the end-of-turn commit may
+    // persist a prompt in the engine namespace.
+    if (dense_ne.enabled and slot.cache.dense_prefix) return false;
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return false;
     if (!writeThroughEnabled()) {
         if (hc.ssd_first and !write_through_off_logged.swap(true, .monotonic)) {
-            log.info("  [disk-cache] prefill write-through disabled by MLX_SERVE_SSD_WRITE_THROUGH=0 - the end-of-request commit persists every turn\n", .{});
+            log.info("  [disk-cache] prefill write-through disabled by LESTO_SSD_WRITE_THROUGH=0 - the end-of-request commit persists every turn\n", .{});
         }
         return false;
     }
@@ -5393,7 +5514,11 @@ fn admitThenTick(opaque_ctx: *anyopaque) u64 {
 }
 
 fn interleaveDecodeTickCb(opaque_ctx: *anyopaque) void {
+    keep_resident.touch();
     const ic: *InterleaveCtx = @ptrCast(@alignCast(opaque_ctx));
+    // The optional top-k schedule keeps its prefill state on the
+    // Transformer, not the slot. Otherwise retain decode-share ticks.
+    if (dense_ne.enabled and dense_ne.selected(&ic.slot.model.transformer.?.config) and Transformer.topKSchedule() != null) return;
     if (ic.ticks == 0) {
         log.debug("[interleave] engaged: decode ticks between prefill chunks\n", .{});
     }
@@ -5461,6 +5586,28 @@ fn interleaveDecodeTick(sch: *Scheduler) u64 {
     return tick_ns;
 }
 
+fn prefixAllowed(slot: *const Slot) bool {
+    return dense_ne.cacheAllowed(slot.cache.dense_prefix);
+}
+
+fn restoreSlotPrefix(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, target: ?prefix_cache_mod.DflashTarget) !prefix_cache_mod.LookupResult {
+    // Capture the namespace before either tier can supply a prefix. Even
+    // a one-token tail can be decoding when another slot trips the breaker.
+    if (dense_ne.enabled and dense_ne.engineCache(slot.model.transformer.?.dense_service))
+        slot.cache.dense_prefix = true;
+    return hc.lookupAndRestoreWithMedia(
+        &slot.cache,
+        &slot.moe_seq_offset,
+        slot.model.transformer.?.s,
+        slot.full_prompt,
+        slot.has_tools,
+        &.{},
+        target,
+        @intFromPtr(slot),
+        slot.skip_prefix_cache or (dense_ne.enabled and !prefixAllowed(slot)),
+    );
+}
+
 fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Mark the phase for the whole of prefill, and clear both signals on EVERY
     // exit path (success, cancel, error). `requests_prefilling` flips at entry
@@ -5488,7 +5635,6 @@ fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // but cheap).
     slot.ctx.cache = &slot.cache;
     slot.ctx.moe_seq_offset = &slot.moe_seq_offset;
-    slot.ctx.vision_embeddings = slot.vision_embeddings;
     slot.ctx.capture_hidden = null;
     slot.ctx.kv_attn_fused = slot.kv_attn_fused;
 
@@ -5521,10 +5667,6 @@ fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // attend to only the trailing portion with empty cache, producing
     // garbage. Always start from the full prompt and let the hot prefix
     // cache (if configured) trim it back via the slot's own cache state.
-    //
-    // Vision-bearing slots: skip the hot cache altogether. Image tokens
-    // have identical IDs but the underlying vision embeddings differ
-    // per-request, so prefix matching would reuse stale features.
     var prefill_tokens: []const u32 = slot.full_prompt;
     var hot_matched: u32 = 0;
     // Are the restored rows the slot's own? A RAM checkout or a disk restore both credit them.
@@ -5540,6 +5682,7 @@ fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // slot's LoadedModel. Both stay resident for the slot's lifetime
     // because the conn thread holds a refcount on slot.model.
     const xfm_ptr: *Transformer = slot.model.transformer.?;
+    const fixed = dense_ne.selected(&xfm_ptr.config);
     if (slot.model.prefix_cache) |*hc| {
         {
             // Only build a restore target when this request will actually
@@ -5553,17 +5696,10 @@ fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             var dfl_base: usize = 0;
             // Restore by move: the slot names itself, opting into the checkout; `finishSlot`
             // releases it on every path that ends the slot.
-            const lookup = hc.lookupAndRestoreWithMedia(
-                &slot.cache,
-                &slot.moe_seq_offset,
-                xfm_ptr.s,
-                slot.full_prompt,
-                slot.has_tools,
-                slot.media,
-                if (dfl_target) |*dc| .{ .cache = &dc.cache, .base_pos = &dfl_base } else null,
-                @intFromPtr(slot),
-                slot.skip_prefix_cache,
-            ) catch |err| blk: {
+            const lookup = restoreSlotPrefix(slot, hc, if (dfl_target) |*dc|
+                .{ .cache = &dc.cache, .base_pos = &dfl_base }
+            else
+                null) catch |err| blk: {
                 log.warn("[hot-cache] lookup failed: {s} - proceeding with cold prefill\n", .{@errorName(err)});
                 break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };
             };
@@ -5605,23 +5741,22 @@ fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     var evicted_live_bytes: u64 = 0;
     if (prefill_admission_fits) |fits_fn| {
         if (slot.model.config) |cfg| {
-            // Bills the request's own kv-quant scheme and vision chunking, not the process defaults.
+            // Bill the request's own kv-quant scheme, not the process default.
             const Probe = struct {
                 cfg: *const model_mod.ModelConfig,
                 seq: usize,
                 max_tokens: u32,
                 kv_cfg: transformer_mod.KVQuantConfig,
-                unchunked: bool,
                 /// The prefix the hot cache restored and the capacity its buffers hold: already
                 /// inside active memory, so billing them again invents a copy.
                 warm_matched: u64,
                 warm_capacity: u64,
                 /// Only a checked-out restore is credited: a refcount share is copied by the first append.
                 warm_will_donate: bool,
-                fits: *const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool, u64, u64, bool) bool,
+                fits: *const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool) bool,
                 fn call(ctx: ?*anyopaque) bool {
                     const self: *@This() = @ptrCast(@alignCast(ctx.?));
-                    return self.fits(self.cfg, self.seq, self.max_tokens, self.kv_cfg, self.unchunked, self.warm_matched, self.warm_capacity, self.warm_will_donate);
+                    return self.fits(self.cfg, self.seq, self.max_tokens, self.kv_cfg, self.warm_matched, self.warm_capacity, self.warm_will_donate);
                 }
             };
             var probe = Probe{
@@ -5629,7 +5764,6 @@ fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 .seq = slot.full_prompt.len,
                 .max_tokens = slot.max_tokens,
                 .kv_cfg = slot.cache.config,
-                .unchunked = generate_mod.visionPrefillUnchunked(slot.vision_embeddings != null),
                 .warm_matched = hot_matched,
                 .warm_capacity = slot.cache.residentCapacityTokens(),
                 .warm_will_donate = hot_checked_out,
@@ -5647,7 +5781,7 @@ fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             if (!fits) {
                 // The width admission was billed at, read before anything is evicted.
                 if (prefill_request_chunk) |pick_pre| {
-                    admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate);
+                    admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate);
                 }
                 // Per-model, off the slot: `sch.hot_prefix_cache` is whichever model loaded last.
                 // Captured by pointer: a `|hc|` capture would evict from a stack copy.
@@ -5662,7 +5796,7 @@ fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 if (!report.admitted) {
                     log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
                     if (prefill_admission_refused_log) |report_fn| {
-                        slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate);
+                        slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate);
                     }
                     // Not `error.OutOfMemory` (the MLX latch's name, a 503): this is a request the
                     // machine cannot hold, a named 400.
@@ -5675,6 +5809,7 @@ fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // The prefill width for this request, chosen after the admission pass evicted. Falls
     // back to the load-time pin without the hook or the arch opt-in.
     const req_prefill_chunk: u32 = if (slot.model.config) |cfg| blk: {
+        if (fixed) break :blk @intCast(generate_mod.denseWidth(cfg, slot.full_prompt.len, slot.prompt_logprobs));
         const pin = cfg.pinned_prefill_chunk;
         const pick = prefill_request_chunk orelse break :blk pin;
         const reasked = pick(
@@ -5682,7 +5817,6 @@ fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             slot.full_prompt.len,
             slot.max_tokens,
             slot.cache.config,
-            generate_mod.visionPrefillUnchunked(slot.vision_embeddings != null),
             hot_matched,
             slot.cache.residentCapacityTokens(),
             hot_checked_out,
@@ -5721,6 +5855,9 @@ fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Everything above can still refuse and `releaseCheckout` then hands the entry back whole;
     // nothing between here and `initWithOptions` may fail.
     if (slot.model.prefix_cache) |*hc| hc.donateCheckout(@intFromPtr(slot));
+    // Past admission. Refresh on exit even for a long, unchunked prefill.
+    keep_resident.request();
+    defer keep_resident.touch();
     var gen = try Generator.initWithOptions(
         sch.io,
         slot.allocator,
@@ -5754,15 +5891,9 @@ fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             // PLD/drafter/DFlash init paths already skip preforward unconditionally.
             .skip_lazy_preforward = !use_pld and !use_drafter and !use_dflash,
             .prefix_pos_offset = hot_matched,
-            // A restored prefix already holds its image rows: the splice
-            // resumes at the placeholder count inside the matched prefix.
-            .vision_rows_before = if (slot.vision_embeddings != null and hot_matched > 0)
-                generate_mod.countSpliceRows(@ptrCast(slot.full_prompt[0..hot_matched]), xfm_ptr.config.image_token_id, xfm_ptr.config.audio_token_id, xfm_ptr.config.video_token_id)
-            else
-                0,
             // The width the admission guard billed for this request; the forward can never run wider.
-            .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, sch.decodingCount()),
-            .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, decodeShareAdmissionCap(sch.liveDecodingCount(), prefillDecodeShare())),
+            .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, if (fixed) 0 else sch.decodingCount()),
+            .decode_share_width_cap = if (fixed) 0 else promptLogprobsWidthCap(slot.prompt_logprobs, decodeShareAdmissionCap(sch.liveDecodingCount(), prefillDecodeShare())),
             .dflash_ctx_restored = dflash_pass,
             // Abandoned-prefill abort: the conn thread sets slot.cancelled
             // when the client disconnects; the chunk loop checks it between
@@ -5781,12 +5912,12 @@ fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 .{ .ctx = &write_through_ctx, .call = prefillWriteThroughCb }
             else
                 null,
-            .chunk_width_hook = if (prefill_chunk_adapt != null and !slot.prompt_logprobs)
+            .chunk_width_hook = if (!fixed and prefill_chunk_adapt != null and !slot.prompt_logprobs)
                 .{ .ctx = &width_ctx, .call = chunkWidthCb, .confirm = chunkWidenConfirmCb }
             else
                 null,
             // The install above is process-wide, so it is not the arch gate.
-            .adaptive_chunk_width = adaptiveChunkWidthFor(width_ctx.cfg),
+            .adaptive_chunk_width = !fixed and adaptiveChunkWidthFor(width_ctx.cfg),
             // Init reads logprobs in the split-prefill final-token forward,
             // before any post-init field write.
             .logprobs_n = slot.logprobs_n,
@@ -5840,6 +5971,7 @@ fn sumInflightGeneratedTokens(active: anytype) u64 {
 
 fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     if (active.len == 0) return;
+    keep_resident.touch();
 
     // Publish the in-flight generated-token aggregate for the gauge sampler.
     // Runs after the whole tick (all decode work + any finishSlot calls) on
@@ -5857,7 +5989,7 @@ fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
 
     // Phase 3 gate: at len==1, route to legacy single-slot path. Bit-identical
     // to pre-Phase-2 behavior including PLD/drafter speculative decoding.
-    // Phase A7 test hook: `MLX_SERVE_FORCE_BATCHED=1` bypasses the gate so the
+    // Phase A7 test hook: `LESTO_FORCE_BATCHED=1` bypasses the gate so the
     // byte-equivalence test can run the batched kernel at active.len==1 and
     // assert it matches the single-slot path token-for-token.
     if (active.len == 1 and !sch.force_batched) {
@@ -6010,20 +6142,6 @@ pub fn specInitWiring(
         .use_dflash = use_dflash,
         .use_pld = !use_dflash and !use_drafter and enable_pld,
     };
-}
-
-/// Resolve the request-level switch shared by the classic external drafter
-/// and DFlash. Vision stays guarded: placeholder ids alone do not tell an
-/// external sidecar how to position image tokens.
-pub fn assistantSidecarEnabledForRequest(requested: bool, has_vision: bool) bool {
-    return requested and !has_vision;
-}
-
-test "drafter admission: a vision request never takes a sidecar, a text one follows the request" {
-    try testing.expect(assistantSidecarEnabledForRequest(true, false));
-    try testing.expect(!assistantSidecarEnabledForRequest(false, false));
-    try testing.expect(!assistantSidecarEnabledForRequest(true, true));
-    try testing.expect(!assistantSidecarEnabledForRequest(false, true));
 }
 
 /// Which spec mode a decode tick drives for a slot.
@@ -6474,9 +6592,7 @@ test "commitSlotIfApplicable routes a Generator-less slot to the cancelled-prefi
     const cp_end = std.mem.indexOfPos(u8, source, cp_start + 1, "\nfn ") orelse return error.MissingCancelledPrefillEnd;
     const cp_body = source[cp_start..cp_end];
     try testing.expect(std.mem.indexOf(u8, cp_body, "cancelledPrefillCommitLen") != null);
-    // The authoritative commit length is the slot's `cancelled_forwarded` counter - 
-    // `cache.step` only advances when Generator init COMPLETES, so it reads
-    // 0 on every aborted prefill (found live: step=0 while pos=1536).
+    // The authoritative commit length is the slot's `cancelled_forwarded` counter.
     try testing.expect(std.mem.indexOf(u8, cp_body, "slot.cancelled_forwarded") != null);
     try testing.expect(std.mem.indexOf(u8, cp_body, "commitWithMediaState") != null);
 }
@@ -7373,7 +7489,7 @@ test "specTickMode: every spec arm requires the GENERATOR's armed state, not the
     try testing.expectEqual(SpecTickMode.regular, specTickMode(false, false, true, false, false));
 }
 
-test "MLX_SERVE_SSD_WRITE_THROUGH=0 takes mechanism 3 out of the prefill, and only that" {
+test "LESTO_SSD_WRITE_THROUGH=0 takes mechanism 3 out of the prefill, and only that" {
     try testing.expect(writeThroughEnabledFromEnv(null));
     try testing.expect(writeThroughEnabledFromEnv(""));
     try testing.expect(writeThroughEnabledFromEnv("1"));
@@ -7502,6 +7618,54 @@ test "companyPrefillChunk: a prefill narrows only while someone decodes" {
     try testing.expectEqual(@as(u32, 2048), companyPrefillChunk(8192, 1));
     try testing.expectEqual(@as(u32, 1024), companyPrefillChunk(1024, 3));
     try testing.expectEqual(@as(u32, 2048), companyPrefillChunk(0, 1));
+}
+
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "Gemma 4 26B-A4B multi-user prefill width never widens past 2048" {
+    const saved = .{
+        generate_mod.prefill_chunk_override,
+        generate_mod.prefill_chunk_explicit,
+        generate_mod.machine_prefill_chunk_cap,
+    };
+    defer {
+        generate_mod.prefill_chunk_override = saved[0];
+        generate_mod.prefill_chunk_explicit = saved[1];
+        generate_mod.machine_prefill_chunk_cap = saved[2];
+    }
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    generate_mod.prefill_chunk_override = generate_mod.DEFAULT_PREFILL_CHUNK;
+    generate_mod.prefill_chunk_explicit = false;
+    generate_mod.machine_prefill_chunk_cap = std.math.maxInt(usize);
+
+    const cfg = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .num_attention_heads = 16,
+        .head_dim = 256,
+        .has_sliding_window = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .num_experts = 128,
+        .num_experts_per_tok = 8,
+    };
+    // Single user (0 decoders) and several users (>=1 decoders) with default pin 2048 or unpinned 0.
+    for ([_]u32{ 0, 2048 }) |pin| {
+        for ([_]usize{ 0, 1, 4 }) |decoding| {
+            const passed_pin = companyPrefillChunk(pin, decoding);
+            const share_cap = decodeShareAdmissionCap(decoding, DEFAULT_DECODE_SHARE);
+            const width = generate_mod.forwardPrefillChunk(&cfg, 16384, passed_pin, share_cap);
+            try testing.expectEqual(if (decoding == 0) @as(usize, 2048) else @as(usize, DECODE_SHARE_PREFILL_CHUNK), width);
+            try testing.expect(width <= 2048);
+
+            // With decode share off (0), companyPrefillChunk still keeps width at 2048.
+            const width_no_share = generate_mod.forwardPrefillChunk(&cfg, 16384, passed_pin, decodeShareAdmissionCap(decoding, 0));
+            try testing.expectEqual(@as(usize, 2048), width_no_share);
+        }
+    }
+    // Memory-lowered pin (1024) stays 1024 with or without company.
+    try testing.expectEqual(@as(u32, 1024), companyPrefillChunk(1024, 0));
+    try testing.expectEqual(@as(u32, 1024), companyPrefillChunk(1024, 2));
 }
 
 test "promptLogprobsWidthCap: an echo prefill narrows to its cap, 0 (uncapped) included" {
@@ -7836,30 +8000,30 @@ test "deferred-commit owed commits land before a batch's restore lookups" {
 test "deferred-clear and deferred-commit switches stay off for a model with no drafter on the MoE target" {
     // each switch is checked on its own; the test is skipped only when neither can be
     var checked: usize = 0;
-    if (std.c.getenv("MLX_SERVE_DEFERRED_TURN_CLEAR") == null) {
+    if (std.c.getenv("LESTO_DEFERRED_TURN_CLEAR") == null) {
         try testing.expect(!deferredClearOn(false));
         checked += 1;
-    } else std.debug.print("skipped: MLX_SERVE_DEFERRED_TURN_CLEAR set\n", .{});
-    if (std.c.getenv("MLX_SERVE_DEFERRED_CACHE_COMMIT") == null) {
+    } else std.debug.print("skipped: LESTO_DEFERRED_TURN_CLEAR set\n", .{});
+    if (std.c.getenv("LESTO_DEFERRED_CACHE_COMMIT") == null) {
         try testing.expect(!deferredCommitOn(false));
         checked += 1;
-    } else std.debug.print("skipped: MLX_SERVE_DEFERRED_CACHE_COMMIT set\n", .{});
+    } else std.debug.print("skipped: LESTO_DEFERRED_CACHE_COMMIT set\n", .{});
     if (checked == 0) return error.SkipZigTest;
 }
 
 test "drafter-defaults: deferred switches follow the turn's model" {
     // each switch is checked on its own; the test is skipped only when neither can be
     var checked: usize = 0;
-    if (std.c.getenv("MLX_SERVE_DEFERRED_TURN_CLEAR") == null) {
+    if (std.c.getenv("LESTO_DEFERRED_TURN_CLEAR") == null) {
         try testing.expect(deferredClearOn(true));
         try testing.expect(!deferredClearOn(false));
         checked += 1;
-    } else std.debug.print("skipped: MLX_SERVE_DEFERRED_TURN_CLEAR set\n", .{});
-    if (std.c.getenv("MLX_SERVE_DEFERRED_CACHE_COMMIT") == null) {
+    } else std.debug.print("skipped: LESTO_DEFERRED_TURN_CLEAR set\n", .{});
+    if (std.c.getenv("LESTO_DEFERRED_CACHE_COMMIT") == null) {
         try testing.expect(deferredCommitOn(true));
         try testing.expect(!deferredCommitOn(false));
         checked += 1;
-    } else std.debug.print("skipped: MLX_SERVE_DEFERRED_CACHE_COMMIT set\n", .{});
+    } else std.debug.print("skipped: LESTO_DEFERRED_CACHE_COMMIT set\n", .{});
     if (checked == 0) return error.SkipZigTest;
 }
 
@@ -7911,4 +8075,183 @@ test "drafter-defaults: an owed commit lands before a plain model's prefill" {
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, pass, "\n    if (landOwedBeforePrefill(n_prefill, sch.deferred_commit_owed)) deferredCommitLandOwed(sch);\n"));
     try testing.expect(std.mem.indexOf(u8, pass, "deferredCommit" ++ "On(") == null);
     try testing.expect(std.mem.indexOf(u8, pass, "modelDrafts" ++ "OnMoe(") == null);
+}
+
+test "dense ne prediction deadline retires both tiers but allows fresh GPU prefixes" {
+    const saved = dense_ne.enabled;
+    defer dense_ne.enabled = saved;
+    dense_ne.enabled = true;
+    defer dense_ne.resetForTest();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    try log.openFile(try std.fmt.bufPrint(&path, "{s}/engine.log", .{root}), 0);
+    defer log.closeFile();
+
+    var worker = dense_ne.Service{ .io = io };
+    worker.ready.store(true, .release);
+    var xf: Transformer = undefined;
+    xf.dense_service = &worker;
+    xf.s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(xf.s);
+    xf.prompt_cache = null;
+    xf.config = .{};
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
+    defer reg.deinit();
+    const model = try reg.registerStub("m", "/models/m", 64);
+    model.state = .ready;
+    model.transformer = &xf;
+    defer model.transformer = null;
+    model.config = &xf.config;
+    defer model.config = null;
+    model.prefix_cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 2);
+    const hc = &model.prefix_cache.?;
+    hc.max_kv_bytes = 1 << 20;
+    hc.ssd_idle_mem = 1 << 18;
+    var sch: Scheduler = undefined;
+    sch.registry = reg;
+    sch.io = io;
+    sch.allocator = testing.allocator;
+    sch.hot_prefix_cache = hc;
+    sch.metrics = null;
+    sch.digest_mu = .init;
+    sch.hot_cache_digests = &.{};
+    sch.digest_residency = 0;
+    sch.resident_hot_cache_bytes = .init(0);
+    sch.reclaimable_hot_cache_bytes = .init(0);
+    defer if (sch.hot_cache_digests.len != 0) testing.allocator.free(sch.hot_cache_digests);
+    dense_ne.retirement = .{ .context = &sch, .run = retireDensePrefixes };
+    defer dense_ne.retirement = null;
+    hc.disk = openPrefixDisk(&sch, model, root, 1 << 28);
+    const gpu_fp = try kv_disk_cache.modelFingerprint(testing.allocator, io, model.path);
+    defer testing.allocator.free(gpu_fp);
+    try testing.expect(!std.mem.endsWith(u8, hc.disk.?.root, gpu_fp));
+    const rows = prefix_cache_mod.HotPrefixCache.DIGEST_PREFIX_TOKENS;
+    var tokens: [rows + 1]u32 = undefined;
+    for (&tokens, 0..) |*id, i| id.* = @intCast(i + 1);
+    var source = try KVCache.init(testing.allocator, 1);
+    defer source.deinit();
+    var kv = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(kv);
+    try mlx.check(mlx.mlx_zeros(&kv, &.{ 1, 1, rows, 8 }, 4, .float32, xf.s));
+    var view = try source.update(0, kv, kv, xf.s, 0);
+    defer view.deinit();
+    _ = try hc.commit(&source, tokens[0..rows], false);
+    tokens[0] = 0;
+    _ = try hc.commit(&source, tokens[0..rows], false);
+    tokens[0] = 1;
+    publishHotCacheResidency(&sch);
+    try testing.expectEqual(2, sch.hot_cache_digests.len);
+    try testing.expect(sch.reclaimable_hot_cache_bytes.load(.monotonic) > 0);
+    try testing.expect(sch.resident_hot_cache_bytes.load(.monotonic) > 0);
+    try testing.expect(reclaimableHotCacheBytesFor(&sch, &.{}) > 0);
+
+    var slot: Slot = undefined;
+    slot.model = model;
+    const empty = try KVCache.init(testing.allocator, 1);
+    slot.cache = empty;
+    defer slot.cache.deinit();
+    slot.moe_seq_offset = 0;
+    slot.full_prompt = &tokens;
+    slot.has_tools = false;
+    slot.skip_prefix_cache = false;
+    slot.error_code = null;
+    slot.legacy_gen = null;
+    slot.cancelled_forwarded = rows;
+    slot.cache_key = 0;
+    try testing.expectEqual(rows, (try restoreSlotPrefix(&slot, hc, null)).matched);
+    try testing.expect(!writeThroughArmed(&slot, tokens.len));
+    try dense_ne.testPredictionTimeout(&worker);
+    dense_ne.startFailed("another startup", dense_ne.now());
+    try testing.expect(model.prefix_cache != null and sch.hot_prefix_cache == &model.prefix_cache.?);
+    try testing.expectEqual(2, hc.max_entries);
+    try testing.expectEqual(1 << 20, hc.max_kv_bytes);
+    try testing.expectEqual(1 << 18, hc.ssd_idle_mem);
+    try testing.expectEqual(1 << 28, hc.disk.?.operator_cap);
+    try testing.expect(std.mem.endsWith(u8, hc.disk.?.root, gpu_fp));
+    try testing.expectEqual(0, sch.resident_hot_cache_bytes.load(.monotonic));
+    try testing.expectEqual(0, sch.reclaimable_hot_cache_bytes.load(.monotonic));
+    try testing.expectEqual(0, reclaimableHotCacheBytesFor(&sch, &.{}));
+    try testing.expectEqual(0, sch.hot_cache_digests.len);
+    try testing.expectEqual(rows, slot.cache.step);
+    try testing.expect(!prefixAllowed(&slot));
+    commitSlotIfApplicable(&sch, &slot);
+    try testing.expect(hc.entries.items.len == 0 and !hc.disk_dirty and hc.pending_disk == null);
+    // Even a still-populated tier must be declined, independently of retirement.
+    var retained = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 2);
+    defer retained.deinit();
+    _ = try retained.commit(&source, tokens[0..rows], false);
+    try testing.expectEqual(0, (try restoreSlotPrefix(&slot, &retained, null)).matched);
+    try testing.expect(slot.moe_seq_offset == 0 and slot.cache.step == 0);
+
+    // A cold GPU turn on this same resident model can seed the next one.
+    emptySlotCache(&slot);
+    try testing.expect(prefixAllowed(&slot));
+    try testing.expectEqual(0, (try restoreSlotPrefix(&slot, hc, null)).matched);
+    var gpu_view = try slot.cache.update(0, kv, kv, xf.s, 0);
+    defer gpu_view.deinit();
+    commitSlotIfApplicable(&sch, &slot);
+    try testing.expect(hc.disk_dirty);
+    emptySlotCache(&slot);
+    try testing.expectEqual(rows, (try restoreSlotPrefix(&slot, hc, null)).matched);
+    var buf: [8192]u8 = undefined;
+    const lines = try tmp.dir.readFile(io, "engine.log", &buf);
+    try testing.expectEqual(1, std.mem.count(u8, lines, "GPU only until server restart"));
+    try testing.expect(std.mem.indexOf(u8, lines, "prediction_timeout") != null);
+}
+
+test "dense ne retirement keeps the hot view on its replacement with two residents" {
+    const io = testing.io;
+    const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
+    defer reg.deinit();
+    const a = try reg.registerStub("a", "/models/a", 64);
+    const b = try reg.registerStub("b", "/models/b", 64);
+    var cfg = ModelConfig{};
+    defer {
+        a.config = null;
+        b.config = null;
+        a.transformer = null;
+    }
+    for ([_]*LoadedModel{ a, b }) |entry| {
+        entry.state = .ready;
+        entry.config = &cfg;
+        entry.prefix_cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 2);
+    }
+    var worker = dense_ne.Service{ .io = io };
+    var xf: Transformer = undefined;
+    xf.dense_service = &worker;
+    xf.prompt_cache = null;
+    a.transformer = &xf;
+    var sch: Scheduler = undefined;
+    sch.registry = reg;
+    sch.io = io;
+    sch.allocator = testing.allocator;
+    sch.metrics = null;
+    sch.digest_mu = .init;
+    sch.hot_cache_digests = &.{};
+    sch.resident_hot_cache_bytes = .init(0);
+    sch.reclaimable_hot_cache_bytes = .init(0);
+    defer if (sch.hot_cache_digests.len != 0) testing.allocator.free(sch.hot_cache_digests);
+    b.prefix_cache.?.current_kv_bytes = 123;
+    for ([_]*LoadedModel{ a, b }) |view| {
+        worker.ready.store(true, .release);
+        a.prefix_cache.?.current_kv_bytes = 456;
+        sch.hot_prefix_cache = &view.prefix_cache.?;
+        retireDensePrefixes(&sch);
+        try testing.expect(a.prefix_cache != null and sch.hot_prefix_cache == &view.prefix_cache.?);
+        try testing.expectEqual(0, a.prefix_cache.?.residentBytes());
+        try testing.expectEqual(123, b.prefix_cache.?.residentBytes());
+        try testing.expectEqual(view.prefix_cache.?.residentBytes(), sch.resident_hot_cache_bytes.load(.monotonic));
+    }
+    // An evicting owner cannot keep the view. The handoff locks the
+    // registry itself, so this also exercises the lock boundary.
+    worker.ready.store(true, .release);
+    a.state = .evicting;
+    sch.hot_prefix_cache = &a.prefix_cache.?;
+    retireDensePrefixes(&sch);
+    try testing.expect(sch.hot_prefix_cache == &b.prefix_cache.?);
+    try testing.expectEqual(123, sch.resident_hot_cache_bytes.load(.monotonic));
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Per-model settings (`~/.mlx-serve/model-settings.json`, issue #269): a model's
+# Per-model settings (`~/.lesto/model-settings.json`, issue #269): a model's
 # `ctx_size` / `kv_quant` follow the MODEL, apply on its load
 # (boot AND cold load), and a second model in the same process keeps the globals.
 #
@@ -13,7 +13,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/zig-out/bin/lesto"
 [ -x "$BIN" ] || { echo "FAIL: build first (zig build -Doptimize=ReleaseFast)"; exit 1; }
 
-MODELS_ROOT="${MODELS_ROOT:-$HOME/.mlx-serve/models}"
+MODELS_ROOT="${MODELS_ROOT:-$HOME/.lesto/models}"
 MODEL_A="${MODEL_A:-$MODELS_ROOT/mlx-community/gemma-4-e4b-it-4bit}"
 MODEL_B="${MODEL_B:-$MODELS_ROOT/mlx-community/gemma-4-e4b-it-8bit}"
 if [ ! -f "$MODEL_A/config.json" ] || [ ! -f "$MODEL_B/config.json" ]; then
@@ -29,17 +29,17 @@ check() {
 }
 
 FAKE_HOME="$(mktemp -d)"
-mkdir -p "$FAKE_HOME/.mlx-serve"
-SETTINGS="$FAKE_HOME/.mlx-serve/model-settings.json"
+mkdir -p "$FAKE_HOME/.lesto"
+SETTINGS="$FAKE_HOME/.lesto/model-settings.json"
 LOG="$FAKE_HOME/server.log"
 SRV=""
 cleanup() {
     [ -n "$SRV" ] && kill "$SRV" 2>/dev/null
-    pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+    pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
     rm -rf "$FAKE_HOME"
 }
 trap cleanup EXIT
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
 sleep 0.5
 
 write_settings() { # write_settings <ctx> <kv>  — override for MODEL_A only

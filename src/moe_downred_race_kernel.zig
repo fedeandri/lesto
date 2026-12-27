@@ -87,7 +87,7 @@ const PROJECT =
     \\      scale = float(d_scales[g + r * GROUPS]);
     \\      bias = float(d_biases[g + r * GROUPS]);
     \\    }
-    \\    v[r] = scale * mlxserve_a4_dot16(w[r * CHUNKS], xr) + bias * xs;
+    \\    v[r] = scale * lesto_a4_dot16(w[r * CHUNKS], xr) + bias * xs;
     \\  }
     \\}
 ;
@@ -173,9 +173,9 @@ pub fn run(in: *const ma.DownredRowsIn, ideas: ma.DownRaceIdeas) !?mlx.mlx_array
     const kernel = if (split) &split_kernel else &serial_kernel;
     if (kernel.* == null) {
         kernel.* = if (split)
-            try ma.makeKernel("mlxserve_a4_downred_split", &names, SPLIT_SOURCE)
+            try ma.makeKernel("lesto_a4_downred_split", &names, SPLIT_SOURCE)
         else
-            try ma.makeKernel("mlxserve_a4_downred_serial", &names, SERIAL_SOURCE);
+            try ma.makeKernel("lesto_a4_downred_serial", &names, SERIAL_SOURCE);
     }
     const tiles = @divExact(in.hidden, rows);
     const grid: [3]c_int = if (split) .{ 32, in.nt * split_sgs, tiles } else .{ 32, tiles, in.nt };

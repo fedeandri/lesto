@@ -12,8 +12,8 @@
 #   3. an echo-heavy text answer with tools defined is byte-identical
 #
 # Requires a dense Gemma 4 target + matching assistant drafter:
-#   DRAFTER_TEST_TARGET (default ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit)
-#   DRAFTER_TEST_DRAFTER (default ~/.mlx-serve/models/mlx-community/gemma-4-E4B-it-assistant-bf16)
+#   DRAFTER_TEST_TARGET (default ~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit)
+#   DRAFTER_TEST_DRAFTER (default ~/.lesto/models/mlx-community/gemma-4-E4B-it-assistant-bf16)
 #
 # Usage: ./tests/test_drafter_tools.sh [port]
 
@@ -26,13 +26,13 @@ GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 
-MODEL="${DRAFTER_TEST_TARGET:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}"
-DRAFTER="${DRAFTER_TEST_DRAFTER:-$HOME/.mlx-serve/models/mlx-community/gemma-4-E4B-it-assistant-bf16}"
+MODEL="${DRAFTER_TEST_TARGET:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit}"
+DRAFTER="${DRAFTER_TEST_DRAFTER:-$HOME/.lesto/models/mlx-community/gemma-4-E4B-it-assistant-bf16}"
 if [ ! -d "$MODEL" ] || [ ! -d "$DRAFTER" ]; then
     echo -e "${YELLOW}SKIP${NC} test_drafter_tools: target or drafter checkpoint not found."
     exit 0
 fi
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found. Build with 'zig build -Doptimize=ReleaseFast'."
     exit 1
@@ -80,7 +80,7 @@ trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
 tool_request() {
     local extra="$1"
     curl -s -m 180 "$BASE/v1/chat/completions" -H 'Content-Type: application/json' -d "{
-      \"model\":\"mlx-serve\",\"temperature\":0,\"max_tokens\":128,$extra
+      \"model\":\"lesto\",\"temperature\":0,\"max_tokens\":128,$extra
       \"tools\":$TOOLS_CC,
       \"messages\":[{\"role\":\"user\",\"content\":\"$TOOL_PROMPT\"}]}"
 }
@@ -97,7 +97,7 @@ print(tc['function']['name'] + '|' + json.dumps(args, sort_keys=True))"
 echo_request() {
     local extra="$1"
     curl -s -m 180 "$BASE/v1/chat/completions" -H 'Content-Type: application/json' -d "{
-      \"model\":\"mlx-serve\",\"temperature\":0,\"max_tokens\":96,$extra
+      \"model\":\"lesto\",\"temperature\":0,\"max_tokens\":96,$extra
       \"tools\":$TOOLS_CC,
       \"messages\":[{\"role\":\"user\",\"content\":\"$ECHO_PROMPT\"}]}" \
     | python3 -c "import sys,json; print(json.load(sys.stdin)['choices'][0]['message'].get('content') or '')"

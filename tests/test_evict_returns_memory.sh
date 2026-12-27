@@ -5,7 +5,7 @@
 # the clear the preflight reads OS availability with the victim's bytes still
 # parked in the allocator pool and refuses a load that fits (the live
 # 503-run of InsufficientMemory refusals); (2) window samples of
-# mlx_serve:mlx_cache_bytes across the evict→ready window must stay BELOW the
+# lesto:mlx_cache_bytes across the evict→ready window must stay BELOW the
 # pool bar — a parked pool is the defect even when the next load happens to
 # fit. The sampler's own /metrics read contends on the registry mutex held
 # across the window, so samples are sparse, not absent; a pool-sized parking
@@ -18,7 +18,7 @@ set -u
 
 PORT="${1:-11293}"
 BASE="http://127.0.0.1:$PORT"
-ROOT="${EVICT_TEST_ROOT:-$HOME/.mlx-serve/models}"
+ROOT="${EVICT_TEST_ROOT:-$HOME/.lesto/models}"
 VICTIM="${EVICT_VICTIM:-mlx-community/gemma-4-26b-a4b-it-4bit}"
 NEXT="${EVICT_NEXT:-mlx-community/gemma-4-e4b-it-4bit}"
 CACHE_LIMIT_MB="${EVICT_CACHE_LIMIT_MB:-1024}"
@@ -37,8 +37,8 @@ BUDGET_GB=$(sysctl -n hw.memsize | awk '{printf "%d", $1/1073741824*3/4}')
 [ $((V_GB + N_GB)) -lt "$BUDGET_GB" ] || {
     echo -e "${YELLOW}SKIP${NC}: victim ${V_GB}G + next ${N_GB}G exceed the ${BUDGET_GB}G budget"; exit 0; }
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 LOG=$(mktemp)
 SAMPLER=$(mktemp)
@@ -53,10 +53,10 @@ trap cleanup EXIT
 for _ in $(seq 1 60); do curl -sf "$BASE/health" >/dev/null 2>&1 && break; sleep 1; done
 curl -sf "$BASE/health" >/dev/null || { echo -e "${RED}FAIL${NC}: server never came up"; exit 1; }
 
-cache_bytes() {  # one sample of mlx_serve:mlx_cache_bytes, empty when --metrics is off
+cache_bytes() {  # one sample of lesto:mlx_cache_bytes, empty when --metrics is off
     # --max-time 2: a sample in flight while the inference thread holds the
     # registry mutex must not wedge the sampler loop for the whole window.
-    curl -sf --max-time 2 "$BASE/metrics" 2>/dev/null | awk '/^mlx_serve:mlx_cache_bytes/ {print $2}'
+    curl -sf --max-time 2 "$BASE/metrics" 2>/dev/null | awk '/^lesto:mlx_cache_bytes/ {print $2}'
 }
 wait_state() {  # wait until the model's state field equals $2
     for _ in $(seq 1 240); do

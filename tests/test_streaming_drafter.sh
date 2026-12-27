@@ -9,8 +9,8 @@
 # (echo-heavy code rename) so the drafter's verify path is well exercised.
 #
 # Default pair (Apple Silicon, ~3.3 GB peak RSS):
-#   target  = ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit
-#   drafter = ~/.mlx-serve/models/mlx-community/gemma-4-E4B-it-assistant-bf16
+#   target  = ~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit
+#   drafter = ~/.lesto/models/mlx-community/gemma-4-E4B-it-assistant-bf16
 #
 # Override with env vars:
 #   DRAFTER_TEST_TARGET=/path/to/gemma-4-target
@@ -30,8 +30,8 @@ GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 
-TARGET="${DRAFTER_TEST_TARGET:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}"
-DRAFTER="${DRAFTER_TEST_DRAFTER:-$HOME/.mlx-serve/models/mlx-community/gemma-4-E4B-it-assistant-bf16}"
+TARGET="${DRAFTER_TEST_TARGET:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit}"
+DRAFTER="${DRAFTER_TEST_DRAFTER:-$HOME/.lesto/models/mlx-community/gemma-4-E4B-it-assistant-bf16}"
 
 if [ ! -d "$TARGET" ]; then
     echo -e "${YELLOW}SKIP${NC} test_streaming_drafter: target directory not found ($TARGET)."
@@ -52,7 +52,7 @@ if [ "$DRAFTER_TYPE" != "gemma4_assistant" ]; then
     exit 1
 fi
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found. Build with 'zig build -Doptimize=ReleaseFast'."
     exit 1
@@ -123,7 +123,7 @@ run_request() {
     payload=$(python3 -c "
 import json
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': '''$PROMPT'''}],
     'max_tokens': 96,
     'temperature': 0.0,
@@ -152,7 +152,7 @@ echo "  drafter: $DRAFTER"
 echo "  prompt:  <echo-heavy code rename>"
 echo
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 
 # Reference: regular streaming, no drafter — what the streamed bytes SHOULD look like.

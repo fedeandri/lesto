@@ -16,7 +16,7 @@
 #   MODEL    Path to any MLX model dir. Default: Gemma 4 E4B 4-bit under
 #            any model root (tests/_lib_models.sh). Skipped if missing.
 #   PORT     Server port. Default 19101.
-#   BINARY   Path to mlx-serve. Default ./zig-out/bin/lesto.
+#   BINARY   Path to lesto. Default ./zig-out/bin/lesto.
 
 set -uo pipefail
 
@@ -27,17 +27,17 @@ MODEL="${MODEL:-$(find_model mlx-community/gemma-4-e4b-it-4bit)}"
 BASE="http://127.0.0.1:$PORT"
 
 [ -d "$MODEL" ] || { echo "SKIP: model dir missing: $MODEL"; exit 0; }
-[ -x "$BIN" ]   || { echo "fail: build mlx-serve first ($BIN)"; exit 1; }
+[ -x "$BIN" ]   || { echo "fail: build lesto first ($BIN)"; exit 1; }
 command -v jq >/dev/null || { echo "needs jq"; exit 1; }
 
-pkill -9 -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+pkill -9 -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
 sleep 1
 
 LOG="$(mktemp)"
 SERVER_PID=""
 cleanup() {
     [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
-    pkill -9 -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+    pkill -9 -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
     rm -f "$LOG"
 }
 trap cleanup EXIT INT TERM

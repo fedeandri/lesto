@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run a coding agent (pi) on a task against an mlx-serve you already started, N times.
+# Run a coding agent (pi) on a task against an lesto you already started, N times.
 #
 #   tests/agent_eval/run.sh <task> <label> [url] [runs]
 #   tests/agent_eval/run.sh voxel-pagoda mixed48 http://127.0.0.1:8080 2
@@ -28,8 +28,8 @@ for n in $(seq 1 "$RUNS"); do
   i=1; while [ -e "$OUT/$TASK/$LABEL-$i" ]; do i=$((i + 1)); done
   dir=$OUT/$TASK/$LABEL-$i
   mkdir -p "$dir/project" "$dir/sessions" "$dir/home"
-  pi_dir=$dir/home/.mlx-serve/pi
-  mkdir -p "$dir/home/.mlx-serve" && cp -R "$PI_CONFIG_SRC" "$pi_dir" \
+  pi_dir=$dir/home/.lesto/pi
+  mkdir -p "$dir/home/.lesto" && cp -R "$PI_CONFIG_SRC" "$pi_dir" \
     || { echo "could not copy the pi config from $PI_CONFIG_SRC" >&2; exit 1; }
   echo "== $TASK/$LABEL-$i  model=$model  url=$URL"
   start=$(date +%s)

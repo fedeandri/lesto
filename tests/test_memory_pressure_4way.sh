@@ -5,7 +5,7 @@
 set -u
 PORT="${1:-11493}"
 BINARY="${BINARY:-./zig-out/bin/lesto}"
-MODEL="${MEMPRESS_TEST_MODEL:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e2b-it-4bit}"
+MODEL="${MEMPRESS_TEST_MODEL:-$HOME/.lesto/models/mlx-community/gemma-4-e2b-it-4bit}"
 CEILING_MB="${MEMPRESS_CEILING_MB:-2600}"
 WORK="$(mktemp -d)"; SERVER_PID=""
 cleanup() { [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null; rm -rf "$WORK"; }
@@ -13,7 +13,7 @@ trap cleanup EXIT
 [ -x "$BINARY" ] || { echo "[fail] build first"; exit 1; }
 [ -d "$MODEL" ] || { echo "[skip] no model at $MODEL"; exit 0; }
 
-MLX_SERVE_GPU_CEILING_MB=$CEILING_MB "$BINARY" --model "$MODEL" --serve --host 127.0.0.1 --port "$PORT" --ctx-size 65536 > "$WORK/server.log" 2>&1 &
+LESTO_GPU_CEILING_MB=$CEILING_MB "$BINARY" --model "$MODEL" --serve --host 127.0.0.1 --port "$PORT" --ctx-size 65536 > "$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 90); do curl -sf -m 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 1; done
 

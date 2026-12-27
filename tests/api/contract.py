@@ -10,7 +10,7 @@ the SSD test and the `--env` entries added to the environment), so one command t
 
 Per test it prints `PASS <name>` or `FAIL <name>: <why>` and appends `{"test", "ok", "seconds"}` to `--rows`. Last line
 `contract: <passed> of <total> passed`. Exit 0 when all pass, 1 when any fails, 2 when it could not test (the port is
-held, a server does not answer `GET /v1/models` within 600 s, or `~/.mlx-serve/kv-cache` exists at start).
+held or a server does not answer `GET /v1/models` within 600 s). All servers share one temporary home.
 
 Every request is greedy (`temperature: 0`) with `enable_thinking` false unless a test says otherwise. Prompts are built in
 code from neutral filler: no data file and no text from any bench or session.
@@ -25,24 +25,23 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 HOST = "127.0.0.1"
-KV_CACHE = Path.home() / ".mlx-serve" / "kv-cache"
-MLX_SERVE_DIR = Path.home() / ".mlx-serve"
 READY_TIMEOUT_S = 600
 REQUEST_TIMEOUT_S = 900
 # Environment switches that change engine behaviour; cleared so only --env decides (a copy of the job scripts' unset list).
 UNSET = (
-    "MLX_SERVE_KV_REUSE_OFF MLX_SERVE_SEAM_ROUTER_NORM_OFF MLX_SERVE_ROUTER_KERNEL_OFF MLX_SERVE_ROUTER_KERNEL_CHECK "
-    "MLX_SERVE_LATIN_HEAD_OFF MLX_SERVE_QK_JOINED_OFF MLX_SERVE_HEAD_TAIL_OFF MLX_SERVE_KV_WRITE_IN_PLACE_OFF "
-    "MLX_SERVE_MOE_DOWN_ROWS4_OFF MLX_SERVE_LAYER_PREFETCH_OFF "
-    "MLX_SERVE_MOE_SHORT_PREFILL_ONE_EVAL_OFF MLX_SERVE_MOE_PREFILL_REDUCE_2816_OFF "
-    "MLX_SERVE_MOE_PREFILL_FUSED_OFF MLX_SERVE_MOE_PREFILL_FUSED_CHECK "
-    "MLX_SERVE_DECODE_OPS_ONLY_COMMIT_OFF MLX_SERVE_KEEP_WARM_OFF MLX_SERVE_KEEP_WARM_MS MLX_SERVE_TOPK_SCHEDULE "
-    "MLX_MAX_OPS_PER_BUFFER MLX_MAX_MB_PER_BUFFER MLX_SERVE_SIMD_QMM_DECODE MLX_SDPA_BLOCKS "
-    "MLX_SDPA_D512_MIN_KL MLX_SERVE_MOE_AFFINE4 MLX_SERVE_MOE_BANK_VIEWS"
+    "LESTO_KV_REUSE_OFF LESTO_SEAM_ROUTER_NORM_OFF LESTO_ROUTER_KERNEL_OFF LESTO_ROUTER_KERNEL_CHECK "
+    "LESTO_LATIN_HEAD_OFF LESTO_QK_JOINED_OFF LESTO_HEAD_TAIL_OFF LESTO_KV_WRITE_IN_PLACE_OFF "
+    "LESTO_MOE_DOWN_ROWS4_OFF LESTO_LAYER_PREFETCH_OFF "
+    "LESTO_MOE_SHORT_PREFILL_ONE_EVAL_OFF LESTO_MOE_PREFILL_REDUCE_2816_OFF "
+    "LESTO_MOE_PREFILL_FUSED_OFF LESTO_MOE_PREFILL_FUSED_CHECK "
+    "LESTO_DECODE_OPS_ONLY_COMMIT_OFF LESTO_KEEP_WARM_OFF LESTO_KEEP_WARM_MS LESTO_TOPK_SCHEDULE "
+    "MLX_MAX_OPS_PER_BUFFER MLX_MAX_MB_PER_BUFFER LESTO_SIMD_QMM_DECODE MLX_SDPA_BLOCKS "
+    "MLX_SDPA_D512_MIN_KL LESTO_MOE_AFFINE4"
 ).split()
 
 JSON_SCHEMA_TEST_SCHEMA = {
@@ -226,6 +225,7 @@ class Server:
         env = {k: v for k, v in os.environ.items() if k not in UNSET}
         env.update(self.args.env_map)
         env.update(self.extra_env)
+        env["HOME"] = self.args.home
         cmd = [self.args.binary, "serve", "--model", self.args.model, "--host", HOST, "--port", str(self.args.port),
                "--prefill-chunk", "2048", "--no-pld", *self.extra_args]
         self.log_file = None
@@ -518,12 +518,12 @@ def list_tree(root):
     return out
 
 
-def clean_kv_cache(first_listing, root=None, binary=None):
-    """Remove what the SSD test wrote under `root` (default ~/.mlx-serve/kv-cache). `first_listing` is the listing
+def clean_kv_cache(first_listing, root, binary=None):
+    """Remove what the SSD test wrote under `root` in the temporary home. `first_listing` is the listing
     taken right after server 1 exited, or None when it never exited cleanly; `binary` is the tested binary, whose name
     other_servers_running also looks for. Returns the problems, each naming what was left in place and why; an empty
     list means the directory is gone or held nothing of ours that could not go."""
-    root = Path(root) if root is not None else KV_CACHE
+    root = Path(root)
     if not root.exists():
         return []
     running, detail = other_servers_running(binary)
@@ -560,7 +560,7 @@ def t_ssd_tier(ctx):
     # About 1,000 tokens: the filler runs at about 16 tokens a sentence.
     body = chat_body(ctx.model, [{"role": "user", "content": filler(62) + " Reply with the single word ready."}], max_tokens=64)
     first_listing = None  # taken right after server 1 exits, before any assertion can end the test
-    created_root = not MLX_SERVE_DIR.exists()
+    kv_cache = Path(args.home) / ".lesto" / "kv-cache"
     failure = None
     try:
         s1 = Server(args, "ssd-1.log", ["--prefix-cache-disk", "2GB"]).start()
@@ -570,7 +570,7 @@ def t_ssd_tier(ctx):
         expect(is_count(prompt_tokens, 500), f"prompt_tokens {prompt_tokens!r} is not a count of at least 500 (the test needs about 1,000)")
         reply1 = b1["choices"][0]["message"]["content"]
         rc1 = s1.stop(grace=90)
-        first_listing = list_tree(KV_CACHE) if KV_CACHE.exists() else set()
+        first_listing = list_tree(kv_cache) if kv_cache.exists() else set()
         expect(not s1.killed, "server 1 did not exit within 90 s of SIGTERM (SIGKILL needed)")
         expect(rc1 == 0, f"server 1 exited with status {rc1} after SIGTERM, expected 0")
         text = s1.log_text()
@@ -582,7 +582,7 @@ def t_ssd_tier(ctx):
         expect(m, "no '[disk-cache] shutdown persist: <n> written' line in ssd-1.log (the SIGTERM flush did not run)")
         completed = len(re.findall(r"\[disk-cache\] e\d+ complete on disk", text))
         expect(int(m.group(1)) + completed >= 1, "no slice reached disk: shutdown persist wrote 0 and no 'complete on disk' line in ssd-1.log")
-        expect(any(p.endswith(".safetensors") for p in first_listing), "no .safetensors file under ~/.mlx-serve/kv-cache after server 1 exited")
+        expect(any(p.endswith(".safetensors") for p in first_listing), "no .safetensors file under ~/.lesto/kv-cache after server 1 exited")
         s2 = Server(args, "ssd-2.log", ["--prefix-cache-disk", "2GB"]).start()
         status, _, b2 = http_json(args.port, "POST", "/v1/chat/completions", body)
         expect(status == 200, f"server 2 status {status}: {b2}")
@@ -596,12 +596,7 @@ def t_ssd_tier(ctx):
         raise
     finally:
         stop_all()
-        leftovers = clean_kv_cache(first_listing, binary=args.binary)
-        if created_root:
-            try:
-                MLX_SERVE_DIR.rmdir()
-            except OSError:
-                pass
+        leftovers = clean_kv_cache(first_listing, kv_cache, binary=args.binary)
         if leftovers:
             text = "SSD cache cleanup incomplete: " + "; ".join(leftovers)
             if failure is None:
@@ -721,9 +716,11 @@ def main(argv):
         print("could not test: the binary is not executable")
         return 2
     Path(args.log_dir).mkdir(parents=True, exist_ok=True)
-    if KV_CACHE.exists():
-        print(f"could not test: {KV_CACHE} exists (someone else's SSD cache; this test never deletes what it did not write)")
-        return 2
+    with tempfile.TemporaryDirectory(prefix="lesto-contract-") as args.home:
+        return run(args)
+
+
+def run(args):
     results = []
     ctx = Ctx()
     ctx.args = args

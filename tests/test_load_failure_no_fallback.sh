@@ -14,7 +14,7 @@
 
 set -u
 
-MODEL=${1:-~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}
+MODEL=${1:-~/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}
 PORT=${2:-8133}
 BASE="http://127.0.0.1:$PORT"
 PASS=0
@@ -29,7 +29,7 @@ if [ ! -x "./zig-out/bin/lesto" ]; then
 fi
 command -v jq >/dev/null 2>&1 || { echo "FAIL: jq is required"; exit 1; }
 
-WORK=$(mktemp -d /tmp/mlx-serve-585.XXXXXX)
+WORK=$(mktemp -d /tmp/lesto-585.XXXXXX)
 GOOD="$WORK/test/good"
 BROKEN="$WORK/test/broken"
 mkdir -p "$GOOD" "$BROKEN"
@@ -66,7 +66,7 @@ echo "=== a failed load is never answered by another model ==="
 
 # The app's launch shape: the broken pack as --model beside a good one in --model-dir.
 ./zig-out/bin/lesto --model "$BROKEN" --model-dir "$WORK" --serve --port $PORT --host 127.0.0.1 \
-    >/tmp/mlx-serve-585-boot.log 2>&1 &
+    >/tmp/lesto-585-boot.log 2>&1 &
 BOOT_PID=$!
 for i in $(seq 1 300); do kill -0 $BOOT_PID 2>/dev/null || break; sleep 1; done
 if kill -0 $BOOT_PID 2>/dev/null; then
@@ -74,15 +74,15 @@ if kill -0 $BOOT_PID 2>/dev/null; then
     run_test "a failed --model load exits the process" FAIL "still running after 300s"
 else
     wait $BOOT_PID; RC=$?
-    if [ "$RC" -ne 0 ] && grep -q "MissingWeight" /tmp/mlx-serve-585-boot.log; then
+    if [ "$RC" -ne 0 ] && grep -q "MissingWeight" /tmp/lesto-585-boot.log; then
         run_test "a failed --model load exits the process" PASS ""
     else
-        run_test "a failed --model load exits the process" FAIL "exit $RC: $(tail -2 /tmp/mlx-serve-585-boot.log)"
+        run_test "a failed --model load exits the process" FAIL "exit $RC: $(tail -2 /tmp/lesto-585-boot.log)"
     fi
 fi
 
 ./zig-out/bin/lesto --model "$GOOD" --model-dir "$WORK" --serve --port $PORT --host 127.0.0.1 \
-    --log-level info >/tmp/mlx-serve-585.log 2>&1 &
+    --log-level info >/tmp/lesto-585.log 2>&1 &
 SERVER_PID=$!
 cleanup() { kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; rm -rf "$WORK"; }
 trap cleanup EXIT
@@ -96,10 +96,10 @@ done
 
 # expect <label> <url path> <json body> <want http code> [want body substring]
 expect() {
-    CODE=$(curl -s -o /tmp/mlx-serve-585-body.json -w '%{http_code}' -m 600 "$BASE$2" \
+    CODE=$(curl -s -o /tmp/lesto-585-body.json -w '%{http_code}' -m 600 "$BASE$2" \
         -H "Content-Type: application/json" -d "$3")
-    BODY=$(head -c 200 /tmp/mlx-serve-585-body.json)
-    if [ "$CODE" = "$4" ] && { [ -z "${5:-}" ] || grep -q "$5" /tmp/mlx-serve-585-body.json; }; then
+    BODY=$(head -c 200 /tmp/lesto-585-body.json)
+    if [ "$CODE" = "$4" ] && { [ -z "${5:-}" ] || grep -q "$5" /tmp/lesto-585-body.json; }; then
         run_test "$1" PASS ""
     else
         run_test "$1" FAIL "got HTTP $CODE: $BODY"
@@ -115,7 +115,7 @@ expect "chat by an unregistered PATH is a 404" /v1/chat/completions "$(chat "$WO
 
 # The rest still works, and the failed load did not steal the default.
 expect "chat by the good pack's PATH answers" /v1/chat/completions "$(chat "$GOOD")" 200
-expect "the mlx-serve alias still answers" /v1/chat/completions "$(chat mlx-serve)" 200
+expect "the lesto alias still answers" /v1/chat/completions "$(chat lesto)" 200
 expect "an SDK name still falls back to the default" /v1/chat/completions "$(chat gpt-4)" 200
 
 echo ""

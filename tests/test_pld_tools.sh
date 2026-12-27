@@ -16,7 +16,7 @@
 #
 # Requires:
 #   - A built lesto binary (zig build -Doptimize=ReleaseFast)
-#   - PLD_TEST_MODEL or ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit
+#   - PLD_TEST_MODEL or ~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit
 #
 # Usage: ./tests/test_pld_tools.sh [port]
 
@@ -29,12 +29,12 @@ GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 
-MODEL="${PLD_TEST_MODEL:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}"
+MODEL="${PLD_TEST_MODEL:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit}"
 if [ ! -d "$MODEL" ]; then
     echo -e "${YELLOW}SKIP${NC} test_pld_tools: model directory not found."
     exit 0
 fi
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found. Build with 'zig build -Doptimize=ReleaseFast'."
     exit 1
@@ -85,7 +85,7 @@ trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
 tool_request() {
     local extra="$1"
     curl -s -m 120 "$BASE/v1/chat/completions" -H 'Content-Type: application/json' -d "{
-      \"model\":\"mlx-serve\",\"temperature\":0,\"max_tokens\":128,$extra
+      \"model\":\"lesto\",\"temperature\":0,\"max_tokens\":128,$extra
       \"tools\":$TOOLS_CC,
       \"messages\":[{\"role\":\"user\",\"content\":\"$TOOL_PROMPT\"}]}"
 }
@@ -102,7 +102,7 @@ print(tc['function']['name'] + '|' + json.dumps(args, sort_keys=True))"
 echo_request() {
     local extra="$1"
     curl -s -m 120 "$BASE/v1/chat/completions" -H 'Content-Type: application/json' -d "{
-      \"model\":\"mlx-serve\",\"temperature\":0,\"max_tokens\":96,$extra
+      \"model\":\"lesto\",\"temperature\":0,\"max_tokens\":96,$extra
       \"tools\":$TOOLS_CC,
       \"messages\":[{\"role\":\"user\",\"content\":\"$ECHO_PROMPT\"}]}" \
     | python3 -c "import sys,json; print(json.load(sys.stdin)['choices'][0]['message'].get('content') or '')"

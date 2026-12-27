@@ -3,8 +3,8 @@
 //! 1.8 to 2.4 GHz instead of 4.4, the same graph build of a step took 1.58 ms instead of 0.72, and a turn that follows at once
 //! lost 15 ms to its first token. A spinning process removed that loss, and a higher QoS class did not, so the clock
 //! follows demand. A thread here spins while a turn is active and for a short window
-//! after the last activity (MLX_SERVE_KEEP_WARM_MS, default 500), then sleeps in 1 ms naps until the next activity.
-//! MLX_SERVE_KEEP_WARM_OFF=1 turns it off. It changes no computation, only how busy one core is.
+//! after the last activity (LESTO_KEEP_WARM_MS, default 500), then sleeps in 1 ms naps until the next activity.
+//! LESTO_KEEP_WARM_OFF=1 turns it off. It changes no computation, only how busy one core is.
 const std = @import("std");
 const builtin = @import("builtin");
 const crt = @import("crt.zig");
@@ -20,7 +20,7 @@ var spun_ms = std.atomic.Value(u64).init(0);
 var touches = std.atomic.Value(u64).init(0);
 
 fn windowMs() i64 {
-    const raw = std.c.getenv("MLX_SERVE_KEEP_WARM_MS") orelse return DEFAULT_WINDOW_MS;
+    const raw = std.c.getenv("LESTO_KEEP_WARM_MS") orelse return DEFAULT_WINDOW_MS;
     const v = std.fmt.parseInt(i64, std.mem.span(raw), 10) catch return DEFAULT_WINDOW_MS;
     return if (v > 0) v else DEFAULT_WINDOW_MS;
 }
@@ -40,7 +40,7 @@ pub fn touch() void {
 
 fn start(window: i64) void {
     if (state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) return;
-    if (builtin.os.tag != .macos or std.c.getenv("MLX_SERVE_KEEP_WARM_OFF") != null) {
+    if (builtin.os.tag != .macos or std.c.getenv("LESTO_KEEP_WARM_OFF") != null) {
         state.store(2, .release);
         return;
     }
@@ -50,7 +50,7 @@ fn start(window: i64) void {
         return;
     };
     t.detach();
-    log.info("[keep-warm] a thread keeps one CPU core busy during turns and {d} ms after (MLX_SERVE_KEEP_WARM_OFF=1 turns it off)\n", .{window});
+    log.info("[keep-warm] a thread keeps one CPU core busy during turns and {d} ms after (LESTO_KEEP_WARM_OFF=1 turns it off)\n", .{window});
 }
 
 fn loop(window: i64) void {
@@ -80,7 +80,7 @@ fn waitSpunAbove(above: u64) bool {
 
 test "keep-warm spins after activity and stops once the window has passed" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
-    if (std.c.getenv("MLX_SERVE_KEEP_WARM_OFF") != null) return error.SkipZigTest;
+    if (std.c.getenv("LESTO_KEEP_WARM_OFF") != null) return error.SkipZigTest;
     const before = spun_ms.load(.monotonic);
     _ = last_ms.fetchMax(crt.monotonicMs(), .acq_rel);
     start(100);

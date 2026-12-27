@@ -1,4 +1,4 @@
-//! Fused per-row verify attention (lab row 175dr3va, MLX_SERVE_VERIFY_ATTN_ROWS, on by default in a drafter verify on the MoE target): every row of a 2-to-8-row
+//! Fused per-row verify attention (lab row 175dr3va, LESTO_VERIFY_ATTN_ROWS, on by default in a drafter verify on the MoE target): every row of a 2-to-8-row
 //! verify block gets exactly the attention the one-row decode step computes at its position, in one or two dispatches
 //! for all rows instead of one MLX call a row (`sdpaRowsAsDecode` in transformer.zig, which stays the fallback).
 //!
@@ -563,7 +563,7 @@ pub var race_override: bool = false;
 pub var race_taken: u64 = 0;
 pub var race_declined: u64 = 0;
 
-/// Serving's switch for the paired-head pass 1 (transformer.zig `verifyAttnPass1Paired`, MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED):
+/// Serving's switch for the paired-head pass 1 (transformer.zig `verifyAttnPass1Paired`, LESTO_VERIFY_ATTN_PASS1_PAIRED):
 /// set before each served `sdpa` call and cleared after it; while on, `runPass1` offers each call to the race hook's kernel,
 /// as `race_override` does in the tests.
 pub var served_pass1_paired: bool = false;

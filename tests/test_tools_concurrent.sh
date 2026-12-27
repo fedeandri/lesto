@@ -34,7 +34,7 @@ bad() { echo -e "  ${RED}FAIL${NC} $1"; shift; for l in "$@"; do echo "        $
 
 LOG=$(mktemp /tmp/tools_conc.XXXXXX)
 OUTDIR=$(mktemp -d /tmp/tools_conc_out.XXXXXX)
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null; sleep 1
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null; sleep 1
 ./zig-out/bin/lesto --model "$MODEL" --serve --port "$PORT" \
     --max-concurrent 8 --log-level debug > "$LOG" 2>&1 &
 SERVER_PID=$!
@@ -55,7 +55,7 @@ for i in $(seq 0 $((N-1))); do
     python3 - "$BASE" "$TOK" "$OUTDIR/$i.json" <<'PY' &
 import json, sys, urllib.request
 base, tok, out = sys.argv[1], sys.argv[2], sys.argv[3]
-body = {"model": "mlx-serve",
+body = {"model": "lesto",
         "messages": [{"role": "user", "content":
             "The session code is %s. Call write_file exactly once to save the session "
             "code to notes.txt, putting the code in the content argument." % tok}],
@@ -148,7 +148,7 @@ else
 fi
 
 R=$(curl -sf -m 60 "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
-    -d '{"model":"mlx-serve","messages":[{"role":"user","content":"Say OK."}],"max_tokens":8,"temperature":0}' 2>/dev/null)
+    -d '{"model":"lesto","messages":[{"role":"user","content":"Say OK."}],"max_tokens":8,"temperature":0}' 2>/dev/null)
 [ -n "$R" ] && ok "server still functional after the concurrent round" \
             || bad "server unresponsive after the concurrent round"
 

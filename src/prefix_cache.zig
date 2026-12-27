@@ -187,13 +187,13 @@ pub fn warmEnvCaches() void {
     _ = restoreMoveEnabled();
 }
 
-/// SSD-first prefix cache mode (`MLX_SERVE_PREFIX_SSD_FIRST=0` restores RAM-first); armed only
+/// SSD-first prefix cache mode (`LESTO_PREFIX_SSD_FIRST=0` restores RAM-first); armed only
 /// where `ModelConfig.ssdFirstCapable()`.
 pub fn ssdFirstEnabled() bool {
     if (ssd_first_override) |v| return v;
     if (ssd_first_env_cached) |v| return v;
     const v = blk: {
-        const raw = std.c.getenv("MLX_SERVE_PREFIX_SSD_FIRST") orelse break :blk true;
+        const raw = std.c.getenv("LESTO_PREFIX_SSD_FIRST") orelse break :blk true;
         break :blk !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0");
     };
     ssd_first_env_cached = v;
@@ -204,14 +204,14 @@ var restore_move_env_cached: ?bool = null;
 /// Test/bench override for `restoreMoveEnabled()`. Null = read the environment.
 pub var restore_move_override: ?bool = null;
 
-/// Restore by move. `MLX_SERVE_RESTORE_MOVE=0` restores the refcount share whose first append
+/// Restore by move. `LESTO_RESTORE_MOVE=0` restores the refcount share whose first append
 /// copies the whole prefix. Armed where `HotPrefixCache.ssd_first` is, or on demand when a share
 /// does not fit (`checkoutRestored`).
 pub fn restoreMoveEnabled() bool {
     if (restore_move_override) |v| return v;
     if (restore_move_env_cached) |v| return v;
     const v = blk: {
-        const raw = std.c.getenv("MLX_SERVE_RESTORE_MOVE") orelse break :blk true;
+        const raw = std.c.getenv("LESTO_RESTORE_MOVE") orelse break :blk true;
         break :blk !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0");
     };
     restore_move_env_cached = v;
@@ -222,13 +222,13 @@ var budget_trim_no_copy_env_cached: ?bool = null;
 /// Test override for `budgetTrimNoCopyEnabled()`. Null = read the environment.
 pub var budget_trim_no_copy_override: ?bool = null;
 
-/// `MLX_SERVE_BUDGET_TRIM_NO_COPY=1` commits a self-length budget trim (one that sheds only capacity rows)
+/// `LESTO_BUDGET_TRIM_NO_COPY=1` commits a self-length budget trim (one that sheds only capacity rows)
 /// without the copy when the rows in use fit the budget. Off (unset or any other value): the copy, as before.
 pub fn budgetTrimNoCopyEnabled() bool {
     if (budget_trim_no_copy_override) |v| return v;
     if (budget_trim_no_copy_env_cached) |v| return v;
     const v = blk: {
-        const raw = std.c.getenv("MLX_SERVE_BUDGET_TRIM_NO_COPY") orelse break :blk false;
+        const raw = std.c.getenv("LESTO_BUDGET_TRIM_NO_COPY") orelse break :blk false;
         break :blk std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1");
     };
     budget_trim_no_copy_env_cached = v;
@@ -522,6 +522,7 @@ pub const HotPrefixCache = struct {
         var total: u64 = 0;
         for (snap.entries) |e| {
             if (!e.initialized) continue;
+            total += e.sinkBytes();
             total += @as(u64, mlx.mlx_array_size(e.keys)) * @as(u64, mlx.mlx_array_itemsize(e.keys));
             total += @as(u64, mlx.mlx_array_size(e.values)) * @as(u64, mlx.mlx_array_itemsize(e.values));
             if (snap.config.scheme != .off) {
@@ -558,10 +559,12 @@ pub const HotPrefixCache = struct {
     /// The bytes a `trimmedCopy` at `len` holds, array by array: each layer's rows up to `len`
     /// past its base, priced from the array's own shape. Host metadata reads only.
     fn snapshotUsedBytesAt(snap: *const KVCacheSnapshot, len: usize) u64 {
+        const from_sink = len != 0 and len <= transformer_mod.SLIDING_RING_SINK_ROWS and len <= snap.sinkRows();
         var total: u64 = 0;
         for (snap.entries) |e| {
             if (!e.initialized) continue;
-            const kept_rows: u64 = @min(e.offset, len) -| e.base;
+            if (!from_sink) total += e.sinkBytes();
+            const kept_rows: u64 = @min(e.offset, len) -| (if (from_sink) 0 else e.base);
             inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
                 if (arr.ctx != null and mlx.mlx_array_ndim(arr) > 2) {
                     const rows: u64 = @intCast(mlx.mlx_array_shape(arr)[2]);
@@ -580,8 +583,28 @@ pub const HotPrefixCache = struct {
     fn trimLenForBudget(
         budget: u64,
         limit: usize,
-        row_bytes: u64,
+        snap: *const KVCacheSnapshot,
     ) ?usize {
+        const floor = snap.ringFloor();
+        if (floor != 0) {
+            // A ring contributes only its resident rows, not one row for
+            // every token before its base. The exact trimmed bill is monotone
+            // even when different layers have different bases or offsets.
+            var lo = @max(floor, MIN_CANCELLED_COMMIT_TOKENS);
+            if (lo > limit or snapshotUsedBytesAt(snap, lo) > budget) {
+                // Below the gap, trimmedCopy turns the sink into an ordinary prefix.
+                const short = @min(limit, snap.sinkRows());
+                if (short < MIN_CANCELLED_COMMIT_TOKENS or snapshotUsedBytesAt(snap, short) > budget) return null;
+                return short;
+            }
+            var hi = limit;
+            while (lo < hi) {
+                const mid = lo + (hi - lo + 1) / 2;
+                if (snapshotUsedBytesAt(snap, mid) <= budget) lo = mid else hi = mid - 1;
+            }
+            return lo;
+        }
+        const row_bytes = snapshotRowBytes(snap);
         if (row_bytes == 0) return null;
         const fit: usize = @intCast(budget / row_bytes);
         const len = @min(fit, limit);
@@ -638,10 +661,16 @@ pub const HotPrefixCache = struct {
         return m.shared;
     }
 
-    /// A sliding ring restores only where it still holds the window behind the match; a full
-    /// match restores one token short.
+    /// A full match re-forwards the last token. The remaining prefix must
+    /// either fit in the sink or have its window in the resident tail.
     fn ringRestores(snap: *const KVCacheSnapshot, matched: usize, prompt_len: usize) bool {
-        return matched - @intFromBool(matched == prompt_len and matched > 0) >= snap.ringFloor();
+        const restored = matched - @intFromBool(matched == prompt_len and matched > 0);
+        const floor = snap.ringFloor();
+        if (restored >= floor) return true;
+        const sink = snap.sinkRows();
+        if (sink != 0 and restored <= sink) return true;
+        log.debug("  [hot-cache] sliding ring refuses match {d} (floor {d}, restore {d})\n", .{ matched, floor, restored });
+        return false;
     }
 
     fn findBestMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig) ?struct { idx: usize, shared: usize } {
@@ -721,9 +750,7 @@ pub const HotPrefixCache = struct {
             // agree reads its media rows back, one that diverges stops below
             // the first item whose start or pixel key differs, and a text turn
             // clamps at every media entry's first item exactly like the old
-            // tier-wide `disk_limit` did. A row AT a placeholder is restored
-            // only under an agreeing span list — the same pixels, so the
-            // restored row IS what the vision splice would have produced.
+            // tier-wide `disk_limit` did.
             const dm = d.bestMatch(prompt_ids, has_tools, target_cache.config, media) orelse {
                 // Silent no-entry misses are why a 40 GB disk tier looked
                 // dead in a live post-mortem (2026-09-07): nothing in the
@@ -1070,8 +1097,7 @@ pub const HotPrefixCache = struct {
             var decline: TrimDecline = .no_restorable_prefix;
             var decline_err: ?anyerror = null;
             trim_blk: while (true) {
-                const row_bytes = snapshotRowBytes(&new_snap);
-                const tl = trimLenForBudget(self.max_kv_bytes, tokens.len, row_bytes) orelse break :trim_blk;
+                const tl = trimLenForBudget(self.max_kv_bytes, tokens.len, &new_snap) orelse break :trim_blk;
                 // One-shot: when the resident covered entry already retains
                 // the trim target, keep it and drop the candidate — the
                 // target is budget-derived and stable, so replacing would
@@ -1101,7 +1127,7 @@ pub const HotPrefixCache = struct {
                 // live KV, as an under-budget commit's does) instead of copying it, priced at what the copy
                 // would hold. The rest is the copy's path: the speculative payloads are dropped and the
                 // entry's tokens and media are the target's, so its key and accounting match the copy's.
-                if (budgetTrimNoCopyEnabled() and tl == tokens.len) {
+                if (budgetTrimNoCopyEnabled() and tl == tokens.len and tl >= new_snap.ringFloor()) {
                     const used = snapshotUsedBytesAt(&new_snap, tl);
                     if (used <= self.max_kv_bytes) {
                         if (new_dflash) |*d| {
@@ -5358,7 +5384,7 @@ fn budgetTrimNoCopySelfLengthBudget(src: *KVCache) !u64 {
     const budget = HotPrefixCache.snapshotUsedBytesAt(&probe, 600);
     // The setup is the case: capacity over the budget, the trim target the candidate's own length.
     try testing.expect(HotPrefixCache.snapshotBytes(&probe) > budget);
-    try testing.expectEqual(@as(?usize, 600), HotPrefixCache.trimLenForBudget(budget, 600, HotPrefixCache.snapshotRowBytes(&probe)));
+    try testing.expectEqual(@as(?usize, 600), HotPrefixCache.trimLenForBudget(budget, 600, &probe));
     return budget;
 }
 
@@ -5457,7 +5483,7 @@ test "budget-trim: a trim below the candidate's own length still copies with the
     try testing.expectEqual(budget, HotPrefixCache.snapshotBytes(&hc.entries.items[0].snapshot));
 }
 
-test "budget-trim: the switch is off unless MLX_SERVE_BUDGET_TRIM_NO_COPY is 1" {
+test "budget-trim: the switch is off unless LESTO_BUDGET_TRIM_NO_COPY is 1" {
     try testing.expect(budget_trim_no_copy_override == null);
-    if (std.c.getenv("MLX_SERVE_BUDGET_TRIM_NO_COPY") == null) try testing.expect(!budgetTrimNoCopyEnabled());
+    if (std.c.getenv("LESTO_BUDGET_TRIM_NO_COPY") == null) try testing.expect(!budgetTrimNoCopyEnabled());
 }

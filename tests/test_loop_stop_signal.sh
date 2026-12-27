@@ -22,14 +22,14 @@
 # Needs any chat model — the prompt loops on all of them. Point LOOP_TEST_MODEL
 # at a small one to keep this cheap.
 #
-# Usage: LOOP_TEST_MODEL=~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit \
+# Usage: LOOP_TEST_MODEL=~/.lesto/models/mlx-community/gemma-4-e4b-it-4bit \
 #          ./tests/test_loop_stop_signal.sh [port]
 
 set -u
 
 PORT="${1:-11266}"
 BINARY="${BINARY:-./zig-out/bin/lesto}"
-MODEL="${LOOP_TEST_MODEL:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}"
+MODEL="${LOOP_TEST_MODEL:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}"
 PASS=0
 FAIL=0
 
@@ -51,12 +51,12 @@ check() {
 
 LOG="$(mktemp)"
 cleanup() {
-    pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+    pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
     rm -f "$LOG"
 }
 trap cleanup EXIT
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
 sleep 0.5
 "$BINARY" --model "$MODEL" --serve --port "$PORT" --log-file off --log-level info > "$LOG" 2>&1 &
 SRV=$!
@@ -164,10 +164,10 @@ curl -s "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: applicati
 # Without this the trim assertion above could pass because the model happened
 # to be terse. Same server, same prompt, trim disabled: the loop must come
 # back. Needs its own boot — the switch is read server-side, once.
-echo "[4/4] MLX_SERVE_LOOP_TRIM=0 restores the untrimmed body"
+echo "[4/4] LESTO_LOOP_TRIM=0 restores the untrimmed body"
 kill "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null
 sleep 1
-MLX_SERVE_LOOP_TRIM=0 "$BINARY" --model "$MODEL" --serve --port "$PORT" --log-file off > "$LOG.off" 2>&1 &
+LESTO_LOOP_TRIM=0 "$BINARY" --model "$MODEL" --serve --port "$PORT" --log-file off > "$LOG.off" 2>&1 &
 SRV=$!
 for _ in $(seq 1 240); do
     curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break

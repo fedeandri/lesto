@@ -20,7 +20,7 @@ zig-out/
 # but NOT a symlink, which is how an agent worktree's build-output links got
 # committed onto a branch, leaving lib/mlx pointing at itself. Ignore both spellings.
 /lib/mlx
-# Windows import libraries for the MSVC-built mlx-c (cross-compiled mlx-serve.exe)
+# Windows import libraries for the MSVC-built mlx-c (cross-compiled lesto.exe)
 /lib/mlx-win/
 /lib/.mlx-build/
 # Linux counterpart staging work dir (scripts/build-mlx-linux.sh)
@@ -34,8 +34,7 @@ zig-out/
 .build/
 app/.swiftpm/
 app/MLX Core.app/
-app/MLX-Serve.app/
-app/MLX Serve.app/
+app/Lesto.app/
 app/*.zip
 
 # macOS
@@ -50,7 +49,7 @@ scripts/__pycache__/
 mlx-logo.png
 transformer.o
 test_zig
-app/MLX-Serve.dmg
+app/Lesto.dmg
 server_err.log
 .vscode
 
@@ -79,10 +78,10 @@ tests/fixtures/ltx/
 /app/MLXCore.xcodeproj/
 tests/llmprobe-smoke-results/
 
-# Guest image build artifacts (`make export` in containers/agent-shell-mlxserve
+# Guest image build artifacts (`make export` in containers/agent-shell-lesto
 # regenerates them; ~137 MB — never checked in)
-containers/agent-shell-mlxserve/rootfs.tar.gz
-containers/agent-shell-mlxserve/rootfs.tar.gz.sha256
+containers/agent-shell-lesto/rootfs.tar.gz
+containers/agent-shell-lesto/rootfs.tar.gz.sha256
 
 # Local working notes, not project context. The mission log's TOP entry is the
 # session handoff — one file, so two copies of "where things stand" cannot

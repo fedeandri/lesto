@@ -1,4 +1,4 @@
-//! Per-model settings (`~/.mlx-serve/model-settings.json`): a request alias, context size, KV
+//! Per-model settings (`~/.lesto/model-settings.json`): a request alias, context size, KV
 //! quant and drafter that follow the MODEL, applied at every load construction
 //! site. Keyed by the model's absolute path (the model directory).
 //! The app edits the file; the server owns applying it. A malformed file is
@@ -106,9 +106,9 @@ pub const Settings = struct {
 };
 
 /// An alias is a bare request name: `@` is reserved for routing prefixes,
-/// `/` reads as an org/repo id, and "lesto" (or the old "mlx-serve") means the default.
+/// `/` reads as an org/repo id, and "lesto" means the default.
 pub fn validAlias(name: []const u8) bool {
-    if (name.len == 0 or name.len > 128 or std.mem.eql(u8, name, "lesto") or std.mem.eql(u8, name, "mlx-serve")) return false;
+    if (name.len == 0 or name.len > 128 or std.mem.eql(u8, name, "lesto")) return false;
     for (name) |c| if (c <= ' ' or c == '@' or c == '/' or c == '"' or c == '\\' or c == 0x7f) return false;
     return true;
 }
@@ -195,10 +195,10 @@ pub fn defaultPath(buf: []u8) []const u8 {
     return homeFile(buf, "model-settings.json");
 }
 
-/// `~/.mlx-serve/<name>`; "" when it does not fit `buf`.
+/// `~/.lesto/<name>`; "" when it does not fit `buf`.
 pub fn homeFile(buf: []u8, name: []const u8) []const u8 {
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
-    return std.fmt.bufPrint(buf, "{s}/.mlx-serve/{s}", .{ home, name }) catch "";
+    return std.fmt.bufPrint(buf, "{s}/.lesto/{s}", .{ home, name }) catch "";
 }
 
 /// The parsed file kept for the request path: re-stats at most once per
@@ -444,15 +444,15 @@ test "model_settings: drafter is off, auto or an absolute path; anything else is
 
 test "model_settings: an alias names its model path; an invalid alias names nothing" {
     var s = try parse(std.testing.allocator,
-        \\{"/m/a/": {"alias": "example"}, "/m/b": {"alias": "mlx-serve"}, "/m/c": {"alias": "x@peer"},
+        \\{"/m/a/": {"alias": "example"}, "/m/c": {"alias": "x@peer"},
         \\ "/m/h": {"alias": "lesto"}, "/m/d": {"alias": "org/x"}, "/m/e": {"alias": ""}, "/m/f": {"alias": 3}, "/m/g": {"alias": "two words"}}
     );
     defer s.deinit();
     try std.testing.expectEqualStrings("/m/a", s.pathForAlias("example").?);
     try std.testing.expectEqualStrings("example", s.aliasForPath("/m/a/").?);
-    for ([_][]const u8{ "lesto", "mlx-serve", "x@peer", "org/x", "", "3", "two words", "Example" }) |name|
+    for ([_][]const u8{ "lesto", "x@peer", "org/x", "", "3", "two words", "Example" }) |name|
         try std.testing.expect(s.pathForAlias(name) == null);
-    for ([_][]const u8{ "/m/h", "/m/b", "/m/c", "/m/d", "/m/e", "/m/f", "/m/g" }) |p|
+    for ([_][]const u8{ "/m/h", "/m/c", "/m/d", "/m/e", "/m/f", "/m/g" }) |p|
         try std.testing.expect(s.aliasForPath(p) == null);
     // An alias is a name, not a load setting.
     try std.testing.expect(s.lookup(std.testing.allocator, "/m/a").isEmpty());

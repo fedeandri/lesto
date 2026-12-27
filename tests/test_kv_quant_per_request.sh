@@ -19,11 +19,11 @@
 #
 # Usage:
 #   ./tests/test_kv_quant_per_request.sh [/path/to/model] [port]
-# Defaults: model = ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit, port = 8094.
+# Defaults: model = ~/.lesto/models/mlx-community/gemma-4-e4b-it-4bit, port = 8094.
 
 set -e
 
-MODEL="${1:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}"
+MODEL="${1:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}"
 PORT="${2:-8094}"
 BASE="http://127.0.0.1:$PORT"
 RED='\033[0;31m'
@@ -40,18 +40,18 @@ if [ ! -f "$MODEL/config.json" ]; then
     exit 1
 fi
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found. Build first with 'zig build -Doptimize=ReleaseFast'."
     exit 1
 fi
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 
 LOGFILE=$(mktemp)
 echo "  starting server (--kv-quant off, --prefix-cache-entries 4)..."
-"$BINARY" --model "$MODEL" --serve --port "$PORT" --kv-quant off --prefix-cache-entries 4 ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
+"$BINARY" --model "$MODEL" --serve --port "$PORT" --kv-quant off --prefix-cache-entries 4 ${LESTO_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
 SERVER_PID=$!
 
 cleanup() {
@@ -85,7 +85,7 @@ fire() {
     fi
     local body
     body=$(curl -s -X POST -H "Content-Type: application/json" \
-        -d "{\"model\":\"mlx-serve\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello in one short sentence.\"}],\"max_tokens\":32,\"temperature\":0.0,\"stream\":false${extra}}" \
+        -d "{\"model\":\"lesto\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello in one short sentence.\"}],\"max_tokens\":32,\"temperature\":0.0,\"stream\":false${extra}}" \
         "$BASE/v1/chat/completions")
     local content
     content=$(echo "$body" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('choices',[{}])[0].get('message',{}).get('content',''))" 2>/dev/null || echo "")

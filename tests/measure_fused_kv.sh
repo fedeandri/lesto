@@ -1,7 +1,7 @@
 #!/bin/bash
 # measure_fused_kv.sh — re-run the bench-prompt decode cell on Gemma 4 31B
 # and a 27B hybrid with --kv-attn-mode {dense,fused} and report side-by-side
-# tok/s. Targets the two archs where mlx-serve currently ties or loses to
+# tok/s. Targets the two archs where lesto currently ties or loses to
 # mlx-lm; the hypothesis is that the fused quantized-attention path closes
 # (or flips) the gap.
 #
@@ -35,7 +35,7 @@ CONFIGS=(
 if [[ ! -x "$BINARY" ]]; then
     echo "[fatal] binary missing: $BINARY"; exit 1
 fi
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" >/dev/null 2>&1 || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" >/dev/null 2>&1 || true
 sleep 1
 
 echo "# Fused KV-attention measurement — $(date '+%Y-%m-%d %H:%M')" > "$RESULTS"
@@ -73,7 +73,7 @@ run_cell() {
 
     # Warmup, then the bench prompt.
     local payload
-    payload=$(BENCH_PROMPT="$BENCH_PROMPT" MAX_TOKENS="$MAX_TOKENS" python3 -c 'import json,os; print(json.dumps({"model":"mlx-serve","messages":[{"role":"user","content":os.environ["BENCH_PROMPT"]}],"max_tokens":int(os.environ["MAX_TOKENS"]),"temperature":0.0}))')
+    payload=$(BENCH_PROMPT="$BENCH_PROMPT" MAX_TOKENS="$MAX_TOKENS" python3 -c 'import json,os; print(json.dumps({"model":"lesto","messages":[{"role":"user","content":os.environ["BENCH_PROMPT"]}],"max_tokens":int(os.environ["MAX_TOKENS"]),"temperature":0.0}))')
     # Warm.
     curl -sf -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' -d "$payload" >/dev/null 2>&1 || true
     local log_before
@@ -94,7 +94,7 @@ run_cell() {
     sleep 2
 }
 
-trap 'pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true' EXIT
+trap 'pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true' EXIT
 
 for m in "${MODELS[@]}"; do
     IFS='|' read -r name display path <<< "$m"

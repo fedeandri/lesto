@@ -25,4 +25,4 @@ The scripts in `tests/` drive a running server over HTTP and need a Gemma 4 mode
 
 ## Bug reports
 
-An issue helps most when it says what you expected and what happened, the model and its quantization, the macOS version and chip, and the server log (`--log-level debug`; the log file is under `~/.mlx-serve/logs/`).
+An issue helps most when it says what you expected and what happened, the model and its quantization, the macOS version and chip, and the server log (`--log-level debug`; the log file is under `~/.lesto/logs/`).

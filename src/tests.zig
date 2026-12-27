@@ -2,21 +2,26 @@
 // Run with: zig build test
 
 test {
+    _ = @import("dense_ne.zig");
     _ = @import("io_util.zig");
     _ = @import("log.zig");
     _ = @import("keep_warm.zig");
+    _ = @import("keep_resident.zig");
     _ = @import("os_mutex.zig");
     _ = @import("crt.zig");
     _ = @import("version.zig");
+    _ = @import("old_env_names.zig");
     _ = @import("chat.zig");
     _ = @import("format_corpus_test.zig");
-    _ = @import("ngram_lookup.zig");
     _ = @import("quant_rows.zig");
     _ = @import("server.zig");
     _ = @import("generation_settings.zig");
     _ = @import("model.zig");
     _ = @import("generate.zig");
     _ = @import("transformer.zig");
+    _ = @import("sliding_ring_test.zig");
+    _ = @import("sliding_ring_sink_test.zig");
+    _ = @import("sliding_ring_default_test.zig");
     _ = @import("kernel_table.zig");
     _ = @import("metal_lambda_guard.zig");
     _ = @import("tune_signals.zig");
@@ -28,6 +33,7 @@ test {
     _ = @import("qmv2.zig");
     _ = @import("moe_gather_ubench.zig");
     _ = @import("wide_rows_ubench.zig");
+    _ = @import("drafter_low_rank_head_test.zig");
     _ = @import("decode_lanes_ubench.zig");
     _ = @import("moe_affine4.zig");
     _ = @import("moe_gateup_race_ubench.zig");
@@ -46,6 +52,10 @@ test {
     _ = @import("row_attn.zig");
     _ = @import("verify_attn_rows.zig");
     _ = @import("verify_attn_race_ubench.zig");
+    _ = @import("drafter_mask_ubench.zig");
+    _ = @import("drafter_devkeys_ubench.zig");
+    _ = @import("draft_ahead_test.zig");
+    _ = @import("decode_attn_onerow_served.zig");
     _ = @import("keyed_sample.zig");
     _ = @import("qmv_nax2.zig");
     _ = @import("gather_qmm_nax.zig");
@@ -62,7 +72,6 @@ test {
     _ = @import("load_progress.zig");
     _ = @import("drafter.zig");
     _ = @import("dflash.zig");
-    _ = @import("dflash_policy.zig");
     _ = @import("round_cost.zig");
     _ = @import("tokenizer.zig");
     _ = @import("prefix_cache.zig");

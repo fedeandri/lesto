@@ -356,7 +356,7 @@ pub fn discoverModelsMany(io: std.Io, allocator: std.mem.Allocator, roots: []con
 /// Core scan over an already-open root. Two layouts are recognized:
 ///   <root>/<model>/config.json               → id "<model>"
 ///   <root>/<org>/<model>/config.json         → id "<org>/<model>"
-/// The second is the HF-style layout `~/.mlx-serve/models` uses (the app's
+/// The second is the HF-style layout `~/.lesto/models` uses (the app's
 /// DownloadManager writes there).
 pub fn discoverModelsInDir(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, model_dir: []const u8) !DiscoveryResult {
     var found = std.ArrayList(DiscoveredModel).empty;

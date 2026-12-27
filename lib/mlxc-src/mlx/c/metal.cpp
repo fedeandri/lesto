@@ -48,6 +48,20 @@ extern "C" int mlx_metal_stop_capture(void) {
 #define MLX_LESTO_WRITTEN_IN_PLACE_METAL 1
 #endif
 
+extern "C" size_t mlx_lesto_residency(bool renew) {
+#ifdef MLX_LESTO_WRITTEN_IN_PLACE_METAL
+  try {
+    auto& sets = mlx::core::metal::device(mlx::core::Device::gpu).residency_sets();
+    return renew ? sets.request_residency() : sets.wired_size();
+  } catch (...) {
+    // A best-effort renewal must not latch an error on an inference request.
+  }
+#else
+  (void)renew;
+#endif
+  return 0;
+}
+
 namespace {
 // Inputs: the n written buffers, then one output of the kernel that wrote them (its "writer"). Outputs: n arrays
 // sharing the buffers' memory (as Depends). On the GPU the outputs are registered with the command encoder as
@@ -180,6 +194,14 @@ extern "C" uint64_t mlx_lesto_qmv_rows_lo_kind_dispatches(int kind, int fast) {
 extern "C" int mlx_lesto_quantized_matmul_row_exact(bool on) {
   mlx::core::set_quantized_matmul_row_exact(on);
   return 0;
+}
+// Lesto: the calling thread's graph-build pin and the process-wide Metal dispatch count.
+extern "C" int mlx_lesto_quantized_matmul_split_k_pin(int pin) {
+  mlx::core::set_quantized_matmul_split_k_pin(pin);
+  return 0;
+}
+extern "C" uint64_t mlx_lesto_qmm_split_k_pin_dispatches(void) {
+  return mlx::core::metal::qmm_split_k_pin_dispatches();
 }
 // Lesto's addition (configuration C14): while on, the row-exact quantized matmuls the calling thread builds run a bf16
 // 4-bit group-64 product of 2 or 3 rows on the served load-once multi-row qmv kernel (ops.h).

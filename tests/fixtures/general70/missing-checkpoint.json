@@ -29,7 +29,7 @@
    "command": "{lesto} serve --model {model} --no-drafter --no-pld --host 127.0.0.1 --port {port}",
    "version": "{lesto} --version",
    "env": {
-    "MLX_SERVE_LATIN_HEAD_OFF": "1"
+    "LESTO_LATIN_HEAD_OFF": "1"
    },
    "log_must": [
     "[args] drafter: <none>"
@@ -55,10 +55,10 @@
    "version": "{lesto} --version",
    "drafter": "standard",
    "env": {
-    "MLX_SERVE_HEAD_SHORTLIST": "1"
+    "LESTO_HEAD_SHORTLIST": "1"
    },
    "log_must": [
-    "[head-wide-rows] the 2-bit shortlist scan's 1 to 3 rows take MLX's qmv_wide, decode and verify alike (MLX_SERVE_HEAD_WIDE_ROWS=0 restores qmv)"
+    "[head-wide-rows] the 2-bit shortlist scan's 1 to 3 rows take MLX's qmv_wide, decode and verify alike (LESTO_HEAD_WIDE_ROWS=0 restores qmv)"
    ]
   },
   "lesto-opt-topk": {
@@ -66,10 +66,10 @@
    "version": "{lesto} --version",
    "drafter": "standard",
    "env": {
-    "MLX_SERVE_TOPK_SCHEDULE": "8:16:6"
+    "LESTO_TOPK_SCHEDULE": "8:16:6"
    },
    "log_must": [
-    "[topk-schedule] 8 experts for the prompt and the first 16 reply tokens, then 6 (MLX_SERVE_TOPK_SCHEDULE)"
+    "[topk-schedule] 8 experts for the prompt and the first 16 reply tokens, then 6 (LESTO_TOPK_SCHEDULE)"
    ]
   },
   "lesto-opt-lanes": {
@@ -77,8 +77,8 @@
    "version": "{lesto} --version",
    "drafter": "standard",
    "env": {
-    "MLX_SERVE_DECODE_LANES": "1",
-    "MLX_SERVE_VERIFY_QMV_ROWS": "0"
+    "LESTO_DECODE_LANES": "1",
+    "LESTO_VERIFY_QMV_ROWS": "0"
    }
   },
   "mlx-lm": {

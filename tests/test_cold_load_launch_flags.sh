@@ -15,7 +15,7 @@
 
 set -u
 
-MODEL=${1:-~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}
+MODEL=${1:-~/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}
 PORT=${2:-8131}
 BASE="http://127.0.0.1:$PORT"
 PASS=0
@@ -32,7 +32,7 @@ fi
 # Scratch root holding a symlink clone of $MODEL plus an in-dir drafter the
 # probe will accept. Symlinks so the clone costs nothing (every size scan in
 # the server stats THROUGH symlinks — that is its own guard).
-ROOT=$(mktemp -d "${TMPDIR:-/tmp}/mlxserve-coldflags.XXXXXX")
+ROOT=$(mktemp -d "${TMPDIR:-/tmp}/lesto-coldflags.XXXXXX")
 CLONE="$ROOT/scratch-org/cold-load-probe"
 mkdir -p "$CLONE/drafter"
 for f in "$MODEL"/*; do ln -s "$f" "$CLONE/$(basename "$f")"; done

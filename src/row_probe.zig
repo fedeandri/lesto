@@ -1,4 +1,4 @@
-//! Row-invariance probe, a diagnostic that is off unless MLX_SERVE_ROW_PROBE=1. At the end of a request's prompt it runs
+//! Row-invariance probe, a diagnostic that is off unless LESTO_ROW_PROBE=1. At the end of a request's prompt it runs
 //! the same k tokens twice: as k one-row forwards (plain greedy decode) and as one k-row forward (the shape of a drafter
 //! verify). Each arm runs on its own `KVCache.shadowClone` of the live cache, so both start from the live, unshared state
 //! the real paths see (same views, same in-place gate), and the live cache is never written; the probe checks that with
@@ -6,7 +6,7 @@
 //! in `Op`, per layer, then compares row r of each k-row output with the r-th one-row forward's output bit for bit and
 //! prints where they first part. The head-tail slot, the schedule's count and `topk_active` are put back afterwards.
 //!
-//! Env: MLX_SERVE_ROW_PROBE=1 turns it on. MLX_SERVE_ROW_PROBE_ROWS=<k> (2 to 8, default 3). MLX_SERVE_ROW_PROBE_COUNT=<n>
+//! Env: LESTO_ROW_PROBE=1 turns it on. LESTO_ROW_PROBE_ROWS=<k> (2 to 8, default 3). LESTO_ROW_PROBE_COUNT=<n>
 //! (0 to 2^32-1) sets the top-k schedule's count before the first row (default: the schedule's n, so every row routes at
 //! its second k). An out-of-range or malformed value turns the probe off with one warning. The one-row forward of row i
 //! routes at the schedule's k for count n +| i, as plain decode would; the k-row forward routes every row at the k for
@@ -253,22 +253,22 @@ fn config() ?Cfg {
 }
 
 fn readConfig() ?Cfg {
-    const raw = std.c.getenv("MLX_SERVE_ROW_PROBE") orelse return null;
+    const raw = std.c.getenv("LESTO_ROW_PROBE") orelse return null;
     if (!std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")) return null;
-    const rows_env = parseEnv("MLX_SERVE_ROW_PROBE_ROWS") catch null;
+    const rows_env = parseEnv("LESTO_ROW_PROBE_ROWS") catch null;
     const rows = rows_env orelse 3;
-    if (rows < 2 or rows > MAX_ROWS or (rows_env == null and std.c.getenv("MLX_SERVE_ROW_PROBE_ROWS") != null)) {
-        log.warn("[row-probe] off: MLX_SERVE_ROW_PROBE_ROWS must be 2 to {d}\n", .{MAX_ROWS});
+    if (rows < 2 or rows > MAX_ROWS or (rows_env == null and std.c.getenv("LESTO_ROW_PROBE_ROWS") != null)) {
+        log.warn("[row-probe] off: LESTO_ROW_PROBE_ROWS must be 2 to {d}\n", .{MAX_ROWS});
         return null;
     }
-    const count_env = parseEnv("MLX_SERVE_ROW_PROBE_COUNT") catch {
-        log.warn("[row-probe] off: MLX_SERVE_ROW_PROBE_COUNT is not a number\n", .{});
+    const count_env = parseEnv("LESTO_ROW_PROBE_COUNT") catch {
+        log.warn("[row-probe] off: LESTO_ROW_PROBE_COUNT is not a number\n", .{});
         return null;
     };
     var count: ?u32 = null;
     if (count_env) |c| {
         count = std.math.cast(u32, c) orelse {
-            log.warn("[row-probe] off: MLX_SERVE_ROW_PROBE_COUNT is past the schedule count's range\n", .{});
+            log.warn("[row-probe] off: LESTO_ROW_PROBE_COUNT is past the schedule count's range\n", .{});
             return null;
         };
     }

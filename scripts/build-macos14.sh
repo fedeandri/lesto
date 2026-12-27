@@ -12,7 +12,7 @@
 #   2. zig build, then the binary's minimum OS is set to 14.0 (an explicit zig target drops the SDK's include paths, so
 #      the native build is lowered afterwards). libwebp is gone: Lesto links no image library.
 #   3. Checks: the minimum OS of the binary and of every non-system library it links is 14.0, no Homebrew library is
-#      linked, MTLResidencySetDescriptor is not a strong import, and the binary runs (--help exits 0).
+#      linked, no strong imports of MTLResidencySetDescriptor or newer Core ML symbols, and the binary runs (--help exits 0).
 #   4. zig-out/bin and lib/mlx/lib are copied into <out-dir> with the same relative layout (the binary finds its
 #      libraries through @loader_path/../../lib/mlx/lib).
 #
@@ -164,6 +164,25 @@ if [ "$MRS_RC" -eq 0 ]; then
     case "$line" in *weak*) ;; *) fail "the binary still links MTLResidencySetDescriptor strongly (macOS 15): $line" ;; esac
   done <<< "$MRS"
 fi
+# The native target makes @available and SDK weak-link annotations insufficient.
+# Fail closed on Core ML: these are the classes and functions used by the
+# packer and predictor that exist on 14.0. In particular MLComputePlan and
+# MLModelStructure (14.4) must be reached by runtime lookup, never dyld.
+while IFS= read -r line; do
+  case "$line" in
+    *"weak external"*) continue ;;
+    *MLComputePlan*|*MLModelStructure*) fail "the binary links a macOS 14.4 Core ML symbol strongly: $line" ;;
+    *"(from CoreML)"*)
+      symbol=${line%%" (from CoreML)"*}
+      case "${symbol##* }" in
+        _MLAllComputeDevices|'_OBJC_CLASS_$_MLNeuralEngineComputeDevice'|'_OBJC_CLASS_$_MLModel'|\
+        '_OBJC_CLASS_$_MLModelConfiguration'|'_OBJC_CLASS_$_MLMultiArray'|\
+        '_OBJC_CLASS_$_MLFeatureValue'|'_OBJC_CLASS_$_MLDictionaryFeatureProvider'|\
+        '_OBJC_CLASS_$_MLPredictionOptions') ;;
+        *) fail "unverified strong Core ML import for macOS 14.0: $line" ;;
+      esac ;;
+  esac
+done <<< "$NM_UM"
 "$B" --help > /dev/null 2>&1 || fail "$B --help exits non-zero (the binary does not load on this macOS)"
 
 # 4. copy the two folders

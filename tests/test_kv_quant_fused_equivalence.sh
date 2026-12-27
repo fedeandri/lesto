@@ -32,7 +32,7 @@
 
 set -e
 
-MODEL="${1:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}"
+MODEL="${1:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}"
 PORT="${2:-8094}"
 BASE="http://127.0.0.1:$PORT"
 RED='\033[0;31m'
@@ -49,7 +49,7 @@ if [ ! -f "$MODEL/config.json" ]; then
     exit 1
 fi
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found. Build first with 'zig build -Doptimize=ReleaseFast'."
     exit 1
@@ -61,7 +61,7 @@ PROMPT='Recite the first paragraph of "A Tale of Two Cities" by Charles Dickens.
 JSON_PAYLOAD=$(python3 -c "
 import json
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': '''$PROMPT'''}],
     'max_tokens': 200,
     'temperature': 0.0,
@@ -81,7 +81,7 @@ run_and_tokenize() {
     logfile=$(mktemp)
     # MIN_TK=1: the per-layer kv floor is a PERF gate; this test's short
     # prompt must still exercise the fused read paths for correctness.
-    MLX_SERVE_KV_ATTN_MIN_TK=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --kv-quant 4 $extra ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$logfile" 2>&1 &
+    LESTO_KV_ATTN_MIN_TK=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --kv-quant 4 $extra ${LESTO_TEST_EXTRA_ARGS:-} > "$logfile" 2>&1 &
     local pid=$!
     local up=0 i
     for i in $(seq 1 60); do
@@ -157,7 +157,7 @@ echo "  model: $MODEL"
 echo "  --kv-quant 4, comparing dense vs fused attention path"
 echo
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 
 DENSE_COMPL=""
@@ -229,7 +229,7 @@ EOF
 SPEC_PAYLOAD=$(python3 -c "
 import json
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': '''$SPEC_PROMPT'''}],
     'max_tokens': 96,
     'temperature': 0.0,
@@ -280,7 +280,7 @@ a='$3'.split(','); b='$4'.split(',')
 print(next(i for i,(x,y) in enumerate(zip(a,b)) if x!=y))")
     lp_payload=$(echo "$SPEC_PAYLOAD" | python3 -c "import sys,json; d=json.load(sys.stdin); d.update(max_tokens=$idx+1, logprobs=True, top_logprobs=2); print(json.dumps(d))")
     echo "  starting server (tie probe)..." >&2
-    MLX_SERVE_KV_ATTN_MIN_TK=1 "$BINARY" --model "$2" --serve --port "$PORT" --kv-quant 4 --kv-attn-mode dense --no-pld > /dev/null 2>&1 &
+    LESTO_KV_ATTN_MIN_TK=1 "$BINARY" --model "$2" --serve --port "$PORT" --kv-quant 4 --kv-attn-mode dense --no-pld > /dev/null 2>&1 &
     tp_pid=$!
     for i in $(seq 1 60); do curl -s -f "$BASE/health" > /dev/null 2>&1 && break; sleep 1; done
     gap=$(echo "$lp_payload" | curl -s -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/chat/completions" | python3 -c "
@@ -326,7 +326,7 @@ sleep 2
 VER_FUSED_COMPL=""
 VER_FUSED_TOK=""
 # =1 keeps every width on the kernel (the default declines past 12 q rows).
-MLX_SERVE_KV_ATTN_VERIFY=1 run_and_tokenize "verify fused" "--kv-attn-mode fused --pld --no-drafter" VER_FUSED_COMPL VER_FUSED_TOK "$SPEC_PAYLOAD" || exit 1
+LESTO_KV_ATTN_VERIFY=1 run_and_tokenize "verify fused" "--kv-attn-mode fused --pld --no-drafter" VER_FUSED_COMPL VER_FUSED_TOK "$SPEC_PAYLOAD" || exit 1
 MODEL="$SAVED_MODEL"
 if [ "${ENGAGED_SPEC:-0}" = "0" ]; then
     echo -e "${RED}FAIL${NC} verify-arm fused boot never engaged PLD — the arm proves nothing."

@@ -35,6 +35,11 @@ from typing import Optional
 
 HERE = Path(__file__).resolve().parent
 SETS_PATH = HERE / "quality-sets.json"
+QUALITY_METHOD = 1  # raise for any change that could alter a prompt, an item, a request or a score
+LEGACY_METHODS = {
+    "08f206040b052a3bab24a378ec940ddb47ec1fed6ccd3aa04a76630ff9a54e50": 1,
+    "000618b29f4e088eeddb7ce925642b7befc0a3412026379220b4ca78ee851d6c": 1,
+}
 SEED = 20261212
 PARTS = ("math", "know-en", "know-it")
 KNOW_PARTS = ("know-en", "know-it")
@@ -440,16 +445,18 @@ def run_quality(args):
     meta = {"method": bench.GENERAL_METHOD_VERSION, "kind": "quality", "mode": "quality", "run_id": run_id, "cell": args.cell, "engine": args.engine,
             "checkpoint": args.checkpoint, "smoke": bool(args.smoke), "n": {"math": n_math, "know": n_know},
             **bench.machine_identity(machine), "macos": machine["macos"], "machine": machine,
-            "started_utc": now.isoformat(timespec="seconds"), "tool_sha256": sha256_file(Path(__file__).resolve()),
+            "started_utc": now.isoformat(timespec="seconds"), "tool_sha256": sha256_file(Path(__file__).resolve()), "quality_method": QUALITY_METHOD,
             "sets_sha256": sha256_file(args.sets), "prompts_sha256": hashlib.sha256((MATH_PROMPT + "\n--\n" + KNOW_PROMPT + KNOW_OPTIONS).encode()).hexdigest(),
             "max_tokens": MAX_TOKENS, "state_start": bench.load_state(), "engine_command": spec["command"], "engine_version": version_text,
             "lesto_version": lesto_version, "lesto_sha": lesto_sha,
             "checkpoint_fingerprint": bench.fingerprint(checkpoint_path),
             "drafter_fingerprint": bench.fingerprint(drafter_path) if drafter_path else None,
             "log_must": spec.get("log_must") or [], "thinking_off": spec.get("thinking_off") or {},
+            "env": dict(spec.get("env") or {}),  # the cell's own switches, which bench.py method 4 compares with a job's C
             "macmon": bool(macmon_path), "cooldown": [], "timing": {}, "dropped": {}}
     write_meta = lambda: (out_dir / "meta.json").write_text(json.dumps(bench.scrub_home(meta), indent=1) + "\n")
     write_meta()
+    print(f"quality_method {QUALITY_METHOD}, tool_sha256 {meta['tool_sha256']}", flush=True)
     print(f"{args.cell}: {bench.shlex.join(command)}", flush=True)
     results, replies = [], open(out_dir / "replies.local.jsonl", "w")
     log_path = out_dir / f"server-{args.cell}.log"
@@ -565,10 +572,17 @@ def has_control_character(text):
     return any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in text)
 
 
+def quality_method(meta):
+    """Only runs predating the method field use the closed table of known script hashes."""
+    if "quality_method" in meta:
+        value = meta["quality_method"]
+        return value if type(value) is int else None
+    return LEGACY_METHODS.get(meta.get("tool_sha256"))
+
+
 def same_method_problem(candidate, reference, across_checkpoints=False, verdict=True):
-    """A reason the two runs were not made with the same prompts and the same tool, or None. meta.json of each side must hold
-    prompts_sha256 and tool_sha256, and they must be equal: a side without one (a run from before it was recorded, or no
-    meta.json) is refused, since its method cannot be shown to be the same. With verdict (no --no-verdict), the candidate must
+    """A reason the runs do not share prompts, sets, method and checkpoint, or None.
+    With verdict (no --no-verdict), the candidate must
     be the Lesto build under test ({lesto}) with a named commit: another engine, a previous release included, is paired with
     --no-verdict."""
     metas = {}
@@ -588,12 +602,19 @@ def same_method_problem(candidate, reference, across_checkpoints=False, verdict=
                         and metas["candidate"].get("lesto_sha")):
         return (f"the candidate ran the engine '{metas['candidate']['engine']}', not the Lesto build under test with a named commit: "
                 "another engine is paired with --no-verdict")
-    for key in ("prompts_sha256", "tool_sha256", "sets_sha256"):
+    for key in ("prompts_sha256", "sets_sha256"):
         for name in ("candidate", "reference"):
             if not metas[name].get(key):
                 return f"the {name}'s meta.json has no {key}"
         if metas["candidate"][key] != metas["reference"][key]:
             return f"{key} differs: candidate {metas['candidate'][key][:12]}, reference {metas['reference'][key][:12]}"
+    for name, meta in metas.items():
+        if not meta.get("tool_sha256"):
+            return f"the {name}'s meta.json has no tool_sha256"
+        if quality_method(meta) is None:
+            return f"the {name}'s meta.json has no known quality_method"
+    if quality_method(metas["candidate"]) != quality_method(metas["reference"]):
+        return "quality_method differs"
     for key in ("checkpoint", "checkpoint_fingerprint"):
         for name in ("candidate", "reference"):
             if not metas[name].get(key):

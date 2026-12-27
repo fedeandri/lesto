@@ -13,7 +13,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-MODEL="${1:-$HOME/.mlx-serve/models/mlx-community/Qwen3.5-0.8B-MLX-4bit}"
+MODEL="${1:-$HOME/.lesto/models/mlx-community/Qwen3.5-0.8B-MLX-4bit}"
 PORT="${2:-11512}"
 BASE="http://127.0.0.1:$PORT"
 BINARY="${BINARY:-./zig-out/bin/lesto}"
@@ -22,7 +22,7 @@ BINARY="${BINARY:-./zig-out/bin/lesto}"
 
 WORK=$(mktemp -d "$HOME/claude-tmp/api-edges.XXXXXX" 2>/dev/null || mktemp -d)
 mkdir -p "$WORK/home"
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null; sleep 0.5
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null; sleep 0.5
 HOME="$WORK/home" "$BINARY" --serve --host 127.0.0.1 --port "$PORT" --model "$MODEL" \
     --log-level debug --max-concurrent 4 > "$WORK/server.log" 2>&1 &
 SERVER_PID=$!

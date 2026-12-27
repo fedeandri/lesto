@@ -2,9 +2,9 @@
 # Boot one model, fire the decode forward micro-bench at load, print the lines,
 # shut down. Diagnostic helper for decode-perf work — NOT a test.
 #
-#   tests/fwd_ubench.sh <model-dir> [iters] [extra mlx-serve flags...]
+#   tests/fwd_ubench.sh <model-dir> [iters] [extra lesto flags...]
 #
-# Env passthrough: any MLX_SERVE_* already exported reaches the server.
+# Env passthrough: any LESTO_* already exported reaches the server.
 set -uo pipefail
 
 MODEL="${1:?usage: fwd_ubench.sh <model-dir> [iters] [flags...]}"
@@ -14,10 +14,10 @@ PORT="${PORT:-8099}"
 BIN="${BIN:-./zig-out/bin/lesto}"
 LOG="${LOG:-/tmp/fwd-ubench-$PORT.log}"
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
 sleep 1
 
-MLX_SERVE_DECODE_FWD_UBENCH="$ITERS" "$BIN" --model "$MODEL" --serve --port "$PORT" \
+LESTO_DECODE_FWD_UBENCH="$ITERS" "$BIN" --model "$MODEL" --serve --port "$PORT" \
   --log-level info "$@" >"$LOG" 2>&1 &
 SRV=$!
 

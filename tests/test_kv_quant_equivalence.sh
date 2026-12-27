@@ -29,7 +29,7 @@
 
 set -e
 
-MODEL="${1:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}"
+MODEL="${1:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}"
 PORT="${2:-8094}"
 BASE="http://127.0.0.1:$PORT"
 RED='\033[0;31m'
@@ -40,7 +40,7 @@ NC='\033[0m'
 if [ ! -d "$MODEL" ]; then
     echo -e "${YELLOW}SKIP${NC} test_kv_quant_equivalence: $MODEL not found."
     echo "  Pass a model dir as the first argument, e.g.:"
-    echo "    $0 ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit"
+    echo "    $0 ~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit"
     exit 0
 fi
 if [ ! -f "$MODEL/config.json" ]; then
@@ -48,7 +48,7 @@ if [ ! -f "$MODEL/config.json" ]; then
     exit 1
 fi
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found. Build first with 'zig build -Doptimize=ReleaseFast'."
     exit 1
@@ -60,7 +60,7 @@ PROMPT='Recite the first paragraph of "A Tale of Two Cities" by Charles Dickens.
 JSON_PAYLOAD=$(python3 -c "
 import json
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': '''$PROMPT'''}],
     'max_tokens': 200,
     'temperature': 0.0,
@@ -75,7 +75,7 @@ run_and_tokenize() {
     echo "  starting server ($label)..." >&2
     local logfile
     logfile=$(mktemp)
-    "$BINARY" --model "$MODEL" --serve --port "$PORT" $kv_flag ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$logfile" 2>&1 &
+    "$BINARY" --model "$MODEL" --serve --port "$PORT" $kv_flag ${LESTO_TEST_EXTRA_ARGS:-} > "$logfile" 2>&1 &
     local pid=$!
     local up=0
     local i
@@ -147,7 +147,7 @@ echo "  model: $MODEL"
 echo "  prompt: <memorized recital, max_tokens=200>"
 echo
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 
 REF_COMPLETION=""

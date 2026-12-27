@@ -1,10 +1,10 @@
 #!/bin/bash
-# The Mac stays awake only while mlx-serve has work in flight.
+# The Mac stays awake only while lesto has work in flight.
 # Usage: ./tests/test_sleep_inhibit.sh [model_dir] [port]
 
 set -u
 
-MODEL=${1:-"$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit"}
+MODEL=${1:-"$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit"}
 PORT=${2:-8138}
 BASE="http://127.0.0.1:$PORT"
 PASS=0
@@ -40,7 +40,7 @@ held() {
 
 start_server() {
     ./zig-out/bin/lesto serve --port "$PORT" --host 127.0.0.1 --log-level info \
-        --model-dir "$ROOT" "$@" >/tmp/mlx-serve-sleep-inhibit.log 2>&1 &
+        --model-dir "$ROOT" "$@" >/tmp/lesto-sleep-inhibit.log 2>&1 &
     SERVER_PID=$!
     for i in $(seq 1 120); do
         curl -sf "$BASE/health" >/dev/null 2>&1 && return 0
@@ -56,7 +56,7 @@ generate() {
     curl -s -N -X POST "$BASE/v1/chat/completions" \
         -H "Content-Type: application/json" \
         -d "{\"model\":\"$ID\",\"messages\":[{\"role\":\"user\",\"content\":\"Write a long story about a lighthouse keeper.\"}],\"max_tokens\":800,\"stream\":true}" \
-        -o /tmp/mlx-serve-sleep-inhibit-stream.json
+        -o /tmp/lesto-sleep-inhibit-stream.json
 }
 
 echo "=== idle-sleep inhibition ($ID, port $PORT) ==="
@@ -84,8 +84,8 @@ stop_server
 
 # Log order avoids racing the short startup load.
 start_server --model "$MODEL" --log-level debug
-ARM=$(grep -n -m1 'idle-sleep assertion held' /tmp/mlx-serve-sleep-inhibit.log | cut -d: -f1)
-READY=$(grep -n -m1 'Model ready' /tmp/mlx-serve-sleep-inhibit.log | cut -d: -f1)
+ARM=$(grep -n -m1 'idle-sleep assertion held' /tmp/lesto-sleep-inhibit.log | cut -d: -f1)
+READY=$(grep -n -m1 'Model ready' /tmp/lesto-sleep-inhibit.log | cut -d: -f1)
 if [ -n "$ARM" ] && [ -n "$READY" ] && [ "$ARM" -lt "$READY" ]; then
     run_test "startup model load is covered" PASS ""
 else

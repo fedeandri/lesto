@@ -16,7 +16,7 @@
 # The second case used to be this script's only case, asserting a 500 for it.
 # It cannot produce one: an id the registry does not hold falls back to the
 # default model, deliberately — Claude Code launches with
-# ANTHROPIC_DEFAULT_*_MODEL=mlx-serve, and clients hardcode ids like gpt-4o.
+# ANTHROPIC_DEFAULT_*_MODEL=lesto, and clients hardcode ids like gpt-4o.
 # Asserting 500 there would break that fallback, so the assertion is now that
 # it is skipped, which is the real behaviour and was previously unpinned.
 #
@@ -26,7 +26,7 @@
 
 set -e
 
-VALID="${1:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}"
+VALID="${1:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}"
 PORT="${2:-8098}"
 BASE="http://127.0.0.1:$PORT"
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; NC='\033[0m'
@@ -62,12 +62,12 @@ EOF
 
 cleanup_root() { rm -rf "$TMPROOT"; }
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 LOGFILE=$(mktemp)
 "$BINARY" --model-dir "$TMPROOT" --model "$TMPROOT/$VALID_ID" --serve --port "$PORT" \
-    ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
+    ${LESTO_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
 SERVER_PID=$!
 cleanup() {
     kill $SERVER_PID 2>/dev/null || true

@@ -64,7 +64,7 @@ except Exception: print('')" "$1" 2>/dev/null
 SERVER_PID=""
 boot() { # $1 model path, $2... extra flags
     local model="$1"; shift
-    # Isolated HOME: ~/.mlx-serve/model-settings.json outranks launch flags, so a real
+    # Isolated HOME: ~/.lesto/model-settings.json outranks launch flags, so a real
     # profile would silently turn a kv4 cell into whatever the user saved for that model.
     # shellcheck disable=SC2086
     HOME="$OUT/home" "$BINARY" --model "$model" --serve --host 127.0.0.1 --port "$PORT" --log-level info --metrics "$@" ${SMOKE_EXTRA_FLAGS:-} \
@@ -87,7 +87,7 @@ boot() { # $1 model path, $2... extra flags
 stop() {
     [[ -n "$SERVER_PID" ]] || return
     kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=""
-    pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+    pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 }
 trap stop EXIT
 

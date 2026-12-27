@@ -258,7 +258,7 @@ test "gurace identity: the race hook's gate-up activations and the MoE output th
     const s = mlx.gpuStream();
     defer ma.race_override = false;
     defer ma.race_ideas = .{};
-    // the reference and the cur arm are the current kernel whatever MLX_SERVE_GATEUP_ROWS_UNION says
+    // the reference and the cur arm are the current kernel whatever LESTO_GATEUP_ROWS_UNION says
     ma.gateup_rows_union_override = false;
     defer ma.gateup_rows_union_override = null;
     ma.override = true;
@@ -354,11 +354,11 @@ test "gurace identity: the race hook's gate-up activations and the MoE output th
         }
 
         // end to end through decodeRowsAct with every idea the version uses, the switch on against off
-        const want = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, null, null, inds, scores, p.ks[0..k.nt], table, GS, true, null)) orelse return error.KernelDeclined;
+        const want = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, null, inds, scores, p.ks[0..k.nt], table, GS, true, null)) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(want);
         ma.race_ideas = ideasOf(used);
         ma.race_override = true;
-        const have = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, null, null, inds, scores, p.ks[0..k.nt], table, GS, true, null)) orelse return error.KernelDeclined;
+        const have = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, null, inds, scores, p.ks[0..k.nt], table, GS, true, null)) orelse return error.KernelDeclined;
         ma.race_override = false;
         defer _ = mlx.mlx_array_free(have);
         try outs.add(have, want, s);
@@ -383,7 +383,7 @@ test "gurace identity: the race hook's gate-up activations and the MoE output th
     try outs.expectIdentical("gurace decodeRowsAct output, every used idea, switch on against off");
 }
 
-test "gurace served union: MLX_SERVE_GATEUP_ROWS_UNION on gives the gate-up activations and the MoE output of the switch off bit for bit" {
+test "gurace served union: LESTO_GATEUP_ROWS_UNION on gives the gate-up activations and the MoE output of the switch off bit for bit" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     ma.race_override = false;
@@ -438,13 +438,13 @@ test "gurace served union: MLX_SERVE_GATEUP_ROWS_UNION on gives the gate-up acti
         ma.gateup_rows_union_override = false;
         const ref = try ma.gateupRowsRun(&gin);
         defer _ = mlx.mlx_array_free(ref);
-        const want = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, null, null, inds, scores, p.ks[0..k.nt], gelu, GS, true, null)) orelse return error.KernelDeclined;
+        const want = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, null, inds, scores, p.ks[0..k.nt], gelu, GS, true, null)) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(want);
         ma.gateup_rows_union_override = true;
         const t0 = ma.gateup_rows_union_taken;
         const got = try ma.gateupRowsRun(&gin);
         defer _ = mlx.mlx_array_free(got);
-        const have = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, null, null, inds, scores, p.ks[0..k.nt], gelu, GS, true, null)) orelse return error.KernelDeclined;
+        const have = (try ma.decodeRowsAct(s, x, b.g, b.u, b.d, null, inds, scores, p.ks[0..k.nt], gelu, GS, true, null)) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(have);
         ma.gateup_rows_union_override = false;
         if (k.served) {
@@ -551,7 +551,7 @@ fn batch(b: *const Bench, banks: []const [3]ma.Bank, table: mlx.mlx_array, arm: 
                 const gin = ma.GateupRowsIn{ .s = s, .x = x, .gate = bk[0], .up = bk[1], .inds = b.inds[ti], .ks = b.ks[ti], .ks_host = b.picks[ti].ks[0..b.k.nt], .sigtab = table, .nt = nt, .topk = topk, .inter = I, .hidden = H, .gs = GS, .act_table = true, .dt = .bfloat16 };
                 break :blk try ma.gateupRowsRun(&gin);
             },
-            .layer => (try ma.decodeRowsAct(s, x, bk[0], bk[1], bk[2], null, null, b.inds[ti], b.scores, b.picks[ti].ks[0..b.k.nt], table, GS, true, null)) orelse return error.KernelDeclined,
+            .layer => (try ma.decodeRowsAct(s, x, bk[0], bk[1], bk[2], null, b.inds[ti], b.scores, b.picks[ti].ks[0..b.k.nt], table, GS, true, null)) orelse return error.KernelDeclined,
         };
         defer _ = mlx.mlx_array_free(y);
         const nx = try chainNext(b.x0, y, s);
@@ -613,7 +613,7 @@ test "gurace ubench: MoE gate-up at 2 and 3 rows, the current kernel against the
     const io = std.Io.Threaded.global_single_threaded.io();
     defer ma.race_override = false;
     defer ma.race_ideas = .{};
-    // the reference and the cur arm are the current kernel whatever MLX_SERVE_GATEUP_ROWS_UNION says
+    // the reference and the cur arm are the current kernel whatever LESTO_GATEUP_ROWS_UNION says
     ma.gateup_rows_union_override = false;
     defer ma.gateup_rows_union_override = null;
     ma.override = true;

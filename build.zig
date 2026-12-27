@@ -30,6 +30,7 @@ pub fn build(b: *std.Build) void {
 
     // Setting any non-default target field disables Zig's native macOS SDK detection,
     // so we resolve the SDK path ourselves and surface its frameworks dir.
+    var sdk_headers: ?std.Build.LazyPath = null;
     const macos_sdk_frameworks: ?[]const u8 = blk: {
         if (target.result.os.tag != .macos) break :blk null;
         var code: u8 = undefined;
@@ -40,6 +41,7 @@ pub fn build(b: *std.Build) void {
         ) catch break :blk null;
         const sdk = std.mem.trim(u8, stdout, " \n\r\t");
         if (sdk.len == 0) break :blk null;
+        sdk_headers = .{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) };
         break :blk b.fmt("{s}/System/Library/Frameworks", .{sdk});
     };
 
@@ -79,6 +81,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // CommonCrypto is in the SDK, not Zig's bundled Darwin libc headers.
+    const dense_header = b.addTranslateC(.{
+        .root_source_file = b.path("src/dense_ne_coreml.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    dense_header.addIncludePath(b.path("src"));
+    if (sdk_headers) |headers| dense_header.addAfterIncludePath(headers);
+    const dense_ne_c = dense_header.createModule();
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -87,6 +98,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "build_options", .module = build_options.createModule() },
             .{ .name = "mlx_steel_sources", .module = mlx_steel_sources },
+            .{ .name = "dense_ne_c", .module = dense_ne_c },
             .{ .name = "jinja_c", .module = addCHeaderModule(b, b.path("lib/jinja_cpp/jinja_wrapper.h"), b.path("lib/jinja_cpp"), target, optimize) },
         },
     });
@@ -140,6 +152,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "build_options", .module = build_options.createModule() },
             .{ .name = "mlx_steel_sources", .module = mlx_steel_sources },
+            .{ .name = "dense_ne_c", .module = dense_ne_c },
             .{ .name = "jinja_c", .module = addCHeaderModule(b, b.path("lib/jinja_cpp/jinja_wrapper.h"), b.path("lib/jinja_cpp"), target, optimize) },
         },
     });
@@ -159,6 +172,20 @@ pub fn build(b: *std.Build) void {
     test_mod.linkFramework("Foundation", .{});
     test_mod.linkFramework("Metal", .{});
     test_mod.linkFramework("IOSurface", .{});
+
+    for ([_]*std.Build.Module{ mod, test_mod }) |module| {
+        if (sdk_headers) |headers| module.addAfterIncludePath(headers);
+        module.addCSourceFiles(.{
+            .root = b.path("src"),
+            .files = &.{ "coreml_pack.m", "dense_ne_coreml.m" },
+            .flags = if (module == test_mod)
+                &.{ "-O3", "-fobjc-arc", "-fblocks", "-DLESTO_DENSE_TEST=1" }
+            else
+                &.{ "-O3", "-fobjc-arc", "-fblocks" },
+        });
+        module.linkFramework("CoreML", .{});
+        module.linkFramework("CoreVideo", .{});
+    }
 
     const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this substring");
     const qwen_preprocess_fixture = b.option(

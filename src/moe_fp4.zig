@@ -17,7 +17,7 @@ pub const MAX_ROWS: c_int = 2;
 
 /// e2m1 nibble -> its value times 2^-14, by bit placement into a half.
 pub const E2M1_HEADER =
-    \\inline float mlxserve_e2m1(uint c) {
+    \\inline float lesto_e2m1(uint c) {
     \\  return float(as_type<half>(ushort(((c & 0x7u) << 9) | ((c & 0x8u) << 12))));
     \\}
     \\
@@ -26,13 +26,13 @@ pub const E2M1_HEADER =
 /// half, e8m0 (MXFP4) as MLX's `fp8_e8m0` reads it (the byte is a float
 /// exponent, 0 is 2^-127). With the e2m1 2^-14, one 2^22 multiply restores both.
 const NV_SCALE =
-    \\inline float mlxserve_fp4_scale(uint b) {
+    \\inline float lesto_fp4_scale(uint b) {
     \\  return float(as_type<half>(ushort(((b & 0x7Fu) << 7) | ((b & 0x80u) << 8))));
     \\}
     \\
 ;
 const MX_SCALE =
-    \\inline float mlxserve_fp4_scale(uint b) {
+    \\inline float lesto_fp4_scale(uint b) {
     \\  return as_type<float>(b == 0u ? 0x400000u : (b << 23)) * 0.00390625f;
     \\}
     \\
@@ -41,7 +41,7 @@ const MX_SCALE =
 /// Nibbles j and j+4 of a word decode together: one shift puts them in the two halves of a
 /// half2, then the e2m1 bit placement serves both lanes.
 pub const E2M1X2_HEADER =
-    \\inline float2 mlxserve_e2m1x2(uint w, int j) {
+    \\inline float2 lesto_e2m1x2(uint w, int j) {
     \\  const uint v = w >> (4 * j);
     \\  return float2(as_type<half2>(((v & 0x70007u) << 9) | ((v & 0x80008u) << 12)));
     \\}
@@ -49,11 +49,11 @@ pub const E2M1X2_HEADER =
 ;
 
 const DOT16 = E2M1X2_HEADER ++
-    \\inline float mlxserve_fp4_dot16(uint2 w, thread const float* x) {
+    \\inline float lesto_fp4_dot16(uint2 w, thread const float* x) {
     \\  float a = 0.0f, b = 0.0f;
     \\  for (int j = 0; j < 4; ++j) {
-    \\    const float2 p = mlxserve_e2m1x2(w.x, j);
-    \\    const float2 q = mlxserve_e2m1x2(w.y, j);
+    \\    const float2 p = lesto_e2m1x2(w.x, j);
+    \\    const float2 q = lesto_e2m1x2(w.y, j);
     \\    a += x[j] * p.x + x[j + 4] * p.y;
     \\    b += x[8 + j] * q.x + x[12 + j] * q.y;
     \\  }
@@ -84,8 +84,8 @@ const GATEUP_SOURCE =
     \\    const int gi = kk / GS;
     \\    for (int r = 0; r < ROWS; ++r) {
     \\      const size_t sg = (row + r) * KG + gi;
-    \\      ag[r] += mlxserve_fp4_dot16(gw[r * KW2 + k / 16], xr) * mlxserve_fp4_scale(uint(g_scales[sg]));
-    \\      au[r] += mlxserve_fp4_dot16(uw[r * KW2 + k / 16], xr) * mlxserve_fp4_scale(uint(u_scales[sg]));
+    \\      ag[r] += lesto_fp4_dot16(gw[r * KW2 + k / 16], xr) * lesto_fp4_scale(uint(g_scales[sg]));
+    \\      au[r] += lesto_fp4_dot16(uw[r * KW2 + k / 16], xr) * lesto_fp4_scale(uint(u_scales[sg]));
     \\    }
     \\  }
     \\}
@@ -125,7 +125,7 @@ const DOWNRED_SOURCE =
     \\      for (int i = 0; i < 16; ++i) xr[i] = float(act[size_t(e) * I + kk + i]);
     \\      const int gi = kk / GS;
     \\      for (int r = 0; r < ROWS; ++r)
-    \\        acc[r] += sc * mlxserve_fp4_dot16(dw[r * KW2 + k / 16], xr) * mlxserve_fp4_scale(uint(d_scales[(row + r) * KG + gi]));
+    \\        acc[r] += sc * lesto_fp4_dot16(dw[r * KW2 + k / 16], xr) * lesto_fp4_scale(uint(d_scales[(row + r) * KG + gi]));
     \\    }
     \\  }
     \\}
@@ -189,10 +189,10 @@ pub const Scales = struct { gate: ?mlx.mlx_array = null, up: ?mlx.mlx_array = nu
 /// y [R, hidden] = sum_k scores[r,k] * down_k(silu(gate_k(x_r)) * up_k(x_r)) for
 /// R tokens. `x` [R, hidden] bf16/f16, banks [E, out, in/8] u32 + [E, out, in/GS]
 /// u8, `inds` [R, TOPK] u32, `scores` [R, TOPK] in x's dtype, `sigtab` the SwiGLU
-/// table. `views` (of the same banks) are what the kernels bind; `scales` [E] in
-/// x's dtype multiply each expert's gate (before the SiLU) and up (before the clamp); `shared` (one token only)
-/// adds the gated shared expert in the epilogue. Null outside the kernels' set.
-pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, views: ?moe_affine4.Views, scales: Scales, shared: ?moe_affine4.Shared, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, mode: @import("model.zig").QuantMode, group_size: u32) !?mlx.mlx_array {
+/// table. `scales` [E] in x's dtype multiply each expert's gate (before the SiLU) and
+/// up (before the clamp); `shared` (one token only) adds the gated shared expert in the
+/// epilogue. Null outside the kernels' set.
+pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, scales: Scales, shared: ?moe_affine4.Shared, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, mode: @import("model.zig").QuantMode, group_size: u32) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return null;
     const ki: usize = switch (mode) {
         .nvfp4 => if (group_size == 16) 0 else return null,
@@ -223,27 +223,26 @@ pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
 
     const full_header = [2][:0]const u8{ E2M1_HEADER ++ NV_SCALE ++ DOT16, E2M1_HEADER ++ MX_SCALE ++ DOT16 };
     if (kernels[ki].gateup == null) {
-        const names = [2][*:0]const u8{ "mlxserve_moe_fp4_gateup_nv", "mlxserve_moe_fp4_gateup_mx" };
+        const names = [2][*:0]const u8{ "lesto_moe_fp4_gateup_nv", "lesto_moe_fp4_gateup_mx" };
         const ins = [_][*:0]const u8{ "x", "wg_q", "g_scales", "wu_q", "u_scales", "inds", "sigtab", "gsc", "usc" };
         kernels[ki].gateup = try makeKernel(names[ki], &ins, GATEUP_SOURCE, full_header[ki].ptr);
     }
     if (kernels[ki].downred == null) {
-        const names = [2][*:0]const u8{ "mlxserve_moe_fp4_downred_nv", "mlxserve_moe_fp4_downred_mx" };
+        const names = [2][*:0]const u8{ "lesto_moe_fp4_downred_nv", "lesto_moe_fp4_downred_mx" };
         const ins = [_][*:0]const u8{ "act", "wd_q", "d_scales", "inds", "scores", "sdown", "glog" };
         kernels[ki].downred = try makeKernel(names[ki], &ins, DOWNRED_SOURCE, full_header[ki].ptr);
     }
     const gs: c_int = @intCast(group_size);
-    const b = if (views) |v| [3]Bank{ .{ .w = v.gate.w, .s = v.gate.s }, .{ .w = v.up.w, .s = v.up.s }, .{ .w = v.down.w, .s = v.down.s } } else [3]Bank{ gate, up, down };
     // Unused operands bind any array of the right type; the template flag keeps them unread.
     const gsc = scales.gate orelse scores;
     const usc = scales.up orelse scores;
-    const act = try apply(kernels[ki].gateup.?, &.{ x, b[0].w, b[0].s, b[1].w, b[1].s, inds, sigtab, gsc, usc }, &.{ rows * topk, inter }, dt, .{ 32, @divExact(inter, rows_per_sg), rows * topk }, rows_per_sg, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "GSCALE", @intFromBool(scales.gate != null) }, .{ "USCALE", @intFromBool(scales.up != null) }, .{ "CLAMP", @intCast(scales.clamp) } }, s);
+    const act = try apply(kernels[ki].gateup.?, &.{ x, gate.w, gate.s, up.w, up.s, inds, sigtab, gsc, usc }, &.{ rows * topk, inter }, dt, .{ 32, @divExact(inter, rows_per_sg), rows * topk }, rows_per_sg, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "GSCALE", @intFromBool(scales.gate != null) }, .{ "USCALE", @intFromBool(scales.up != null) }, .{ "CLAMP", @intCast(scales.clamp) } }, s);
     defer _ = mlx.mlx_array_free(act);
     const sh = shared orelse moe_affine4.Shared{ .down = scores, .logit = scores };
-    const y = try apply(kernels[ki].downred.?, &.{ act, b[2].w, b[2].s, inds, scores, sh.down, sh.logit }, &.{ rows, hidden }, dt, .{ 32, @divExact(hidden, rows_per_sg), rows }, rows_per_sg, &.{ .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SHARED", @intFromBool(shared != null) } }, s);
+    const y = try apply(kernels[ki].downred.?, &.{ act, down.w, down.s, inds, scores, sh.down, sh.logit }, &.{ rows, hidden }, dt, .{ 32, @divExact(hidden, rows_per_sg), rows }, rows_per_sg, &.{ .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SHARED", @intFromBool(shared != null) } }, s);
     if (!engaged) {
         engaged = true;
-        @import("log.zig").info("[moe] fp4 decode kernels engaged: {s} rows={d} topk={d} inter={d} hidden={d} gate_scale={} shared={} views={}\n", .{ @tagName(mode), rows, topk, inter, hidden, scales.gate != null, shared != null, views != null });
+        @import("log.zig").info("[moe] fp4 decode kernels engaged: {s} rows={d} topk={d} inter={d} hidden={d} gate_scale={} shared={} views={}\n", .{ @tagName(mode), rows, topk, inter, hidden, scales.gate != null, shared != null, false });
     }
     return y;
 }
@@ -412,7 +411,7 @@ fn fp4DecodeCase(I: c_int) !void {
         _ = mlx.mlx_array_free(deq[0]);
         deq[0] = gate_t;
 
-        const ours = (try decode(s, x, banks[0], banks[1], banks[2], null, .{ .gate = gsc }, null, inds, scores, sigtab, f.mode, @intCast(f.gs))) orelse return error.KernelDeclined;
+        const ours = (try decode(s, x, banks[0], banks[1], banks[2], .{ .gate = gsc }, null, inds, scores, sigtab, f.mode, @intCast(f.gs))) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(ours);
         var o32 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(o32);
@@ -516,7 +515,7 @@ test "moe fp4 decode: a clamped SwiGLU with per-expert gate and up scales matche
         defer _ = mlx.mlx_array_free(scores);
         const sigtab = try xfm.swigluSigTable(s, .bfloat16, std.heap.c_allocator);
 
-        const ours = (try decode(s, x, banks[0], banks[1], banks[2], null, .{ .gate = gsc, .up = usc, .clamp = CLAMP }, null, inds, scores, sigtab, f.mode, @intCast(f.gs))) orelse return error.KernelDeclined;
+        const ours = (try decode(s, x, banks[0], banks[1], banks[2], .{ .gate = gsc, .up = usc, .clamp = CLAMP }, null, inds, scores, sigtab, f.mode, @intCast(f.gs))) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(ours);
         var o32 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(o32);
@@ -553,7 +552,7 @@ test "moe fp4 decode: a clamped SwiGLU with per-expert gate and up scales matche
     }
 }
 
-test "moe fp4 decode: one-expert bank views and the fused shared expert match fp32 truth (mxfp4, nvfp4; one token)" {
+test "moe fp4 decode: the fused shared expert matches fp32 truth (mxfp4, nvfp4; one token)" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5A4E0F4);
@@ -579,13 +578,6 @@ test "moe fp4 decode: one-expert bank views and the fused shared expert match fp
             _ = mlx.mlx_array_free(b.s);
             _ = mlx.mlx_array_free(d);
         };
-        var owned: std.ArrayList(mlx.mlx_array) = .empty;
-        defer {
-            for (owned.items) |a| _ = mlx.mlx_array_free(a);
-            owned.deinit(testing.allocator);
-        }
-        const A4 = moe_affine4.Bank;
-        const views = (try moe_affine4.bindViews(A4{ .w = banks[0].w, .s = banks[0].s, .b = .{ .ctx = null } }, A4{ .w = banks[1].w, .s = banks[1].s, .b = .{ .ctx = null } }, A4{ .w = banks[2].w, .s = banks[2].s, .b = .{ .ctx = null } }, &owned, testing.allocator, s)) orelse return error.SkipZigTest;
 
         const x = try randBf16(rnd, &.{ 1, H }, 2.0, s);
         defer _ = mlx.mlx_array_free(x);
@@ -600,14 +592,8 @@ test "moe fp4 decode: one-expert bank views and the fused shared expert match fp
         defer _ = mlx.mlx_array_free(logit);
         const sigtab = try xfm.swigluSigTable(s, .bfloat16, std.heap.c_allocator);
 
-        const plain = (try decode(s, x, banks[0], banks[1], banks[2], null, .{}, null, inds, scores, sigtab, f.mode, @intCast(f.gs))) orelse return error.KernelDeclined;
-        defer _ = mlx.mlx_array_free(plain);
-        const viewed = (try decode(s, x, banks[0], banks[1], banks[2], views, .{}, null, inds, scores, sigtab, f.mode, @intCast(f.gs))) orelse return error.KernelDeclined;
-        defer _ = mlx.mlx_array_free(viewed);
-        const fused = (try decode(s, x, banks[0], banks[1], banks[2], views, .{}, .{ .down = sdown, .logit = logit }, inds, scores, sigtab, f.mode, @intCast(f.gs))) orelse return error.KernelDeclined;
+        const fused = (try decode(s, x, banks[0], banks[1], banks[2], .{}, .{ .down = sdown, .logit = logit }, inds, scores, sigtab, f.mode, @intCast(f.gs))) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(fused);
-        // Views bind the same bytes: the output is bit-identical.
-        try testing.expectEqual(@as(f32, 0), try xfm.maxAbsDiffF32(plain, viewed, s));
 
         var f32o = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(f32o);
@@ -640,7 +626,7 @@ test "moe fp4 decode: one-expert bank views and the fused shared expert match fp
             st += t * t;
         }
         const rel = @sqrt(se / st);
-        std.debug.print("[moe-fp4] {s} views+shared: rel rms err vs fp32 truth {d:.5}\n", .{ f.name, rel });
+        std.debug.print("[moe-fp4] {s} shared: rel rms err vs fp32 truth {d:.5}\n", .{ f.name, rel });
         try testing.expect(rel < 0.02);
     }
 }

@@ -4,7 +4,7 @@ This page describes what `lesto tune` does for Gemma 4 26B-A4B and what `lesto s
 
 ## What it tunes
 
-Gemma 4 26B-A4B's verify step (the drafter's 2-to-8-token check, and the batched decode tick) runs two MoE expert kernels through the engine's "rows" dispatch: gate/up, and down with its weighted sum. Each launches in a layout (how many simdgroups a threadgroup holds, how the grid axes are ordered, how many top-k slots a simdgroup loops over). A layout changes who computes an output, never the arithmetic: the same lane reads the same packs in the same order, with the same roundings. So a layout can be checked against the served one bit for bit, and `lesto tune` keeps only layouts that pass.
+Gemma 4 26B-A4B's verify step (the drafter's 2-to-8-token check, where `LESTO_VERIFY_ROW_MOE=0` turns its exact path off) runs two MoE expert kernels through the engine's "rows" dispatch: gate/up, and down with its weighted sum. Each launches in a layout (how many simdgroups a threadgroup holds, how the grid axes are ordered, how many top-k slots a simdgroup loops over). A layout changes who computes an output, never the arithmetic: the same lane reads the same packs in the same order, with the same roundings. So a layout can be checked against the served one bit for bit, and `lesto tune` keeps only layouts that pass.
 
 The down kernel also has two bodies, the source text a layout runs. The **scalar body** has always served: per-tile values (weight and scale bases, scale, bias) and accumulators are scalars. The **array body** holds the same values in 1-element arrays. Both do the same arithmetic per value, bit for bit, so a body is checked against the served kernel exactly like a layout; which one is faster depends on the GPU. A down plan therefore names a layout and a body. The array body runs the layout dispatch at every layout, the served triple (SPS 1, TPT 1, AX 0) included; only the scalar body at the served triple runs the served kernel itself. A layout that does not fit a call (a top-8 or top-4 call under SPS 6, or an NVFP4 bank) runs the served kernel whatever its body.
 
@@ -23,7 +23,7 @@ Only Gemma 4 26B-A4B's expert shape is tuned (hidden 2,816, expert width 704, 4-
 
 ## Files
 
-All under `~/.mlx-serve/tune/` (the folder is `0700`, files `0600`):
+All under `~/.lesto/tune/` (the folder is `0700`, files `0600`):
 
 | file | content |
 |---|---|
@@ -34,9 +34,9 @@ All under `~/.mlx-serve/tune/` (the folder is `0700`, files `0600`):
 | `install.lock` | serializes `--background` installs and the LaunchAgent's removal |
 | `agent.log` | stdout and stderr of the LaunchAgent |
 
-Every `lesto tune` command and the engine use one table path: the file named by `MLX_SERVE_KERNEL_TABLE` when that variable holds a path, else `~/.mlx-serve/tune/kernel-plans.json`. With `MLX_SERVE_KERNEL_TABLE=off` (or empty) the commands use the default path and say the engine will not read it. A table path that names the tune folder, one of the tuner's own files (compared ignoring ASCII case) or the LaunchAgent's plist is refused with exit 2: no command writes or deletes those as a table.
+Every `lesto tune` command and the engine use one table path: the file named by `LESTO_KERNEL_TABLE` when that variable holds a path, else `~/.lesto/tune/kernel-plans.json`. With `LESTO_KERNEL_TABLE=off` (or empty) the commands use the default path and say the engine will not read it. A table path that names the tune folder, one of the tuner's own files (compared ignoring ASCII case) or the LaunchAgent's plist is refused with exit 2: no command writes or deletes those as a table.
 
-The tuner checks ownership before it writes: a file or folder in `~/.mlx-serve/tune/` that another user owns, a regular file with a second hard link, or a file with an access control list is refused. A mode wider than private on a file of yours is tightened, except a lock file, which is replaced by a new one.
+The tuner checks ownership before it writes: a file or folder in `~/.lesto/tune/` that another user owns, a regular file with a second hard link, or a file with an access control list is refused. A mode wider than private on a file of yours is tightened, except a lock file, which is replaced by a new one.
 
 ## The table
 
@@ -177,7 +177,7 @@ After the schema check the whole file is parsed: a missing or unknown field, or 
 The log line for a refusal:
 
 ```text
-[moe-rows-layout] local table ~/.mlx-serve/tune/kernel-plans.json refused (checksum_mismatch); using the built-in table or the served layouts
+[moe-rows-layout] local table ~/.lesto/tune/kernel-plans.json refused (checksum_mismatch); using the built-in table or the served layouts
 ```
 
 For `key_mismatch` the parenthesis names the field, both values and the fix, for example `key_mismatch: os_build is <table value> in the table and <this Mac> on this Mac; run `lesto tune --verify``. The fix is `lesto tune --verify` for `os_build` and `lesto tune` for every other field. A path under `$HOME` prints with `~`, and a path longer than 96 bytes is cut at its front.
@@ -186,15 +186,15 @@ For `key_mismatch` the parenthesis names the field, both values and the fix, for
 
 From strongest to weakest, decided once per process:
 
-1. `MLX_SERVE_MOE_ROWS_LAYOUT` set to anything but `1` (`0` for example): the served layout for every MoE rows call. Neither table is read.
-2. `MLX_SERVE_MOE_ROWS_LAYOUT_GATEUP` and `MLX_SERVE_MOE_ROWS_LAYOUT_DOWN` (search-harness parameter lines such as `sg=32 ax=1` and `sps=6 tpt=1 ax=1 body=1`; down's `body` is optional, 0 or 1, and absent means the scalar body): each replaces that kernel's plan as a whole, so a down override without `body` serves the scalar body even where the table or the built-in entry names the array body. They apply only while the switch is on, and a refused value gives that kernel the served layout.
+1. `LESTO_MOE_ROWS_LAYOUT` set to anything but `1` (`0` for example): the served layout for every MoE rows call. Neither table is read.
+2. `LESTO_MOE_ROWS_LAYOUT_GATEUP` and `LESTO_MOE_ROWS_LAYOUT_DOWN` (search-harness parameter lines such as `sg=32 ax=1` and `sps=6 tpt=1 ax=1 body=1`; down's `body` is optional, 0 or 1, and absent means the scalar body): each replaces that kernel's plan as a whole, so a down override without `body` serves the scalar body even where the table or the built-in entry names the array body. They apply only while the switch is on, and a refused value gives that kernel the served layout.
 3. The local table, when valid: its plan for both kernels, `"served"` included. A valid local table replaces the built-in entry as a whole; the two kernels are never taken from different tables.
 4. The built-in entry for this GPU generation.
 5. The served layout.
 
-`MLX_SERVE_KERNEL_TABLE`: unset reads `~/.mlx-serve/tune/kernel-plans.json`; `off` skips step 3; any other non-empty value is the path of the table to read in step 3, with every refusal applied; an empty value is treated as `off`.
+`LESTO_KERNEL_TABLE`: unset reads `~/.lesto/tune/kernel-plans.json`; `off` skips step 3; any other non-empty value is the path of the table to read in step 3, with every refusal applied; an empty value is treated as `off`.
 
-The switch, with `MLX_SERVE_MOE_ROWS_LAYOUT` unset, is on when steps 3 and 4 together give a layout other than `"served"` for either kernel. With `MLX_SERVE_MOE_ROWS_LAYOUT=1` it is on on any device.
+The switch, with `LESTO_MOE_ROWS_LAYOUT` unset, is on when steps 3 and 4 together give a layout other than `"served"` for either kernel. With `LESTO_MOE_ROWS_LAYOUT=1` it is on on any device.
 
 A plan that came from the local table applies only to calls at the tuned shape (gate/up N 704, K 2,816; down N 2,816, K 704; 4-bit, group 64, bf16). Every other call gets the served layout. A built-in plan and an environment override keep their older behaviour: any shape the layout fits.
 
@@ -203,18 +203,18 @@ A plan that came from the local table applies only to calls at the tuned shape (
 At the first MoE load, in order: the table's refusal or skip line (when there is one), the switch line, the override-refused lines (when there are any), and the plan line when the switch is on.
 
 ```text
-[moe-rows-layout] switch on (local table ~/.mlx-serve/tune/kernel-plans.json, tuned 2026-01-01)
-[moe-rows-layout] switch off (local table ~/.mlx-serve/tune/kernel-plans.json, tuned 2026-01-01: no confirmed gain on this Mac): the served MoE rows layouts
-[moe-rows-layout] local table skipped (MLX_SERVE_KERNEL_TABLE=off)
-[moe-rows-layout] switch on (default: gpu gen=16 phone=false has a table entry; MLX_SERVE_MOE_ROWS_LAYOUT=0 turns it off)
+[moe-rows-layout] switch on (local table ~/.lesto/tune/kernel-plans.json, tuned 2026-01-01)
+[moe-rows-layout] switch off (local table ~/.lesto/tune/kernel-plans.json, tuned 2026-01-01: no confirmed gain on this Mac): the served MoE rows layouts
+[moe-rows-layout] local table skipped (LESTO_KERNEL_TABLE=off)
+[moe-rows-layout] switch on (default: gpu gen=16 phone=false has a table entry; LESTO_MOE_ROWS_LAYOUT=0 turns it off)
 [moe-rows-layout] switch off (default: no table entry for gpu gen=17 phone=false): the served MoE rows layouts
-[moe-rows-layout] switch on (MLX_SERVE_MOE_ROWS_LAYOUT=1, gpu gen=16 phone=false)
-[moe-rows-layout] switch off (MLX_SERVE_MOE_ROWS_LAYOUT set and not 1): the served MoE rows layouts
-[moe-rows-layout] MLX_SERVE_MOE_ROWS_LAYOUT_GATEUP refused (MoeRowsLayoutBadValue): the served gate/up layout serves
+[moe-rows-layout] switch on (LESTO_MOE_ROWS_LAYOUT=1, gpu gen=16 phone=false)
+[moe-rows-layout] switch off (LESTO_MOE_ROWS_LAYOUT set and not 1): the served MoE rows layouts
+[moe-rows-layout] LESTO_MOE_ROWS_LAYOUT_GATEUP refused (MoeRowsLayoutBadValue): the served gate/up layout serves
 [moe-rows-layout] MoE rows layouts on: gpu gen=16 phone=false gateup(local) sg=32 ax=1 down(local) sps=6 tpt=1 ax=1 body=0
 ```
 
-The plan line names each kernel's source in parentheses: `local`, `table` (the built-in entry), `env` (an override), `refused` (an override that failed to parse) or `none`. Every line that prints a down plan (this one, the `down rows ... does not fit` line, the `engaged` line, and `--show`'s and the tune's plan lines) prints `body=0` or `body=1` after `ax`, in the override's own format, so a printed plan parses back as an override. With no local table and `MLX_SERVE_KERNEL_TABLE` unset, the log is what it was before the local table existed.
+The plan line names each kernel's source in parentheses: `local`, `table` (the built-in entry), `env` (an override), `refused` (an override that failed to parse) or `none`. Every line that prints a down plan (this one, the `down rows ... does not fit` line, the `engaged` line, and `--show`'s and the tune's plan lines) prints `body=0` or `body=1` after `ax`, in the override's own format, so a printed plan parses back as an override. With no local table and `LESTO_KERNEL_TABLE` unset, the log is what it was before the local table existed.
 
 ## The search
 
@@ -289,7 +289,7 @@ Exactly one action flag, or none. Two action flags, an unknown flag or a missing
 | invocation | action |
 |---|---|
 | `lesto tune` | Prints this Mac's key, the table's status, the candidate count and the expected GPU time. If a valid table exists it says `[tune] the table is current; lesto tune --reset and then lesto tune tunes again` and exits 0. Otherwise it waits for idle windows in the foreground, works through them, writes the table, prints each kernel's result and `applies at the next lesto serve start`. A progress line is rewritten in place on a terminal and printed once per change otherwise. |
-| `lesto tune --background` | Says `macOS will show a "Background Items Added" notice for lesto`, then installs and starts the LaunchAgent. Refused (exit 2) while `MLX_SERVE_KERNEL_TABLE` is `off`, because the agent would tune a table the engine does not read. |
+| `lesto tune --background` | Says `macOS will show a "Background Items Added" notice for lesto`, then installs and starts the LaunchAgent. Refused (exit 2) while `LESTO_KERNEL_TABLE` is `off`, because the agent would tune a table the engine does not read. |
 | `lesto tune --stop` | Removes the LaunchAgent if installed, and stops a running tune. Progress is kept. |
 | `lesto tune --show` | Read-only: no GPU work and no lock (below). |
 | `lesto tune --verify` | The identity pass, in an idle window, for the layouts of the table (below). |
@@ -304,19 +304,19 @@ Prints, in order: the table path and its status; each key field with `matches (<
 
 ### `--verify`
 
-`--verify` reads the table that `MLX_SERVE_KERNEL_TABLE` names. It ignores `MLX_SERVE_MOE_ROWS_LAYOUT` and the two layout overrides and says so when they are set. It decides the source in order:
+`--verify` reads the table that `LESTO_KERNEL_TABLE` names. It ignores `LESTO_MOE_ROWS_LAYOUT` and the two layout overrides and says so when they are set. It decides the source in order:
 
 - the local table is valid: its plan is checked;
 - its only refusal is `key_mismatch` on `os_build` (every other check passed): its own plan is checked;
 - otherwise (absent, skipped by `off`, or refused for another reason, which is printed): the built-in entry for this GPU, or nothing when this generation has no entry.
 
-When the plan has a layout, `--verify` waits for an idle window and runs the identity pass for it. On success it prints `[tune] verify: identical (<n> layouts, <m> calls compared)`. For a local table it rewrites `identity` (and `os_build` when that was the mismatch), recomputes the checksum and writes the table atomically to the file it read, so the table is valid at the next server start. For a built-in plan it writes nothing. A differing bit or a refused launch writes nothing and exits 1; for a local plan the output names `MLX_SERVE_KERNEL_TABLE=off` as the immediate undo and `lesto tune --reset`, then `lesto tune` as the fix; for a built-in plan it names `MLX_SERVE_MOE_ROWS_LAYOUT=0` and `lesto tune`.
+When the plan has a layout, `--verify` waits for an idle window and runs the identity pass for it. On success it prints `[tune] verify: identical (<n> layouts, <m> calls compared)`. For a local table it rewrites `identity` (and `os_build` when that was the mismatch), recomputes the checksum and writes the table atomically to the file it read, so the table is valid at the next server start. For a built-in plan it writes nothing. A differing bit or a refused launch writes nothing and exits 1; for a local plan the output names `LESTO_KERNEL_TABLE=off` as the immediate undo and `lesto tune --reset`, then `lesto tune` as the fix; for a built-in plan it names `LESTO_MOE_ROWS_LAYOUT=0` and `lesto tune`.
 
 When there is no layout to check (no source, or `"served"` for both kernels), `--verify` dispatches no GPU work and does not wait for idle. For a table whose `os_build` differs it rewrites `os_build`, says `[tune] the table says "served" for both kernels; os_build refreshed, no GPU check needed` and exits 0: a served kernel runs the served layout, which is the reference every identity check compares against. Otherwise it says `[tune] nothing to verify: the served layouts serve` and writes nothing.
 
 ### The lock
 
-`~/.mlx-serve/tune/lock` is opened `O_CREAT` and taken with `flock(LOCK_EX | LOCK_NB)`. The holder writes its PID and its process start time. The default action, `--agent`, `--verify` and `--reset` take it. A second foreground taker prints `[tune] a tune is running (pid <n>)` and exits 2; the agent waits instead, checking every 30 seconds, because it runs once per login and must not end as if it had tuned.
+`~/.lesto/tune/lock` is opened `O_CREAT` and taken with `flock(LOCK_EX | LOCK_NB)`. The holder writes its PID and its process start time. The default action, `--agent`, `--verify` and `--reset` take it. A second foreground taker prints `[tune] a tune is running (pid <n>)` and exits 2; the agent waits instead, checking every 30 seconds, because it runs once per login and must not end as if it had tuned.
 
 `--stop` tries the lock first. If it gets it, no tune runs, and it signals nothing. If the lock is held, it reads the PID and start time and sends SIGTERM only when that PID's live start time equals the recorded one, and only when the lock file is a private regular file of this user with one link. A PID that was reused by another process has a different start time, so `--stop` never signals another process.
 
@@ -335,8 +335,8 @@ When there is no layout to check (no source, or `"served"` for both kernels), `-
 
 - label `com.lestoengine.lesto.tune`, plist `~/Library/LaunchAgents/com.lestoengine.lesto.tune.plist`;
 - `ProgramArguments`: the absolute real path of the running `lesto` binary, then `tune`, `--agent`, `--idle-minutes`, `<n>`. The first entry is the `lesto` binary itself, never an interpreter or a shell, so macOS's Login Items list shows "lesto";
-- `RunAtLoad` true, `KeepAlive` false, `ProcessType` `Standard`, `StandardOutPath` and `StandardErrorPath` both `~/.mlx-serve/tune/agent.log`. 0.26.0 used `Background`: launchd throttles such a job, and on an M3 that made the timings slower and unsteady enough that the noise gate discarded most batches and nothing was picked, while the same binary in the foreground kept every batch. The agent still opens a window only when you are away and the GPU is quiet, and stops at your next input between timing pairs. Unlike a `Background` job it is not deprioritized, so GPU work that starts during a window without any input (a scheduled render, a sync) competes with it on equal terms until the window ends;
-- when `MLX_SERVE_KERNEL_TABLE` holds a path, an `EnvironmentVariables` entry carries it (made absolute), because launchd does not pass your shell's environment.
+- `RunAtLoad` true, `KeepAlive` false, `ProcessType` `Standard`, `StandardOutPath` and `StandardErrorPath` both `~/.lesto/tune/agent.log`. 0.26.0 used `Background`: launchd throttles such a job, and on an M3 that made the timings slower and unsteady enough that the noise gate discarded most batches and nothing was picked, while the same binary in the foreground kept every batch. The agent still opens a window only when you are away and the GPU is quiet, and stops at your next input between timing pairs. Unlike a `Background` job it is not deprioritized, so GPU work that starts during a window without any input (a scheduled render, a sync) competes with it on equal terms until the window ends;
+- when `LESTO_KERNEL_TABLE` holds a path, an `EnvironmentVariables` entry carries it (made absolute), because launchd does not pass your shell's environment.
 
 macOS shows a **"Background Items Added"** notice when the agent is installed. The install is one step that completes or leaves the previous state: the plist is staged beside the target, an agent already installed is booted out only once the new file exists, and a failed `launchctl bootstrap` puts the previous plist back. A failed `launchctl` call prints its output and exits 2.
 
@@ -346,9 +346,9 @@ The agent runs `lesto tune --agent`: the default action without the in-place pro
 
 To remove the agent: `lesto tune --stop`. It deletes the plist, boots the agent out and stops a running tune. By hand: `launchctl bootout gui/$(id -u)/com.lestoengine.lesto.tune` and delete the plist. Installs and removals hold `install.lock`, so a removal cannot race an install.
 
-## `MLX_SERVE_TUNE_FAKE_SIGNALS`
+## `LESTO_TUNE_FAKE_SIGNALS`
 
-Setting `MLX_SERVE_TUNE_FAKE_SIGNALS=<path>` makes a tune read its idle conditions from a script instead of the Mac. It exists so an unattended machine with no input device can run a tune and script an interruption, and it is in the release binary. A tune on scripted signals prints `[tune] signals: scripted from <path>` and writes `"signals": "scripted"` into the table's `info`, so such a table is never mistaken for a real one.
+Setting `LESTO_TUNE_FAKE_SIGNALS=<path>` makes a tune read its idle conditions from a script instead of the Mac. It exists so an unattended machine with no input device can run a tune and script an interruption, and it is in the release binary. A tune on scripted signals prints `[tune] signals: scripted from <path>` and writes `"signals": "scripted"` into the table's `info`, so such a table is never mistaken for a real one.
 
 The file is JSON lines (at most 1 MiB). Each line is an object with `at_ms` (milliseconds from the tune's start, required, never decreasing) and any of:
 

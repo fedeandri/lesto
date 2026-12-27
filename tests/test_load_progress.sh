@@ -24,18 +24,18 @@ check() {
     else FAIL=$((FAIL + 1)); echo "  FAIL $1"; fi
 }
 FAKE_HOME="$(mktemp -d)"
-mkdir -p "$FAKE_HOME/.mlx-serve"
+mkdir -p "$FAKE_HOME/.lesto"
 LOG="$FAKE_HOME/server.log"
 SRV=""
 stop() {
     [ -n "$SRV" ] && kill "$SRV" 2>/dev/null
-    pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
-    for _ in $(seq 1 40); do pgrep -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" >/dev/null || break; sleep 0.5; done
+    pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
+    for _ in $(seq 1 40); do pgrep -f "^([^ ]*/)?lesto .*--port $PORT( |$)" >/dev/null || break; sleep 0.5; done
     SRV=""
 }
 cleanup() { stop; rm -rf "$FAKE_HOME"; }
 trap cleanup EXIT
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
 
 boot() { # boot <model dir root>: headless, the root discovered
     : >"$LOG"

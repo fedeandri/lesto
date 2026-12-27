@@ -19,7 +19,7 @@ set -euo pipefail
 PORT="${PORT:-8090}"
 HOST="127.0.0.1"
 LOAD_TIMEOUT="${LOAD_TIMEOUT:-360}"
-MODELS_ROOT="${MODELS_ROOT:-$HOME/.mlx-serve/models/mlx-community}"
+MODELS_ROOT="${MODELS_ROOT:-$HOME/.lesto/models/mlx-community}"
 
 if [ -n "${DENSE_BF16_MODELS:-}" ]; then
     IFS=':' read -r -a CANDIDATES <<< "$DENSE_BF16_MODELS"

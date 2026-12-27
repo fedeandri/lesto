@@ -14,14 +14,18 @@
 //!
 //! Position is constant across all `block_size - 1` drafter steps in a round.
 //! Q rotates at the last cached token's position (`cache.step` before it, kept by
-//! MLX_SERVE_DRAFTER_CACHE_VIEW_OFF=1); K is already RoPE'd by target.
+//! LESTO_DRAFTER_CACHE_VIEW_OFF=1); K is already RoPE'd by target.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const model_mod = @import("model.zig");
 const transformer_mod = @import("transformer.zig");
 const io_util = @import("io_util.zig");
+const decode_attn_onerow = @import("decode_attn_onerow_served.zig");
+const drafter_ahead = @import("drafter_ahead.zig");
+const low_rank_head = @import("drafter_low_rank_head.zig");
 
 const Weights = model_mod.Weights;
 const ModelConfig = model_mod.ModelConfig;
@@ -99,11 +103,48 @@ pub fn recommendedBlockSize(target_config: *const ModelConfig) u32 {
     return 2;                       // E2B class (and smaller)
 }
 
+/// Returns null when the startup conditions known at `resolveBlockSize` allow
+/// draft-ahead to run, or a short fixed reason when they rule it out.
+pub fn draftAheadInactiveReason(
+    block: u32,
+    cache_view_off: bool,
+    onerow_on: bool,
+    sdpa_override_set: bool,
+    gpu_arch: ?[]const u8,
+) ?[]const u8 {
+    if (block != 3) return "block size is not 3";
+    if (cache_view_off) return "LESTO_DRAFTER_CACHE_VIEW_OFF=1";
+    if (!onerow_on) return "LESTO_DECODE_ATTN_ONEROW=0";
+    if (sdpa_override_set) return "MLX_SDPA_BLOCKS or MLX_SDPA_D512_MIN_KL is set";
+    const arch = gpu_arch orelse return "unsupported GPU architecture";
+    if (arch.len == 0 or arch[arch.len - 1] != 's') return "unsupported GPU architecture";
+    return null;
+}
+
+fn draftAheadStartupReason(block: u32) ?[]const u8 {
+    var arch_buf: [128]u8 = undefined;
+    const gpu_arch: ?[]const u8 = if (mlx.noGpuBackend()) null else transformer_mod.gpuArchitecture(&arch_buf);
+    const cache_view_off = drafter_cache_view_off_cached orelse envIsOne("LESTO_DRAFTER_CACHE_VIEW_OFF");
+    const onerow_on = decode_attn_onerow.test_on orelse decode_attn_onerow.switchOnFrom(std.c.getenv("LESTO_DECODE_ATTN_ONEROW"));
+    const sdpa_override = std.c.getenv("MLX_SDPA_BLOCKS") != null or std.c.getenv("MLX_SDPA_D512_MIN_KL") != null;
+    return draftAheadInactiveReason(block, cache_view_off, onerow_on, sdpa_override, gpu_arch);
+}
+
 /// The block size a Gemma 4 assistant drafter serves: an explicit
 /// `--draft-block-size` wins as given; otherwise the per-target recommendation
 /// (`recommendedBlockSize`). The scheduler sets `drafter_block_size` from this.
 pub fn resolveBlockSize(target_config: *const ModelConfig, cli_block_size: u32, explicit: bool) u32 {
-    return if (explicit) cli_block_size else recommendedBlockSize(target_config);
+    const block = if (explicit) cli_block_size else recommendedBlockSize(target_config);
+    // The scheduler resolves the actual served block just after a successful bind.
+    if (draftAheadOn() and !draft_ahead_logged) {
+        draft_ahead_logged = true;
+        if (draftAheadStartupReason(block)) |reason| {
+            log.info("[draft-ahead] inactive: {s}\n", .{reason});
+        } else {
+            log.info("[draft-ahead] on block={d}\n", .{block});
+        }
+    }
+    return block;
 }
 
 pub const LayerType = enum {
@@ -192,7 +233,7 @@ pub const DrafterLayer = struct {
 
     layer_scalar: mlx.mlx_array, // [1]
 
-    // MLX_SERVE_DRAFTER_LAYERS_4BIT=1: the same projections kept 4-bit; null serves the dense ones.
+    // LESTO_DRAFTER_LAYERS_4BIT=1: the same projections kept 4-bit; null serves the dense ones.
     q_q4: ?QLin = null,
     o_q4: ?QLin = null,
     gate_q4: ?QLin = null,
@@ -240,13 +281,18 @@ pub const DrafterModel = struct {
     /// Map: layer_type → target KV-cache layer index. Filled in `bind`.
     target_kv_layer_for_type: [2]?u32 = .{ null, null },
 
-    /// 4-bit pre/post projections (MLX_SERVE_DRAFTER_LAYERS_4BIT=1), and the tied head cut to the
-    /// target's Latin keep list (`head_idx`, a reference to `Transformer.latin_head_idx`), 4-bit
-    /// (MLX_SERVE_DRAFTER_HEAD_4BIT=1, set in `bind`). Null serves the dense paths.
+    // Test only: observe the actual SDPA operands before the layer releases its views.
+    ring_probe: if (builtin.is_test) ?*@import("draft_ahead_test.zig").RingProbe else void = if (builtin.is_test) null else {},
+
+    /// Optional 4-bit pre/post projections (LESTO_DRAFTER_LAYERS_4BIT=1).
     pre_q4: ?QLin = null,
     post_q4: ?QLin = null,
+    /// When a 4-bit tied head is bound, head_idx maps kept rows to token ids.
+    /// A null index means all rows are already in vocabulary order.
     head_q4: ?QLin = null,
     head_idx: mlx.mlx_array = .{},
+    /// The cheaper greedy pick over head_q4's rows (LESTO_DRAFTER_LOW_RANK_HEAD); null scores the whole head.
+    head_low_rank: ?low_rank_head.Head = null,
 
     pub fn deinit(self: *DrafterModel) void {
         const allocator = self.allocator;
@@ -276,6 +322,7 @@ pub const DrafterModel = struct {
             if (@field(self, f)) |*q| q.deinit();
         }
         if (self.head_idx.ctx != null) _ = mlx.mlx_array_free(self.head_idx);
+        if (self.head_low_rank) |*h| h.deinit();
 
         if (self.masked) |*m| {
             _ = mlx.mlx_array_free(m.centroids_w_t);
@@ -370,15 +417,115 @@ pub const DrafterModel = struct {
         try self.drafterQuant4BindHead(target);
     }
 
-    /// With MLX_SERVE_DRAFTER_HEAD_4BIT=1 and a target that carries a Latin keep list, the tied head
-    /// becomes the drafter's embed rows at those ids, 4-bit; the scattered row keeps every other id at -1e30, as the
-    /// target's own cut head does (`latinHeadScatterFull`), so a draft never names a token the target cannot emit.
+    /// Replace the rows and their index together only after both are ready.
+    fn replaceQuant4Head(self: *DrafterModel, q: QLin, idx: mlx.mlx_array) void {
+        if (self.head_q4) |*old| old.deinit();
+        if (self.head_idx.ctx != null) _ = mlx.mlx_array_free(self.head_idx);
+        self.head_q4 = q;
+        self.head_idx = idx;
+        // The projected rows belong to the replaced head.
+        if (self.head_low_rank) |*old| old.deinit();
+        self.head_low_rank = null;
+    }
+
+    /// Unless LESTO_DRAFTER_LOW_RANK_HEAD is 0 or empty, project `rows` (the dense rows behind head_q4, in its order) for the
+    /// cheaper greedy pick. Whatever stops it leaves the whole head serving, with one line that says why.
+    fn bindLowRankHead(self: *DrafterModel, rows: mlx.mlx_array) void {
+        const source = low_rank_head.sourceFrom(std.c.getenv("LESTO_DRAFTER_LOW_RANK_HEAD"));
+        if (source == .off) return;
+        self.bindLowRankHeadFrom(source, rows);
+    }
+
+    pub fn bindLowRankHeadFrom(self: *DrafterModel, source: low_rank_head.Source, rows: mlx.mlx_array) void {
+        var why: []const u8 = "";
+        // An error still pending from earlier would hide one raised here, and it is not this head's to clear.
+        const had_error = mlx.errorPending();
+        defer {
+            // A failed command buffer reports late: wait for it, so its error is dropped here and not met by a request.
+            _ = mlx.mlx_synchronize(self.s);
+            mlx.dropLatchedErrorUnless(had_error);
+        }
+        self.head_low_rank = if (had_error) blk: {
+            why = "an earlier MLX error is still pending";
+            break :blk null;
+        } else self.buildLowRankHead(source, rows, &why) catch |err| blk: {
+            why = @errorName(err);
+            break :blk null;
+        };
+        // A draft step has no way back to the whole head, so the pick runs here once before any request relies on it.
+        if (self.head_low_rank) |*h| {
+            const hq = self.head_q4.?;
+            low_rank_head.probe(h, .{ .w = hq.w, .sc = hq.sc, .bi = hq.bi }, self.head_idx, @intCast(self.config.vocab_size), self.s) catch |err| {
+                why = switch (err) {
+                    error.TokenOutsideVocabulary, error.MaskedTokenDrawn => "its kernels pick a wrong token on this GPU",
+                    else => "its kernels do not run on this GPU",
+                };
+                h.deinit();
+                self.head_low_rank = null;
+            };
+        }
+        if (self.head_low_rank) |h| {
+            log.info("[drafter-low-rank-head] on: {d} rows projected on {d} directions, {d} rescored (LESTO_DRAFTER_LOW_RANK_HEAD={s})\n", .{ h.rows, low_rank_head.DIRECTIONS, low_rank_head.RESCORED, source.name() });
+        } else {
+            log.warn("[drafter-low-rank-head] off, the whole head serves: {s} (LESTO_DRAFTER_LOW_RANK_HEAD={s})\n", .{ why, source.name() });
+        }
+    }
+
+    fn buildLowRankHead(self: *DrafterModel, source: low_rank_head.Source, rows: mlx.mlx_array, why: *[]const u8) !?low_rank_head.Head {
+        const s = self.s;
+        const shape = mlx.getShape(rows);
+        if (!mlx.metalKernelsAvailable() or !mlx.streamIsGpu(s)) {
+            why.* = "it needs the GPU";
+            return null;
+        }
+        if (shape.len != 2 or shape[1] != low_rank_head.HIDDEN or !low_rank_head.rowsServed(shape[0])) {
+            why.* = "this drafter's head has another shape";
+            return null;
+        }
+        const projection = low_rank_head.projectionOf(source, why) orelse return null;
+        errdefer _ = mlx.mlx_array_free(projection);
+        const n = shape[0];
+        var pf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pf);
+        try mlx.check(mlx.mlx_astype(&pf, projection, .float32, s));
+        const parts = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(parts);
+        // Projected in float32 a slice at a time, so the whole head never sits in memory as float32.
+        const slice_rows: c_int = 32768;
+        var lo: c_int = 0;
+        while (lo < n) : (lo += slice_rows) {
+            var part = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(part);
+            try mlx.check(mlx.mlx_slice(&part, rows, &.{ lo, 0 }, 2, &.{ @min(lo + slice_rows, n), low_rank_head.HIDDEN }, 2, &.{ 1, 1 }, 2, s));
+            var wide = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wide);
+            try mlx.check(mlx.mlx_astype(&wide, part, .float32, s));
+            var y = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(y);
+            try mlx.check(mlx.mlx_matmul(&y, wide, pf, s));
+            var narrow = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(narrow);
+            try mlx.check(mlx.mlx_astype(&narrow, y, .bfloat16, s));
+            try mlx.check(mlx.mlx_array_eval(narrow));
+            try mlx.check(mlx.mlx_vector_array_append_value(parts, narrow));
+        }
+        var all = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(all);
+        try mlx.check(mlx.mlx_concatenate_axis(&all, parts, 0, s));
+        var q = try quantizeRows(all, s);
+        errdefer q.deinit();
+        try low_rank_head.gpuSettled(s);
+        return .{ .projection = projection, .low = .{ .w = q.w, .sc = q.sc, .bi = q.bi }, .rows = n };
+    }
+
+    /// A target's Latin keep list takes precedence over the full-vocabulary default.
+    /// As in latinHeadScatterFull, the cut head keeps every other id at -1e30.
     fn drafterQuant4BindHead(self: *DrafterModel, target: *Transformer) !void {
         // An explicit keep list never falls back to another head; every skip below is an error with it
         const keep_path = drafterKeepListKeepPath();
         if (!drafterQuant4Head(target.config.isMoe())) {
             if (keep_path != null) {
-                log.err("[drafter-keep-list] MLX_SERVE_DRAFTER_HEAD_KEEP_LIST needs MLX_SERVE_DRAFTER_HEAD_4BIT=1\n", .{});
+                log.err("[drafter-keep-list] LESTO_DRAFTER_HEAD_KEEP_LIST needs LESTO_DRAFTER_HEAD_4BIT=1\n", .{});
                 return error.DrafterKeepListNeedsHead;
             }
             return;
@@ -388,12 +535,25 @@ pub const DrafterModel = struct {
             if (keep_path != null) return error.DrafterKeepListNoTiedHead;
             return;
         }
-        if (target.latin_head_idx.ctx == null) {
-            log.warn("[drafter-4bit] head arm skipped: the target carries no Latin keep list\n", .{});
-            if (keep_path != null) return error.DrafterKeepListNoLatinList;
-            return;
+        switch (drafterQuant4HeadRows(target.latin_head_idx.ctx != null, keep_path != null)) {
+            .full_vocab => {
+                const q = try quantizeRows(self.embed_w, self.s);
+                self.replaceQuant4Head(q, .{});
+                if (!drafter_quant4_head_full_vocab_logged) {
+                    drafter_quant4_head_full_vocab_logged = true;
+                    log.info("[drafter-4bit] head: {d} rows of the tied embedding, the whole vocabulary, 4-bit group 64 (LESTO_DRAFTER_HEAD_4BIT_FULL_VOCAB)\n", .{mlx.getShape(self.embed_w)[0]});
+                }
+                self.bindLowRankHead(self.embed_w);
+                return;
+            },
+            .skip => {
+                log.warn("[drafter-4bit] head arm skipped: the target carries no Latin keep list\n", .{});
+                if (keep_path != null) return error.DrafterKeepListNoLatinList;
+                return;
+            },
+            .latin => {},
         }
-        // MLX_SERVE_DRAFTER_HEAD_KEEP_LIST=<path> names a shorter keep list (a .npy of ascending uint32 ids, each in the
+        // LESTO_DRAFTER_HEAD_KEEP_LIST=<path> names a shorter keep list (a .npy of ascending uint32 ids, each in the
         // target's Latin list); the head then holds only those rows, and the scatter keeps every other id at -1e30.
         var keep_own = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(keep_own);
@@ -407,16 +567,13 @@ pub const DrafterModel = struct {
         var idx = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(idx);
         try mlx.check(mlx.mlx_array_set(&idx, keep));
-        // both replacements are held before either old one goes, so a failure leaves the old rows with their own ids (Codex)
-        if (self.head_q4) |*old| old.deinit();
-        self.head_q4 = q;
-        if (self.head_idx.ctx != null) _ = mlx.mlx_array_free(self.head_idx);
-        self.head_idx = idx;
+        self.replaceQuant4Head(q, idx);
         if (keep_path) |p| {
-            log.info("[drafter-keep-list] head: {d} rows of the keep list {s}, 4-bit group 64 (MLX_SERVE_DRAFTER_HEAD_KEEP_LIST)\n", .{ mlx.getShape(cut)[0], std.mem.span(p) });
+            log.info("[drafter-keep-list] head: {d} rows of the keep list {s}, 4-bit group 64 (LESTO_DRAFTER_HEAD_KEEP_LIST)\n", .{ mlx.getShape(cut)[0], std.mem.span(p) });
         } else {
-            log.info("[drafter-4bit] head: {d} Latin rows of the tied embedding, 4-bit group 64 (MLX_SERVE_DRAFTER_HEAD_4BIT=1)\n", .{mlx.getShape(cut)[0]});
+            log.info("[drafter-4bit] head: {d} Latin rows of the tied embedding, 4-bit group 64 (LESTO_DRAFTER_HEAD_4BIT=1)\n", .{mlx.getShape(cut)[0]});
         }
+        self.bindLowRankHead(cut);
     }
 
     /// Run the input-concat + pre_projection portion of `step()` with a
@@ -664,7 +821,7 @@ fn freeAll(arrs: []const mlx.mlx_array) void {
     for (arrs) |a| _ = mlx.mlx_array_free(a);
 }
 
-// ── A 4-bit drafter and a Latin-script head ──
+// ── A 4-bit drafter and tied head ──
 
 /// Affine 4-bit, group 64: the scheme of mlx-vlm's `nn.quantize(drafter, 64, 4)`.
 pub const DRAFTER_QUANT4_GROUP: c_int = 64;
@@ -685,13 +842,13 @@ pub const QLin = struct {
 
 /// The draft step's scalars (the target embed scale, the GeGLU constants) are bf16 arrays, as the
 /// target's own (`bf16Scalar` in transformer.zig), so a bf16 activation stays bf16. A float32 scalar array promotes it to
-/// float32, and every later dense matmul then promotes its bf16 weight too. MLX_SERVE_DRAFTER_BF16_SCALARS_OFF=1 keeps the float32 scalars.
+/// float32, and every later dense matmul then promotes its bf16 weight too. LESTO_DRAFTER_BF16_SCALARS_OFF=1 keeps the float32 scalars.
 pub fn drafterBf16ScalarsOn() bool {
-    const raw = std.c.getenv("MLX_SERVE_DRAFTER_BF16_SCALARS_OFF") orelse return true;
+    const raw = std.c.getenv("LESTO_DRAFTER_BF16_SCALARS_OFF") orelse return true;
     return std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0");
 }
 
-/// A scalar for the draft step: bf16, or float32 under MLX_SERVE_DRAFTER_BF16_SCALARS_OFF=1.
+/// A scalar for the draft step: bf16, or float32 under LESTO_DRAFTER_BF16_SCALARS_OFF=1.
 fn stepScalar(val: f32, s: mlx.mlx_stream) !mlx.mlx_array {
     const f = mlx.mlx_array_new_float(val);
     if (!drafterBf16ScalarsOn()) return f;
@@ -704,21 +861,23 @@ fn stepScalar(val: f32, s: mlx.mlx_stream) !mlx.mlx_array {
 
 var drafter_quant4_layers_cached: ?EnvValue = null;
 var drafter_quant4_head_cached: ?EnvValue = null;
+var drafter_quant4_head_full_vocab_cached: ?EnvValue = null;
+var drafter_quant4_head_full_vocab_logged: bool = false;
 
 /// Every drafter projection (pre and post projection, q, o, gate, up, down) runs 4-bit: on for a drafter on the MoE target
-/// unless MLX_SERVE_DRAFTER_LAYERS_4BIT=0; a dense target keeps it off unless the variable is 1.
+/// unless LESTO_DRAFTER_LAYERS_4BIT=0; a dense target keeps it off unless the variable is 1.
 pub fn drafterQuant4Layers(target_is_moe: bool) bool {
     const env = drafter_quant4_layers_cached orelse blk: {
-        const e = envValue("MLX_SERVE_DRAFTER_LAYERS_4BIT");
+        const e = envValue("LESTO_DRAFTER_LAYERS_4BIT");
         drafter_quant4_layers_cached = e;
         break :blk e;
     };
     return switchOn(env, target_is_moe);
 }
 
-/// The keep list's path, or null when MLX_SERVE_DRAFTER_HEAD_KEEP_LIST is unset or empty.
+/// The keep list's path, or null when LESTO_DRAFTER_HEAD_KEEP_LIST is unset or empty.
 fn drafterKeepListKeepPath() ?[*:0]const u8 {
-    const raw = std.c.getenv("MLX_SERVE_DRAFTER_HEAD_KEEP_LIST") orelse return null;
+    const raw = std.c.getenv("LESTO_DRAFTER_HEAD_KEEP_LIST") orelse return null;
     if (raw[0] == 0) return null;
     return raw;
 }
@@ -762,15 +921,28 @@ test "drafterKeepListIsSubset walks two ascending lists" {
     try std.testing.expect(!drafterKeepListIsSubset(&.{ 2, 2 }, &.{ 1, 2, 3 }));
 }
 
-/// The tied head over the target's Latin keep list, 4-bit: on for a drafter on the MoE target unless
-/// MLX_SERVE_DRAFTER_HEAD_4BIT=0; a dense target keeps it off unless the variable is 1.
+/// The 4-bit tied head: on for a drafter on the MoE target unless
+/// LESTO_DRAFTER_HEAD_4BIT=0; a dense target keeps it off unless the variable is 1.
 pub fn drafterQuant4Head(target_is_moe: bool) bool {
     const env = drafter_quant4_head_cached orelse blk: {
-        const e = envValue("MLX_SERVE_DRAFTER_HEAD_4BIT");
+        const e = envValue("LESTO_DRAFTER_HEAD_4BIT");
         drafter_quant4_head_cached = e;
         break :blk e;
     };
     return switchOn(env, target_is_moe);
+}
+
+const Quant4HeadRows = enum { latin, full_vocab, skip };
+
+fn drafterQuant4HeadRows(has_latin: bool, has_keep_path: bool) Quant4HeadRows {
+    if (has_latin) return .latin;
+    if (has_keep_path) return .skip;
+    const env = drafter_quant4_head_full_vocab_cached orelse blk: {
+        const e = envValue("LESTO_DRAFTER_HEAD_4BIT_FULL_VOCAB");
+        drafter_quant4_head_full_vocab_cached = e;
+        break :blk e;
+    };
+    return if (switchOn(env, true)) .full_vocab else .skip;
 }
 
 /// Quantize `[rows, in]` (any layout) to 4-bit affine rows, evaluated now so the source can be freed.
@@ -812,7 +984,7 @@ fn linFn(x: mlx.mlx_array, w_t: mlx.mlx_array, q: ?QLin, s: mlx.mlx_stream) !mlx
     return out;
 }
 
-// ── MLX_SERVE_DRAFT_UBENCH_PARTS=1: the draft step's matmuls timed in isolation ──
+// ── LESTO_DRAFT_UBENCH_PARTS=1: the draft step's matmuls timed in isolation ──
 
 /// Zeros `[1, 1, n]` bf16: a one-row input of the right width (timing only).
 fn draftPartsUbenchZeros(n: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -863,7 +1035,7 @@ fn draftPartsUbenchProjection(tio: std.Io, w_t: mlx.mlx_array, s: mlx.mlx_stream
 }
 
 /// Logs the draft step's matmuls by part: the tied head (dense through the per-step transposed view, as `stepArr` takes
-/// it, and 4-bit Latin-cut when bound) and every projection summed over the drafter (pre and post projection plus each
+/// it, and 4-bit when bound) and every projection summed over the drafter (pre and post projection plus each
 /// layer's q, o, gate, up, down) in its three layouts (`draftPartsUbenchProjection`). What the parts do not cover of a timed draft is attention and glue.
 pub fn draftPartsUbenchParts(dp: *DrafterModel) !void {
     const s = dp.s;
@@ -881,7 +1053,8 @@ pub fn draftPartsUbenchParts(dp: *DrafterModel) !void {
     for (dp.layers) |*lw| {
         inline for (.{ "q_w_t", "o_w_t", "gate_w_t", "up_w_t", "down_w_t" }) |f| try draftPartsUbenchProjection(tio, @field(lw, f), s, &acc);
     }
-    log.info("[draft-parts] head: dense through the transposed view {d:.3} ms, 4-bit Latin {d:.3} ms (-1: not bound)\n", .{ head_dense, head_q4 });
+    const head_scope: []const u8 = if (dp.head_q4 != null and dp.head_idx.ctx == null) "full vocabulary" else "Latin";
+    log.info("[draft-parts] head: dense through the transposed view {d:.3} ms, 4-bit {s} {d:.3} ms (-1: not bound)\n", .{ head_dense, head_scope, head_q4 });
     log.info("[draft-parts] projections, {d} layers plus pre and post: dense as loaded (a transposed view, plain gemv) {d:.3} ms, dense contiguous [in, out] (gemv_t) {d:.3} ms, 4-bit {d:.3} ms\n", .{ dp.layers.len, acc[0], acc[1], acc[2] });
 }
 
@@ -1085,7 +1258,7 @@ pub fn loadDrafter(
             lw.up_q4 = try quantizeT(lw.up_w_t, s);
             lw.down_q4 = try quantizeT(lw.down_w_t, s);
         }
-        log.info("[drafter-4bit] layers: pre and post projection and {d} layers' q, o, gate, up, down at 4-bit group 64 (MLX_SERVE_DRAFTER_LAYERS_4BIT=1)\n", .{layers.len});
+        log.info("[drafter-4bit] layers: pre and post projection and {d} layers' q, o, gate, up, down at 4-bit group 64 (LESTO_DRAFTER_LAYERS_4BIT=1)\n", .{layers.len});
     }
 
     // Eagerly evaluate all weights so they're materialized on the GPU.
@@ -1142,11 +1315,20 @@ pub fn loadDrafter(
 // ── Forward step ──
 
 pub const DrafterStepOut = struct {
-    /// Logits over the full vocab — `[1, 1, vocab_size]`. Caller frees.
-    logits: mlx.mlx_array,
+    /// Logits over the full vocab, `[1, 1, vocab_size]`; null when `token` holds the draw instead. Caller frees.
+    logits: mlx.mlx_array = .{},
+    /// The greedy draw itself, uint32 `[1, 1]`: only under `Draw.greedy`, and only with a low-rank head. Caller frees.
+    token: mlx.mlx_array = .{},
     /// Next-step h_prev — `[1, 1, backbone_hidden_size]`. Caller frees.
     h_prev_next: mlx.mlx_array,
 };
+
+/// The first low-rank pick of the process logs once.
+var low_rank_head_logged = false;
+
+/// What the caller does with a step: anything with its logits, or only their argmax under a mask of ids never drawn (bool
+/// `[vocab]`). Under `greedy` a step may return the token without the logits.
+pub const Draw = union(enum) { logits, greedy: ?mlx.mlx_array };
 
 /// Lookup the embedding for a single token id from a quantized weight.
 /// Mirrors `Transformer.embedding` but produces a `[1, 1, hidden]` bf16 array
@@ -1362,7 +1544,7 @@ fn geglu(gate: mlx.mlx_array, up: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_arr
     return prod;
 }
 
-// ── Fused draft seams (MLX_SERVE_DRAFTER_FUSED_SEAMS=1) ──
+// ── Fused draft seams (LESTO_DRAFTER_FUSED_SEAMS=1) ──
 //
 // A draft runs about 95 small kernels for almost no bytes: per layer five RMS norms, two residual adds, the layer scalar's
 // multiply, the ten-op GeGLU chain and the four scalar casts that chain builds on every call. With the switch on:
@@ -1373,19 +1555,19 @@ fn geglu(gate: mlx.mlx_array, up: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_arr
 //     bf16 values, each result held in the activation's type, so every intermediate rounds where the chain's kernels do;
 //   - the GeGLU constants are cast once and kept.
 // So a draft is meant to be bit-identical to the composed path's (the tests below pin each piece); a seam or kernel that
-// declines its inputs (another dtype, a shape it does not take) leaves the composed ops in place. On by default for a drafter on the MoE target (MLX_SERVE_DRAFTER_FUSED_SEAMS=0 turns it off).
+// declines its inputs (another dtype, a shape it does not take) leaves the composed ops in place. On by default for a drafter on the MoE target (LESTO_DRAFTER_FUSED_SEAMS=0 turns it off).
 
 var drafter_fused_seams_cached: ?EnvValue = null;
 /// Test seam: forces the switch without touching the process environment.
 pub var drafter_fused_seams_test_force: ?bool = null;
 var drafter_fused_seams_logged = [3]bool{ false, false, false };
 
-/// On for a drafter on the MoE target unless MLX_SERVE_DRAFTER_FUSED_SEAMS=0 (any value other than 1 is off); a dense
+/// On for a drafter on the MoE target unless LESTO_DRAFTER_FUSED_SEAMS=0 (any value other than 1 is off); a dense
 /// target keeps it off unless the variable is 1.
 pub fn drafterFusedSeamsOn(target_is_moe: bool) bool {
     if (drafter_fused_seams_test_force) |v| return v;
     const env = drafter_fused_seams_cached orelse blk: {
-        const e = envValue("MLX_SERVE_DRAFTER_FUSED_SEAMS");
+        const e = envValue("LESTO_DRAFTER_FUSED_SEAMS");
         drafter_fused_seams_cached = e;
         break :blk e;
     };
@@ -1405,12 +1587,12 @@ fn drafterEpsArr(eps: f32) mlx.mlx_array {
 }
 
 /// The GeGLU chain's four constants, cast and evaluated once for the dtype `stepScalar` gives (bf16, or float32 under
-/// MLX_SERVE_DRAFTER_BF16_SCALARS_OFF=1). Borrowed: never freed by the caller.
+/// LESTO_DRAFTER_BF16_SCALARS_OFF=1). Borrowed: never freed by the caller.
 const GegluConsts = struct { c0: mlx.mlx_array, c1: mlx.mlx_array, half: mlx.mlx_array, one: mlx.mlx_array };
 var geglu_consts: ?GegluConsts = null;
 var geglu_consts_bf16: bool = true;
 fn gegluConsts(s: mlx.mlx_stream) !GegluConsts {
-    // kept per scalar mode: `stepScalar` reads MLX_SERVE_DRAFTER_BF16_SCALARS_OFF on every call (Codex round 1)
+    // kept per scalar mode: `stepScalar` reads LESTO_DRAFTER_BF16_SCALARS_OFF on every call (Codex round 1)
     const bf16 = drafterBf16ScalarsOn();
     if (geglu_consts) |c| {
         if (geglu_consts_bf16 == bf16) return c;
@@ -1528,7 +1710,7 @@ fn logFusedSeamsOnce(seam: []const u8) void {
     const i: usize = if (std.mem.eql(u8, seam, "attention")) 0 else if (std.mem.eql(u8, seam, "MLP")) 1 else 2;
     if (drafter_fused_seams_logged[i]) return;
     drafter_fused_seams_logged[i] = true;
-    log.info("[drafter-fused-seams] engaged: {s} (MLX_SERVE_DRAFTER_FUSED_SEAMS=1)\n", .{seam});
+    log.info("[drafter-fused-seams] engaged: {s} (LESTO_DRAFTER_FUSED_SEAMS=1)\n", .{seam});
 }
 
 // ── The drafter's query position and sliding view ──
@@ -1544,12 +1726,45 @@ fn logFusedSeamsOnce(seam: []const u8) void {
 //   2. The query rotated at `cache.step`, the position of the token being drafted from, one past
 //      the position mlx-vlm uses (`_mtp_draft_position` = kv length - 1, the token whose hidden is
 //      h_prev). Fixed: the target's own RoPE anchor minus one.
-// MLX_SERVE_DRAFTER_CACHE_VIEW_OFF=1 restores both old behaviours.
+// LESTO_DRAFTER_CACHE_VIEW_OFF=1 restores both old behaviours.
 
 var drafter_cache_view_off_cached: ?bool = null;
 var drafter_no_gate_cached: ?EnvValue = null;
 var drafts_early_submit_off_cached: ?bool = null;
 var drafter_round_log_cached: ?bool = null;
+var draft_ahead_logged = false;
+var draft_ahead_cached: ?bool = null;
+var round_time_cached: ?bool = null;
+
+/// Both draft-ahead switches: unset or exact "1" is on; every other value is off.
+pub fn draftAheadOnFrom(raw: ?[*:0]const u8) bool {
+    return switchOn(parseEnv(raw), true);
+}
+
+pub fn draftAheadOn() bool {
+    if (draft_ahead_cached == null) draft_ahead_cached = draftAheadOnFrom(std.c.getenv("LESTO_DRAFT_AHEAD"));
+    return draft_ahead_cached.?;
+}
+
+pub var draft_ahead_short_test_force: ?bool = null;
+
+fn draftAheadShortOn() bool {
+    // Short attention bypasses deviceKeysRoute, but must honor the same
+    // GPU class and routing switches. Probe them once, not every round.
+    const Cache = struct {
+        var enabled: ?bool = null;
+        var supported: ?bool = null;
+    };
+    if (Cache.enabled == null) Cache.enabled = draftAheadOnFrom(std.c.getenv("LESTO_DRAFT_AHEAD_SHORT"));
+    if (!(draft_ahead_short_test_force orelse Cache.enabled.?)) return false;
+    if (Cache.supported == null) Cache.supported = draftAheadStartupReason(3) == null;
+    return Cache.supported.?;
+}
+
+pub fn drafterRoundTime() bool {
+    if (round_time_cached == null) round_time_cached = envIsOne("LESTO_DRAFTER_ROUND_TIME");
+    return round_time_cached.?;
+}
 
 fn envIsOne(name: [*:0]const u8) bool {
     const raw = std.c.getenv(name) orelse return false;
@@ -1590,8 +1805,36 @@ test "drafter-defaults: switchOn" {
     }
 }
 
+test "drafter-defaults: full-vocab head without a Latin keep list" {
+    const saved = drafter_quant4_head_full_vocab_cached;
+    defer drafter_quant4_head_full_vocab_cached = saved;
+
+    const Case = struct { raw: ?[*:0]const u8, expected: Quant4HeadRows };
+    for ([_]Case{
+        .{ .raw = null, .expected = .full_vocab },
+        .{ .raw = "0", .expected = .skip },
+        .{ .raw = "1", .expected = .full_vocab },
+        .{ .raw = "yes", .expected = .skip },
+        .{ .raw = "", .expected = .skip },
+    }) |case| {
+        drafter_quant4_head_full_vocab_cached = parseEnv(case.raw);
+        try std.testing.expectEqual(case.expected, drafterQuant4HeadRows(false, false));
+        try std.testing.expectEqual(Quant4HeadRows.skip, drafterQuant4HeadRows(false, true));
+    }
+}
+
+test "drafter-defaults: full-vocab head never overrides a Latin keep list" {
+    const saved = drafter_quant4_head_full_vocab_cached;
+    defer drafter_quant4_head_full_vocab_cached = saved;
+    for ([_]?[*:0]const u8{ null, "0", "1", "yes", "" }) |raw| {
+        drafter_quant4_head_full_vocab_cached = parseEnv(raw);
+        try std.testing.expectEqual(Quant4HeadRows.latin, drafterQuant4HeadRows(true, false));
+        try std.testing.expectEqual(Quant4HeadRows.latin, drafterQuant4HeadRows(true, true));
+    }
+}
+
 test "drafter-defaults: the drafter readers follow the target" {
-    inline for (.{ "MLX_SERVE_DRAFTER_FUSED_SEAMS", "MLX_SERVE_DRAFTER_LAYERS_4BIT", "MLX_SERVE_DRAFTER_HEAD_4BIT" }) |name| {
+    inline for (.{ "LESTO_DRAFTER_FUSED_SEAMS", "LESTO_DRAFTER_LAYERS_4BIT", "LESTO_DRAFTER_HEAD_4BIT" }) |name| {
         if (std.c.getenv(name) != null) {
             std.debug.print("skipped: {s} set\n", .{name});
             return error.SkipZigTest;
@@ -1711,34 +1954,34 @@ test "drafter-defaults: parseEnv" {
     try std.testing.expectEqual(EnvValue.other, parseEnv(""));
 }
 
-/// True when MLX_SERVE_DRAFTER_CACHE_VIEW_OFF=1 keeps the pre-row-153d drafter path. Logs one `[drafter-cache-view]` line the
+/// True when LESTO_DRAFTER_CACHE_VIEW_OFF=1 keeps the pre-row-153d drafter path. Logs one `[drafter-cache-view]` line the
 /// first time it is read with the fix on.
 pub fn drafterCacheViewOff() bool {
     if (drafter_cache_view_off_cached) |v| return v;
-    const off = envIsOne("MLX_SERVE_DRAFTER_CACHE_VIEW_OFF");
+    const off = envIsOne("LESTO_DRAFTER_CACHE_VIEW_OFF");
     drafter_cache_view_off_cached = off;
-    if (!off) log.info("[drafter-cache-view] Gemma assistant drafter: query at the last cached position, sliding layers read the newest window of the target's view (MLX_SERVE_DRAFTER_CACHE_VIEW_OFF=1 restores the old path)\n", .{});
+    if (!off) log.info("[drafter-cache-view] Gemma assistant drafter: query at the last cached position, sliding layers read the newest window of the target's view (LESTO_DRAFTER_CACHE_VIEW_OFF=1 restores the old path)\n", .{});
     return off;
 }
 
-/// Measurement aid for the acceptance job (not part of the fix): MLX_SERVE_DRAFTER_NO_GATE=1 keeps the
+/// Measurement aid for the acceptance job (not part of the fix): LESTO_DRAFTER_NO_GATE=1 keeps the
 /// drafter's per-draft runtime gate from switching drafting off.
 /// A drafter round submits its draft chain before it builds the verify, so the GPU runs the drafts while
-/// the host builds the verify's graph. MLX_SERVE_DRAFTS_EARLY_SUBMIT_OFF=1 keeps the single submit of the whole round.
+/// the host builds the verify's graph. LESTO_DRAFTS_EARLY_SUBMIT_OFF=1 keeps the single submit of the whole round.
 pub fn draftsEarlySubmitOff() bool {
     if (drafts_early_submit_off_cached) |v| return v;
-    const off = envIsOne("MLX_SERVE_DRAFTS_EARLY_SUBMIT_OFF");
+    const off = envIsOne("LESTO_DRAFTS_EARLY_SUBMIT_OFF");
     drafts_early_submit_off_cached = off;
-    if (!off) log.info("[drafts-early-submit] drafter round: the drafts are submitted before the verify is built (MLX_SERVE_DRAFTS_EARLY_SUBMIT_OFF=1 keeps one submit)\n", .{});
+    if (!off) log.info("[drafts-early-submit] drafter round: the drafts are submitted before the verify is built (LESTO_DRAFTS_EARLY_SUBMIT_OFF=1 keeps one submit)\n", .{});
     return off;
 }
 
 /// Whether the drafter's runtime gate is skipped. Unset, it follows `default_off`: skipped on the MoE target at two or
 /// more drafts a round, where its 5-round warm-up stops drafting on requests that later accept well; at one draft a
-/// round the gate stays. MLX_SERVE_DRAFTER_NO_GATE=1 skips it everywhere, =0 keeps it everywhere.
+/// round the gate stays. LESTO_DRAFTER_NO_GATE=1 skips it everywhere, =0 keeps it everywhere.
 pub fn drafterNoGate(default_off: bool) bool {
     const env = drafter_no_gate_cached orelse blk: {
-        const e = envValue("MLX_SERVE_DRAFTER_NO_GATE");
+        const e = envValue("LESTO_DRAFTER_NO_GATE");
         drafter_no_gate_cached = e;
         break :blk e;
     };
@@ -1762,13 +2005,13 @@ test "drafter-defaults: the runtime gate defaults off on the MoE target at two o
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, @embedFile("generate.zig"), "if (drafter_mod.drafterNoGate(drafter_mod.drafterGateDefaultOff(self.xfm.config" ++ ".isMoe(), drafts_per_round))) return;"));
 }
 
-/// Measurement aid: MLX_SERVE_DRAFTER_ROUND_LOG=1 logs one `[drafter-round]` line per drafter round.
+/// Measurement aid: LESTO_DRAFTER_ROUND_LOG=1 logs one `[drafter-round]` line per drafter round.
 var drafter_round_trace_cached: ?bool = null;
 var drafter_rollback_off_cached: ?bool = null;
 
 /// A drafter round skips its cache snapshot when the rollback can serve the round (`KVCache.truncateServesAfterWrite` at
 /// the anchor), so no second reference to the K/V buffers exists during the verify's write. On by default for a drafter
-/// on the MoE target (MLX_SERVE_DRAFTER_NO_SNAPSHOT=0, or any value other than 1, turns it off; 1 turns it on for any
+/// on the MoE target (LESTO_DRAFTER_NO_SNAPSHOT=0, or any value other than 1, turns it off; 1 turns it on for any
 /// target). A round the rollback cannot serve takes a snapshot, so the switch never fails a request. Logs one
 /// `[drafter-no-snapshot]` line the first time it returns true.
 var drafter_no_snapshot_cached: ?EnvValue = null;
@@ -1778,7 +2021,7 @@ var drafter_no_snapshot_logged: bool = false;
 pub fn drafterNoSnapshotOn(drafter_round_on_moe: bool) bool {
     if (drafter_no_snapshot_test_force) |v| return v;
     const env = drafter_no_snapshot_cached orelse blk: {
-        const e = envValue("MLX_SERVE_DRAFTER_NO_SNAPSHOT");
+        const e = envValue("LESTO_DRAFTER_NO_SNAPSHOT");
         drafter_no_snapshot_cached = e;
         break :blk e;
     };
@@ -1794,48 +2037,48 @@ pub fn drafterNoSnapshotOn(drafter_round_on_moe: bool) bool {
 pub var drafter_rollback_off_test_force: ?bool = null;
 
 /// A partial accept keeps the verify's own K/V (an offset rollback) and takes the next round's
-/// hidden from the verify's capture at the accepted row, so no restore and no re-forward run. MLX_SERVE_DRAFTER_ROLLBACK_OFF=1 keeps
+/// hidden from the verify's capture at the accepted row, so no restore and no re-forward run. LESTO_DRAFTER_ROLLBACK_OFF=1 keeps
 /// the restore and the re-forward. Logs one `[drafter-rollback]` line the first time it is read with the change on.
 pub fn drafterRollbackOff() bool {
     if (drafter_rollback_off_test_force) |v| return v;
     if (drafter_rollback_off_cached) |v| return v;
-    const off = envIsOne("MLX_SERVE_DRAFTER_ROLLBACK_OFF");
+    const off = envIsOne("LESTO_DRAFTER_ROLLBACK_OFF");
     drafter_rollback_off_cached = off;
-    if (!off) log.info("[drafter-rollback] a partial accept rolls the cache back to the kept rows and reuses the verify's hidden (MLX_SERVE_DRAFTER_ROLLBACK_OFF=1 restores and re-runs the target)\n", .{});
+    if (!off) log.info("[drafter-rollback] a partial accept rolls the cache back to the kept rows and reuses the verify's hidden (LESTO_DRAFTER_ROLLBACK_OFF=1 restores and re-runs the target)\n", .{});
     return off;
 }
 
-/// Measurement aid (a probe): MLX_SERVE_DRAFTER_ROUND_TRACE=1 times each drafter round on the host, the drafts and
+/// Measurement aid (a probe): LESTO_DRAFTER_ROUND_TRACE=1 times each drafter round on the host, the drafts and
 /// verify to their sync, the partial-accept re-forward forced to its own sync, and whether the round follows a `restore`;
 /// one `[drafter-round-time]` line a round. The forced sync changes the overlap a plain round has, so it is never on in a timed pair.
 pub fn drafterRoundTraceOn() bool {
     if (drafter_round_trace_cached) |v| return v;
-    const on = envIsOne("MLX_SERVE_DRAFTER_ROUND_TRACE");
+    const on = envIsOne("LESTO_DRAFTER_ROUND_TRACE");
     drafter_round_trace_cached = on;
     if (on) log.info("[drafter-round-time] drafter round times on (probe; forces a sync after the partial-accept re-forward)\n", .{});
     return on;
 }
 
 var drafter_ids_log_cached: ?bool = null;
-/// Measurement aid: MLX_SERVE_DRAFTER_IDS_LOG=1 logs each round's proposed draft token ids, so two runs' drafts
+/// Measurement aid: LESTO_DRAFTER_IDS_LOG=1 logs each round's proposed draft token ids, so two runs' drafts
 /// can be compared id for id. The ids are generated text: the log stays where the server runs.
 pub fn drafterIdsLog() bool {
     if (drafter_ids_log_cached) |v| return v;
-    const on = envIsOne("MLX_SERVE_DRAFTER_IDS_LOG");
+    const on = envIsOne("LESTO_DRAFTER_IDS_LOG");
     drafter_ids_log_cached = on;
     return on;
 }
 
 pub fn drafterRoundLog() bool {
     if (drafter_round_log_cached) |v| return v;
-    const on = envIsOne("MLX_SERVE_DRAFTER_ROUND_LOG");
+    const on = envIsOne("LESTO_DRAFTER_ROUND_LOG");
     drafter_round_log_cached = on;
     return on;
 }
 
 var drafter_loop_guard_per_token_cached: ?EnvValue = null;
 var drafter_loop_guard_per_token_logged: bool = false;
-/// MLX_SERVE_DRAFTER_LOOP_GUARD_PER_TOKEN: a drafter round runs the repetition-loop guard on each kept token
+/// LESTO_DRAFTER_LOOP_GUARD_PER_TOKEN: a drafter round runs the repetition-loop guard on each kept token
 /// and ends at the first length the guard convicts (`generate.roundStopCut`), so a drafting request stops
 /// a loop at the token one-row decode stops it at. The same scan covers the tick's thinking budget and forced
 /// tool call and `checkStop`'s three-pad stop. On by default for a drafter on the MoE target since lab row c19rel
@@ -1843,7 +2086,7 @@ var drafter_loop_guard_per_token_logged: bool = false;
 /// keep the once-a-round cadence.
 pub fn drafterLoopGuardPerToken(target_is_moe: bool) bool {
     const env = drafter_loop_guard_per_token_cached orelse blk: {
-        const e = envValue("MLX_SERVE_DRAFTER_LOOP_GUARD_PER_TOKEN");
+        const e = envValue("LESTO_DRAFTER_LOOP_GUARD_PER_TOKEN");
         drafter_loop_guard_per_token_cached = e;
         break :blk e;
     };
@@ -1871,7 +2114,7 @@ pub fn drafterCacheViewSlidingRows(kv_len: c_int, window: c_int) c_int {
 }
 
 /// The last `rows` entries of a `[B, H, T, D]` array along axis 2. Caller frees.
-fn sliceTailRows(s: mlx.mlx_stream, arr: mlx.mlx_array, rows: c_int) !mlx.mlx_array {
+pub fn sliceTailRows(s: mlx.mlx_stream, arr: mlx.mlx_array, rows: c_int) !mlx.mlx_array {
     const shape = mlx.getShape(arr);
     if (shape.len != 4 or rows > shape[2]) return error.DrafterKvShape;
     const start = [_]c_int{ 0, 0, shape[2] - rows, 0 };
@@ -2005,7 +2248,7 @@ fn layerForward(
     h: mlx.mlx_array,
     target: *Transformer,
     cache: *const KVCache,
-    rope_offset: c_int,
+    view: anytype,
     /// `rms_norm(h, layer.input_norm)` already made by the previous layer's seam (borrowed), or null-ctx
     pre_normed: mlx.mlx_array,
     /// the norm the MLP seam applies to this layer's output for the next stage (borrowed), or null-ctx
@@ -2043,14 +2286,18 @@ fn layerForward(
     try mlx.check(mlx.mlx_transpose_axes(&q_t, q_normed, &perm, 4, s));
 
     // RoPE
+    // Specialize the ordinary step on c_int, with no dynamic offset or mask work.
+    const ahead = @TypeOf(view) == AheadView;
+    const rope = if (ahead) mlx.mlx_fast_rope_dynamic else mlx.mlx_fast_rope;
+    const rope_offset = if (ahead) view.rope else view;
     var q_rope = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q_rope);
     if (layer.layer_type == .full_attention and self.rope_freqs_full != null) {
         // Proportional RoPE: freqs is the precomputed table; base is unused.
-        try mlx.check(mlx.mlx_fast_rope(&q_rope, q_t, head_dim, false, .{}, 1.0, rope_offset, self.rope_freqs_full.?, s));
+        try mlx.check(rope(&q_rope, q_t, head_dim, false, .{}, 1.0, rope_offset, self.rope_freqs_full.?, s));
     } else {
         const theta = if (layer.layer_type == .full_attention) self.config.rope_full.theta else self.config.rope_sliding.theta;
-        try mlx.check(mlx.mlx_fast_rope(&q_rope, q_t, head_dim, false, mlx.mlx_optional_float.some(theta), 1.0, rope_offset, .{ .ctx = null }, s));
+        try mlx.check(rope(&q_rope, q_t, head_dim, false, mlx.mlx_optional_float.some(theta), 1.0, rope_offset, .{ .ctx = null }, s));
     }
 
     // ── Read shared K/V from target ──
@@ -2088,7 +2335,16 @@ fn layerForward(
     defer if (tail_v.ctx != null) {
         _ = mlx.mlx_array_free(tail_v);
     };
-    if (!drafterCacheViewOff()) {
+    if (ahead) {
+        const rows: c_int = @intCast(self.config.sliding_window + 2);
+        if (view.short) {
+            if (kv_len != view.n_lo + 2 or mlx.mlx_array_dtype(q_rope) != .bfloat16 or mlx.mlx_array_strides(q_rope)[3] != 1)
+                return error.DraftAheadRoute;
+        } else if (layer.layer_type == .sliding_attention and kv_len != rows) {
+            tail_k = try sliceTailRows(s, full_k, rows);
+            tail_v = try sliceTailRows(s, full_v, rows);
+        }
+    } else if (!drafterCacheViewOff()) {
         if (layer.layer_type == .sliding_attention) {
             const keep_rows = drafterCacheViewSlidingRows(kv_len, @intCast(self.config.sliding_window));
             if (keep_rows < kv_len) {
@@ -2097,8 +2353,15 @@ fn layerForward(
             }
         }
     } else {
+        // A decode/verify tail is already the identical view in both layouts.
+        // After a rewind the view spans storage, so translate the legacy mask
+        // by the missing prefix only in that case. RoPE stays absolute.
+        const view_start: c_int = if (tgt_entry.base != 0 and kv_len == cache.residentLen(kv_layer_idx))
+            @intCast(tgt_entry.base)
+        else
+            0;
         mask_owned = if (layer.layer_type == .sliding_attention)
-            try buildSwaMask(rope_offset, kv_len, @intCast(self.config.sliding_window), s)
+            try buildSwaMask(rope_offset - view_start, kv_len, @intCast(self.config.sliding_window), s)
         else
             try buildFullMask(rope_offset, kv_len, s);
     }
@@ -2109,12 +2372,28 @@ fn layerForward(
     const scale: f32 = 1.0; // Gemma 4 uses scale=1.0 (q_norm absorbs it)
     var attn_out = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(attn_out);
-    if (mask_owned) |mask| {
+    if (ahead) {
+        if (view.short or layer.layer_type == .sliding_attention) {
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, att_k, att_v, scale, "array", view.mask, .{ .ctx = null }, false, s));
+        } else {
+            // A decline cannot fall back to maskless attention on the longer view.
+            const out = (try decode_attn_onerow.sdpaDeviceKeys(s, q_rope, att_k, att_v, scale, &transformer_mod.gpuArchitecture, view.n_lo, view.a)) orelse return error.DraftAheadRoute;
+            _ = mlx.mlx_array_free(attn_out);
+            attn_out = out;
+        }
+    } else if (mask_owned) |mask| {
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, att_k, att_v, scale, "array", mask, .{ .ctx = null }, false, s));
+    } else if (try decode_attn_onerow.sdpa(s, q_rope, att_k, att_v, scale, &transformer_mod.gpuArchitecture)) |out| {
+        _ = mlx.mlx_array_free(attn_out);
+        attn_out = out;
     } else {
         const none_mask = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(none_mask);
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, att_k, att_v, scale, "", none_mask, .{ .ctx = null }, false, s));
+    }
+
+    if (builtin.is_test) {
+        if (self.ring_probe) |probe| try probe.observe(layer.layer_type, q_rope, att_k, att_v, attn_out, view, s);
     }
 
     // [B, H, S, D] → [B, S, H*D]
@@ -2343,7 +2622,7 @@ fn maskedLmHead(
 ///   `cache` — KV cache to cross-attend into. Phase 2 makes this per-slot;
 ///       legacy single-slot callers pass `&target.cache`.
 ///   `rope_offset`: Q rotation position, the last cached token's;
-///       `cache.step` under MLX_SERVE_DRAFTER_CACHE_VIEW_OFF=1). Every draft in a round
+///       `cache.step` under LESTO_DRAFTER_CACHE_VIEW_OFF=1). Every draft in a round
 ///       uses the SAME offset (per upstream `set_shared_kv`).
 ///
 /// Output: `DrafterStepOut` — caller frees both arrays.
@@ -2359,7 +2638,7 @@ pub fn step(
     const id_shape = [_]c_int{1};
     const id_arr = mlx.mlx_array_new_data(&id_i32, &id_shape, 1, .int32);
     defer _ = mlx.mlx_array_free(id_arr);
-    return stepArr(self, target, cache, id_arr, target_hidden, rope_offset);
+    return stepArr(self, target, cache, id_arr, target_hidden, rope_offset, .logits);
 }
 
 /// Like `step` but accepts `prev_token_arr` as a caller-owned 1-element int32
@@ -2376,6 +2655,102 @@ pub fn stepArr(
     prev_token_arr: mlx.mlx_array,
     target_hidden: mlx.mlx_array,
     rope_offset: c_int,
+    draw: Draw,
+) !DrafterStepOut {
+    return stepArrImpl(self, target, cache, prev_token_arr, target_hidden, rope_offset, draw);
+}
+
+/// Check the views left by verify, including any buffer growth. Short views
+/// must start at zero; a long sliding ring must expose the newest window + 2
+/// rows without counting the separate sink. Global keys always start at zero.
+pub fn canDraftAhead(self: *const DrafterModel, target: *const Transformer, cache: *const KVCache, anchor: usize) bool {
+    if (anchor == 0 or anchor > std.math.maxInt(c_int) - 3 or self.config.sliding_window != 1024) return false;
+    const short = anchor + 3 <= drafter_ahead.short_max_rows;
+    // At anchors 1021 and 1022 the verify is too long for the short mask
+    // but the smallest possible kept prefix is still below 1024 keys. The
+    // device-count kernel's plan declines 1023: its block count changes past 1024 keys.
+    if (!short and anchor < 1023) return false;
+    if (drafterCacheViewOff() or !mlx.mlx_stream_equal(self.s, target.s)) return false;
+    if (short and (!draftAheadShortOn() or !mlx.streamIsGpu(self.s) or cache.config.scheme != .off)) return false;
+    const n_lo: c_int = @intCast(anchor + 1);
+    var global = false;
+    for (self.layers) |*layer| {
+        const idx = self.target_kv_layer_for_type[@backingInt(layer.layer_type)] orelse return false;
+        if (idx >= cache.entries.len) return false;
+        const entry = &cache.entries[idx];
+        if (!entry.initialized or entry.offset != anchor + 3) return false;
+        if (short) {
+            const full = layer.layer_type == .full_attention;
+            const heads: c_int = if (full) 2 else 8;
+            const dim: c_int = if (full) 512 else 256;
+            if (entry.base != 0 or layer.n_heads != 16 or layer.head_dim != dim) return false;
+            for ([_]mlx.mlx_array{ entry.key_view, entry.value_view }) |arr| {
+                if (arr.ctx == null or mlx.mlx_array_dtype(arr) != .bfloat16) return false;
+                if (!std.mem.eql(c_int, mlx.getShape(arr), &.{ 1, heads, n_lo + 2, dim })) return false;
+                if (mlx.mlx_array_strides(arr)[3] != 1) return false;
+            }
+            if (full) global = true;
+        } else if (layer.layer_type == .full_attention) {
+            if (entry.base != 0) return false;
+            _ = decode_attn_onerow.deviceKeysRoute(self.s, entry.key_view, entry.value_view, &transformer_mod.gpuArchitecture, n_lo, @intCast(layer.n_heads), @intCast(layer.head_dim)) orelse return false;
+            global = true;
+        } else {
+            if (layer.n_heads != 16 or layer.head_dim != 256) return false;
+            for ([_]mlx.mlx_array{ entry.key_view, entry.value_view }) |arr| {
+                if (arr.ctx == null or mlx.mlx_array_dtype(arr) != .bfloat16) return false;
+                const sh = mlx.getShape(arr);
+                if (sh.len != 4 or sh[0] != 1 or sh[1] != 8 or sh[2] < 1026 or sh[3] != 256) return false;
+                if (mlx.mlx_array_strides(arr)[3] != 1) return false;
+            }
+            if (mlx.getShape(entry.key_view)[2] != mlx.getShape(entry.value_view)[2]) return false;
+        }
+    }
+    return global;
+}
+
+const AheadView = struct {
+    n_lo: c_int,
+    a: mlx.mlx_array,
+    rope: mlx.mlx_array,
+    mask: mlx.mlx_array,
+    short: bool,
+};
+
+/// Borrow the round's short mask for every layer, or make the long
+/// sliding mask for this step. Both steps use the same count and position.
+pub fn stepArrAhead(
+    self: *DrafterModel,
+    target: *Transformer,
+    cache: *const KVCache,
+    prev_token_arr: mlx.mlx_array,
+    target_hidden: mlx.mlx_array,
+    n_lo: c_int,
+    a: mlx.mlx_array,
+    rope: mlx.mlx_array,
+    short_mask: ?mlx.mlx_array,
+    draw: Draw,
+) !DrafterStepOut {
+    const mask = short_mask orelse try drafter_ahead.slidingKeepMask(self.s, a, @intCast(self.config.sliding_window));
+    defer if (short_mask == null) {
+        _ = mlx.mlx_array_free(mask);
+    };
+    return stepArrImpl(self, target, cache, prev_token_arr, target_hidden, AheadView{
+        .n_lo = n_lo,
+        .a = a,
+        .rope = rope,
+        .mask = mask,
+        .short = short_mask != null,
+    }, draw);
+}
+
+fn stepArrImpl(
+    self: *DrafterModel,
+    target: *Transformer,
+    cache: *const KVCache,
+    prev_token_arr: mlx.mlx_array,
+    target_hidden: mlx.mlx_array,
+    view: anytype,
+    draw: Draw,
 ) !DrafterStepOut {
     const s = self.s;
 
@@ -2411,7 +2786,7 @@ pub fn stepArr(
     };
     for (self.layers, 0..) |*lw, li| {
         const next_w: mlx.mlx_array = if (!fused) .{ .ctx = null } else if (li + 1 < self.layers.len) self.layers[li + 1].input_norm else self.norm_w;
-        const out = try layerForward(self, lw, h, target, cache, rope_offset, pre, next_w);
+        const out = try layerForward(self, lw, h, target, cache, view, pre, next_w);
         _ = mlx.mlx_array_free(h);
         h = out.h;
         if (pre.ctx != null) _ = mlx.mlx_array_free(pre);
@@ -2429,9 +2804,19 @@ pub fn stepArr(
     errdefer _ = mlx.mlx_array_free(h_post);
 
     // ── LM head ──
+    if (draw == .greedy and self.head_low_rank != null and mlx.mlx_array_dtype(h_normed) == .bfloat16) {
+        const hq = self.head_q4.?;
+        const token = try low_rank_head.pick(&self.head_low_rank.?, h_normed, .{ .w = hq.w, .sc = hq.sc, .bi = hq.bi }, self.head_idx, draw.greedy, s);
+        if (!low_rank_head_logged) {
+            low_rank_head_logged = true;
+            log.info("[drafter-low-rank-head] engaged: a greedy draft took its token from the low-rank pick (LESTO_DRAFTER_LOW_RANK_HEAD)\n", .{});
+        }
+        _ = mlx.mlx_array_free(h_normed);
+        return .{ .token = token, .h_prev_next = h_post };
+    }
     const logits = if (self.head_q4) |hq| blk: {
-        // The Latin-cut 4-bit head, scattered back to the full vocab.
         const yk = try linFn(h_normed, .{}, hq, s);
+        if (self.head_idx.ctx == null) break :blk yk;
         defer _ = mlx.mlx_array_free(yk);
         break :blk try drafterQuant4ScatterHead(yk, self.head_idx, self.config.vocab_size, s);
     } else if (self.masked != null)
@@ -3072,7 +3457,7 @@ test "drafter-bf16-scalars: a float32 scalar array promotes a bf16 activation, t
     try mlx.check(mlx.mlx_multiply(&promoted, g, f, s));
     try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(promoted));
 
-    // The fix (default, MLX_SERVE_DRAFTER_BF16_SCALARS_OFF unset in tests): the step scalar is bf16 and GeGLU stays bf16.
+    // The fix (default, LESTO_DRAFTER_BF16_SCALARS_OFF unset in tests): the step scalar is bf16 and GeGLU stays bf16.
     if (!drafterBf16ScalarsOn()) return error.SkipZigTest;
     const sc = try stepScalar(0.5, s);
     defer _ = mlx.mlx_array_free(sc);

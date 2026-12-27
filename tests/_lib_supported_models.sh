@@ -3,7 +3,7 @@
 # root, filtering out any whose `config.json` declares a `model_type` we don't
 # support. Keeps the multi-model test family from picking up partially-
 # downloaded or wrong-arch checkpoints (e.g. a directory of a removed architecture that
-# would crash mlx-serve on tokenizer load).
+# would crash lesto on tokenizer load).
 #
 # Must stay in sync with `supported_model_types` in src/model_discovery.zig
 # and the `model_type` branches in src/model.zig:parseConfigFromJson.
@@ -60,7 +60,7 @@ for name in candidates(root):
         continue
     # If quantized, only affine is supported. Skips nvfp4 / other non-MLX
     # quants - they share the gemma model_type but use a weight layout
-    # mlx-serve's safetensors loader can't decode.
+    # lesto's safetensors loader can't decode.
     if qmode is not None and qmode != "affine":
         continue
     out.append(name)

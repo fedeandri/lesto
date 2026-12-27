@@ -1,8 +1,8 @@
 #!/bin/bash
-# pi ↔ mlx-serve integration test driver.
+# pi ↔ lesto integration test driver.
 #
 # Tests every model × streaming × thinking combo by pointing the `pi`
-# (https://github.com/badlogic/pi-mono) coding agent at a running mlx-serve
+# (https://github.com/badlogic/pi-mono) coding agent at a running lesto
 # instance and having it build + test a tiny express todo app.
 #
 # Requires: pi (npm -g @mariozechner/pi-coding-agent), node, python3.
@@ -26,7 +26,7 @@ set -u
 REPO="${REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
 RESULTS="$REPO/tests/pi-results"
 SUMMARY="$REPO/tests/pi_integration_run.summary.tsv"
-MLX_BIN="${MLX_BIN:-$REPO/app/MLX-Serve.app/Contents/MacOS/mlx-serve}"
+MLX_BIN="${MLX_BIN:-$REPO/app/Lesto.app/Contents/MacOS/lesto}"
 PI_MODELS_JSON="$HOME/.pi/agent/models.json"
 # The user's own pi models file is copied aside before this script writes its own, and put back on every exit path
 # (the trap below). A file that did not exist before is removed again; one that did is never deleted or left changed.
@@ -78,20 +78,20 @@ RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; NC='\033[0m'
 
 # -----------------------------------------------------------------------------
 # Model catalog. Each row: model_id | path | served_name | reasoning_supported
-#   served_name is what mlx-serve reports in /v1/models (used by pi as id).
+#   served_name is what lesto reports in /v1/models (used by pi as id).
 # -----------------------------------------------------------------------------
 MODELS=(
-    "e4b|$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit|gemma4|no"
-    "a4b|$HOME/.mlx-serve/models/mlx-community/gemma-4-26b-a4b-it-4bit|gemma4|no"
+    "e4b|$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit|gemma4|no"
+    "a4b|$HOME/.lesto/models/mlx-community/gemma-4-26b-a4b-it-4bit|gemma4|no"
 )
 
-kill_mlx_serve() {
+kill_lesto() {
     # Match by --port, not by binary path — MLX_BIN may point at the app
     # bundle OR a dev build; a path-based pattern silently leaves the other
     # one running and the next case reuses the wrong model.
-    pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+    pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
     for _ in $(seq 1 10); do
-        if ! pgrep -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" >/dev/null; then
+        if ! pgrep -f "^([^ ]*/)?lesto .*--port $PORT( |$)" >/dev/null; then
             return 0
         fi
         sleep 0.5
@@ -99,10 +99,10 @@ kill_mlx_serve() {
     return 1
 }
 
-start_mlx_serve() {
+start_lesto() {
     local path="$1"
     local logfile="$2"
-    kill_mlx_serve
+    kill_lesto
     "$MLX_BIN" --model "$path" --serve --port "$PORT" \
         --log-level info --ctx-size 32768 > "$logfile" 2>&1 &
     local pid=$!
@@ -378,14 +378,14 @@ run_one_case() {
     local pid load_start load_end
     load_start=$(date +%s)
     if [ -z "${SKIP_SERVER_START:-}" ]; then
-        pid=$(start_mlx_serve "$path" "$server_log" 2> >(tee -a "$agent_log"))
+        pid=$(start_lesto "$path" "$server_log" 2> >(tee -a "$agent_log"))
         if [ -z "$pid" ]; then
             echo "FAIL: server failed" | tee -a "$agent_log"
             printf "%s\t%s\t%s\t%s\t%s\n" "$(date +%Y-%m-%dT%H:%M:%S)" "$label" "server-start-fail" "0" "" >> "$SUMMARY"
             return 1
         fi
         load_end=$(date +%s)
-        echo "mlx-serve PID=$pid (loaded in $((load_end-load_start))s)" | tee -a "$agent_log"
+        echo "lesto PID=$pid (loaded in $((load_end-load_start))s)" | tee -a "$agent_log"
     else
         pid="external"
         load_end=$load_start
@@ -449,7 +449,7 @@ run_one_case() {
     printf "%s\t%s\t%s\t%s\t%s\n" "$(date +%Y-%m-%dT%H:%M:%S)" "$label" "$score/$max_score" "$total_elapsed" "$notes" >> "$SUMMARY"
 
     if [ -z "${SKIP_SERVER_START:-}" ]; then
-        kill_mlx_serve
+        kill_lesto
     fi
     # A case fails when it scored below the maximum or the format audit raised a hard-fail marker.
     case "$notes" in
@@ -472,11 +472,11 @@ declare -a CASES
 
 # Case format: label|path|served_name|thinking_flag|thinking_format|reasoning  (6 fields, 5 pipes)
 # Gemma 4 E4B — streaming, no thinking
-CASES+=("e4b-stream|$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit|gemma4|||false")
+CASES+=("e4b-stream|$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit|gemma4|||false")
 
 if [ "$MATRIX" = "all" ]; then
     # Gemma 4 26B-A4B — streaming, no thinking
-    CASES+=("a4b-stream|$HOME/.mlx-serve/models/mlx-community/gemma-4-26b-a4b-it-4bit|gemma4|||false")
+    CASES+=("a4b-stream|$HOME/.lesto/models/mlx-community/gemma-4-26b-a4b-it-4bit|gemma4|||false")
 
 fi
 
@@ -484,10 +484,10 @@ fi
 # gemma4 MoE).
 if [ "$SCENARIO" = "html" ]; then
     CASES=()
-    CASES+=("html-e4b|$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit|gemma4|||false")
+    CASES+=("html-e4b|$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit|gemma4|||false")
     if [ "$MATRIX" = "html" ]; then
-        CASES+=("html-12b|$HOME/.mlx-serve/models/mlx-community/gemma-4-12b-it-4bit|gemma4|||false")
-        CASES+=("html-a4b|$HOME/.mlx-serve/models/mlx-community/gemma-4-26b-a4b-it-4bit|gemma4|||false")
+        CASES+=("html-12b|$HOME/.lesto/models/mlx-community/gemma-4-12b-it-4bit|gemma4|||false")
+        CASES+=("html-a4b|$HOME/.lesto/models/mlx-community/gemma-4-26b-a4b-it-4bit|gemma4|||false")
         CASES+=("html-e4b-gguf|$HOME/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf|gguf|||false")
     fi
 fi
@@ -522,7 +522,7 @@ for case in "${CASES[@]}"; do
 done
 
 # an external server (SKIP_SERVER_START) is not ours to stop
-[ -n "${SKIP_SERVER_START:-}" ] || kill_mlx_serve
+[ -n "${SKIP_SERVER_START:-}" ] || kill_lesto
 restore_pi_models || FAILED_CASES=$((FAILED_CASES + 1))
 echo -e "${GREEN}Done. Summary: $SUMMARY${NC}"
 cat "$SUMMARY"

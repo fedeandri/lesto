@@ -11,7 +11,7 @@
 
 set -e
 
-ROOT="${1:-$HOME/.mlx-serve/models}"
+ROOT="${1:-$HOME/.lesto/models}"
 PORT="${2:-8099}"
 BASE="http://127.0.0.1:$PORT"
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; NC='\033[0m'
@@ -30,12 +30,12 @@ fi
 M1="${MODELS[0]}"; M2="${MODELS[1]}"; M3="${MODELS[2]}"
 echo "  using $M1 (active), $M2 (lru-victim), $M3 (incoming)"
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 LOGFILE=$(mktemp); STREAM1=$(mktemp); RESP3=$(mktemp)
 "$BINARY" --model-dir "$ROOT" --model "$ROOT/$M1" --serve --port "$PORT" \
-    --max-resident-models 2 --max-concurrent 4 ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
+    --max-resident-models 2 --max-concurrent 4 ${LESTO_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
 SERVER_PID=$!
 cleanup() {
     kill $SERVER_PID 2>/dev/null || true

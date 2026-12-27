@@ -47,6 +47,15 @@ ResidencySets::ResidencySets(MTL::Device* d) {
 
 ResidencySets::~ResidencySets() = default;
 
+size_t ResidencySets::request_residency() {
+  auto pool = new_scoped_memory_pool();
+  std::lock_guard<std::mutex> lk(mtx_);
+  for (auto& s : sets_) {
+    s.set->requestResidency();
+  }
+  return total_wired_;
+}
+
 bool ResidencySets::add_set_locked(NS::Error** error_out) {
   NS::SharedPtr<MTL::ResidencySet> set;
   if (__builtin_available(macOS 15, iOS 18, *)) {

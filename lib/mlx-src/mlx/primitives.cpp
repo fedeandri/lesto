@@ -3624,7 +3624,8 @@ bool QuantizedMatmul::is_equivalent(const Primitive& other) const {
   return group_size_ == qm_other.group_size_ && bits_ == qm_other.bits_ &&
       mode_ == qm_other.mode_ && transpose_ == qm_other.transpose_ &&
       row_exact_ == qm_other.row_exact_ && wide_rows_ == qm_other.wide_rows_ &&
-      served_rows_ == qm_other.served_rows_;
+      served_rows_ == qm_other.served_rows_ &&
+      split_k_pin_ == qm_other.split_k_pin_;
 }
 
 std::vector<Shape> QuantizedMatmul::output_shapes(

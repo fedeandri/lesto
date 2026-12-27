@@ -120,7 +120,7 @@ class Setup(unittest.TestCase):
 
 class CellTests(unittest.TestCase):
     CONFIG = {
-        "engines": {"lesto-ref": {"command": "x", "env": {"MLX_SERVE_LATIN_HEAD_OFF": "1"}}, "lesto-drafter": {"command": "x", "env": {}},
+        "engines": {"lesto-ref": {"command": "x", "env": {"LESTO_LATIN_HEAD_OFF": "1"}}, "lesto-drafter": {"command": "x", "env": {}},
                     "lesto-plain": {"command": "x"}, "lesto-pld": {"command": "x"}, "optin-a": {"command": "x", "env": {"A": "1"}},
                     "mlx-lm": {"command": "x"}},
         "modes": {
@@ -149,7 +149,7 @@ class CellTests(unittest.TestCase):
 
     def test_a_cell_carries_its_engine_checkpoint_and_switches(self):
         cells = bench.general_cells(self.CONFIG, "general-optin", "lesto", optin="short")
-        self.assertEqual(cells[0], {"name": "L0ref", "engine": "lesto-ref", "checkpoint": "lesto", "env": {"MLX_SERVE_LATIN_HEAD_OFF": "1"}})
+        self.assertEqual(cells[0], {"name": "L0ref", "engine": "lesto-ref", "checkpoint": "lesto", "env": {"LESTO_LATIN_HEAD_OFF": "1"}})
         self.assertEqual(cells[1]["env"], {"A": "1"})
         self.assertEqual(bench.general_cells(self.CONFIG, "general-field", "standard", engine="mlx-lm")[1]["env"], {})
 
@@ -410,10 +410,37 @@ class DecodeTests(unittest.TestCase):
     def test_decode_speed_formula(self):
         self.assertEqual(bench.decode_speed(turn()), 38.0)
         self.assertIsNone(bench.decode_speed(turn(completion_tokens=19, events=19)))
+        self.assertIsNone(bench.decode_speed(turn(completion_tokens=0, events=0)))  # an empty reply: no speed, no division by zero
         self.assertIsNone(bench.decode_speed(turn(events=5)))  # 5 events for 40 tokens: under 0.25 per token
         self.assertEqual(bench.decode_speed(turn(events=10)), 38.0)  # exactly 0.25 counts
         self.assertIsNone(bench.decode_speed(turn(last_event_t=1.0)))  # no time between the first and last event
         self.assertIsNone(bench.decode_speed(turn(first_event_tokens=None)))
+
+    def test_decode_speed_chunked_stream_with_five_events_after_the_first(self):
+        # LiteRT-LM MTP: 207 tokens in 48 events (0.23 per token) gets a speed; so does the floor of 6 events (5 after the first)
+        self.assertEqual(bench.decode_speed(turn(completion_tokens=207, events=48, last_event_t=3.0)), 102.5)
+        self.assertEqual(bench.decode_speed(turn(completion_tokens=40, events=6)), 38.0)
+        self.assertIsNone(bench.decode_speed(turn(completion_tokens=40, events=5)))  # 4 after the first, under 0.25: none
+
+    def test_decode_speed_short_few_event_turn_keeps_its_status(self):
+        self.assertIsNone(bench.decode_speed(turn(completion_tokens=20, events=3)))  # 0.15 per token, 2 after the first
+        self.assertIsNone(bench.decode_speed(turn(completion_tokens=19, events=19)))  # under 20 tokens, whatever the events
+        self.assertIsNone(bench.decode_speed(turn(completion_tokens=19, events=10)))  # 9 after the first: still under 20 tokens
+        self.assertEqual(bench.decode_speed(turn(completion_tokens=20, events=5)), 18.0)  # the ratio alone admits it (4 after)
+
+    def test_decode_speed_every_turn_the_ratio_admits_is_unchanged(self):
+        def old(rec):
+            tokens, first = rec["completion_tokens"], rec.get("first_event_tokens")
+            if tokens < 20 or rec["events"] / tokens < 0.25 or first is None:
+                return None
+            span = rec["last_event_t"] - rec["first_event_t"]
+            return (tokens - first) / span if span > 0 else None
+        for tokens in sorted(set(range(1, 300, 7)) | set(range(16, 25))):
+            for events in sorted(set(range(1, tokens + 1, 3)) | set(range(1, min(tokens, 12) + 1))):
+                for first in (None, 1, 3):
+                    rec = turn(completion_tokens=tokens, events=events, first_event_tokens=first)
+                    if old(rec) is not None or events - 1 < 5:
+                        self.assertEqual(bench.decode_speed(rec), old(rec), (tokens, events, first))
 
     def test_cell_dropped_on_missing_speeds(self):
         def cell(missing):
@@ -436,12 +463,12 @@ class DecodeTests(unittest.TestCase):
 
 class GuardTests(Setup):
     def test_closed_env_function(self):
-        parent = {"PATH": "/bin", "HOME": "/h", "TMPDIR": "/t", "USER": "u", "LANG": "x", "MLX_SERVE_HEAD_SHORTLIST": "1", "LC_ALL": "en_US"}
+        parent = {"PATH": "/bin", "HOME": "/h", "TMPDIR": "/t", "USER": "u", "LANG": "x", "LESTO_HEAD_SHORTLIST": "1", "LC_ALL": "en_US"}
         with mock.patch.dict(os.environ, parent, clear=True):
-            env = bench.closed_env({"MLX_SERVE_LATIN_HEAD_OFF": "1"})
-        self.assertEqual(env, {"PATH": "/bin", "HOME": "/h", "TMPDIR": "/t", "USER": "u", "LC_ALL": "C", "MLX_SERVE_KERNEL_TABLE": "off", "MLX_SERVE_LATIN_HEAD_OFF": "1"})
+            env = bench.closed_env({"LESTO_LATIN_HEAD_OFF": "1"})
+        self.assertEqual(env, {"PATH": "/bin", "HOME": "/h", "TMPDIR": "/t", "USER": "u", "LC_ALL": "C", "LESTO_KERNEL_TABLE": "off", "LESTO_LATIN_HEAD_OFF": "1"})
         with mock.patch.dict(os.environ, {"PATH": "/bin"}, clear=True):
-            self.assertEqual(bench.closed_env({}), {"PATH": "/bin", "LC_ALL": "C", "MLX_SERVE_KERNEL_TABLE": "off"})  # a variable the parent lacks is not invented
+            self.assertEqual(bench.closed_env({}), {"PATH": "/bin", "LC_ALL": "C", "LESTO_KERNEL_TABLE": "off"})  # a variable the parent lacks is not invented
 
     VERSION_OUT = ("[mem] MLX buffer-pool cap 1024 MB (was 0 MB)", "lesto 0.29.0-c074bb80 (base mlx-serve 26.10.3)", "mlx 0.31.0",
                    "mlx-c 0123456789abcdef0123456789abcdef01234567", "nax off")
@@ -456,7 +483,7 @@ class GuardTests(Setup):
         env_file = self.dir / f"env-{name}.json"
         cache = f"--log-line {shlex.quote(cache_line)} " if cache_line else ""
         self.engines[name] = {"command": f"{{lesto}} {FAKE} --port {{port}} --record {self.dir / ('rec-' + name + '.jsonl')} --general --reply-tokens 30 "
-                                         f"--env-file {env_file} {cache}{flags}", "env": {"MLX_SERVE_LATIN_HEAD_OFF": "1"},
+                                         f"--env-file {env_file} {cache}{flags}", "env": {"LESTO_LATIN_HEAD_OFF": "1"},
                               "version": self.version_command(self.VERSION_OUT if version_lines is None else version_lines), "version_prefix": "lesto "}
         return env_file
 
@@ -699,7 +726,7 @@ class GuardTests(Setup):
         env_file = self.dir / "env-e0.json"
         self.engines["e0"] = {"command": f"{{lesto}} --port {{port}} --record {self.dir / 'rec-e0.jsonl'} --general --reply-tokens 30 --env-file {env_file} "
                                          f"--log-line {shlex.quote(HOT_CACHE_2GB)}",
-                              "env": {"MLX_SERVE_LATIN_HEAD_OFF": "1"}, "version": "{lesto} --version", "version_prefix": "lesto "}
+                              "env": {"LESTO_LATIN_HEAD_OFF": "1"}, "version": "{lesto} --version", "version_prefix": "lesto "}
         rc, out, run, starts = self.go_counting_starts(self.release(("S0", "e0")), "--lesto", str(lesto))
         self.assertEqual(rc, 0, out)
         self.assertTrue(starts)
@@ -764,16 +791,16 @@ class GuardTests(Setup):
 
     def test_closed_env_drops_shell_switches(self):
         env_file = self.lesto_engine("e0")
-        shell = {"MLX_SERVE_HEAD_SHORTLIST": "1", "SPEC_GATE_WARMUP": "3", "MLX_LESTO_X": "1", "MLX_MAX_OPS_PER_BUFFER": "0", "LC_ALL": "en_US.UTF-8"}
+        shell = {"LESTO_HEAD_SHORTLIST": "1", "SPEC_GATE_WARMUP": "3", "MLX_LESTO_X": "1", "MLX_MAX_OPS_PER_BUFFER": "0", "LC_ALL": "en_US.UTF-8"}
         with mock.patch.dict(os.environ, shell):
             rc, out, run = self.go(self.release(("S0", "e0")), "--lesto", sys.executable)
         self.assertEqual(rc, 0, out)
         env = json.loads(env_file.read_text())
-        for k in ("MLX_SERVE_HEAD_SHORTLIST", "SPEC_GATE_WARMUP", "MLX_LESTO_X", "MLX_MAX_OPS_PER_BUFFER"):
+        for k in ("LESTO_HEAD_SHORTLIST", "SPEC_GATE_WARMUP", "MLX_LESTO_X", "MLX_MAX_OPS_PER_BUFFER"):
             self.assertNotIn(k, set(env))  # names only: a failure never prints a value
-        self.assertEqual((env["MLX_SERVE_KERNEL_TABLE"], env["LC_ALL"], env["MLX_SERVE_LATIN_HEAD_OFF"]), ("off", "C", "1"))
+        self.assertEqual((env["LESTO_KERNEL_TABLE"], env["LC_ALL"], env["LESTO_LATIN_HEAD_OFF"]), ("off", "C", "1"))
         env.pop("__CF_USER_TEXT_ENCODING", None)  # macOS adds this one to every process itself
-        self.assertTrue(set(env) <= {"PATH", "HOME", "TMPDIR", "USER", "LC_ALL", "MLX_SERVE_KERNEL_TABLE", "MLX_SERVE_LATIN_HEAD_OFF"}, sorted(env))
+        self.assertTrue(set(env) <= {"PATH", "HOME", "TMPDIR", "USER", "LC_ALL", "LESTO_KERNEL_TABLE", "LESTO_LATIN_HEAD_OFF"}, sorted(env))
 
     def test_a_previous_release_is_a_lesto_engine_by_its_rule(self):
         """{previous} served in method 3: the closed environment, and its line and sha under lesto_versions."""
@@ -781,7 +808,7 @@ class GuardTests(Setup):
         self.engines["e0"]["command"] = self.engines["e0"]["command"].replace("{lesto}", "{previous}", 1)
         # a controlled shell: the four kept variables at known values, plus switches that must never reach the server
         path = "/usr/sbin:/usr/bin:/bin"  # values unlike the real shell's, so a kept variable can only come from the controlled one
-        shell = {"PATH": path, "HOME": "/controlled/home", "TMPDIR": "/controlled/tmp", "USER": "bench-test", "MLX_SERVE_HEAD_SHORTLIST": "1",
+        shell = {"PATH": path, "HOME": "/controlled/home", "TMPDIR": "/controlled/tmp", "USER": "bench-test", "LESTO_HEAD_SHORTLIST": "1",
                  "SPEC_GATE_WARMUP": "3", "MLX_LESTO_X": "1", "MLX_MAX_OPS_PER_BUFFER": "0", "LC_ALL": "en_US.UTF-8"}
         with mock.patch.dict(os.environ, shell, clear=True):  # only the controlled shell: nothing else can reach a server
             rc, out, run = self.go(self.release(("S0", "e0")), "--previous", sys.executable)
@@ -789,7 +816,7 @@ class GuardTests(Setup):
         env = json.loads(env_file.read_text())  # what the server process itself saw, written by the fake server
         env.pop("__CF_USER_TEXT_ENCODING", None)  # macOS adds this one to every process itself
         assert_env_is(self, env, {"PATH": path, "HOME": "/controlled/home", "TMPDIR": "/controlled/tmp", "USER": "bench-test", "LC_ALL": "C",
-                               "MLX_SERVE_KERNEL_TABLE": "off", "MLX_SERVE_LATIN_HEAD_OFF": "1"})
+                               "LESTO_KERNEL_TABLE": "off", "LESTO_LATIN_HEAD_OFF": "1"})
         meta = json.loads((run / "meta.json").read_text())
         self.assertEqual(meta["lesto_versions"], {"e0": {"version": "lesto 0.29.0-c074bb80 (base mlx-serve 26.10.3)", "sha": "c074bb80"}})
         self.assertEqual((meta["lesto_version"], meta["lesto_sha"]), (None, None))  # a previous release is not the build under test
@@ -803,10 +830,10 @@ class GuardTests(Setup):
         # an engine reading 'lesto ' is a Lesto engine whatever its command: closed environment, sha required
         env_file = self.lesto_engine("e0")
         self.engines["e0"]["command"] = self.engines["e0"]["command"].replace("{lesto}", shlex.quote(sys.executable), 1)
-        with mock.patch.dict(os.environ, {"MLX_SERVE_HEAD_SHORTLIST": "1"}):
+        with mock.patch.dict(os.environ, {"LESTO_HEAD_SHORTLIST": "1"}):
             rc, out, run = self.go(self.release(("S0", "e0")))
         self.assertEqual(rc, 0, out)
-        self.assertNotIn("MLX_SERVE_HEAD_SHORTLIST", set(json.loads(env_file.read_text())))  # names only
+        self.assertNotIn("LESTO_HEAD_SHORTLIST", set(json.loads(env_file.read_text())))  # names only
         meta = json.loads((run / "meta.json").read_text())
         self.assertEqual((meta["lesto_versions"]["e0"]["sha"], meta["lesto_sha"]), ("c074bb80", None))  # no build under test here
         # an engine served from {lesto} or {previous} with any other rule is refused
@@ -820,16 +847,16 @@ class GuardTests(Setup):
         """Method 2's Server, and a method 3 engine that is not a Lesto one, keep inheriting the parent's environment."""
         env_file = self.dir / "env-direct.json"
         port = free_port()
-        with mock.patch.dict(os.environ, {"MLX_SERVE_HEAD_SHORTLIST": "1"}):
+        with mock.patch.dict(os.environ, {"LESTO_HEAD_SHORTLIST": "1"}):
             command = f"{sys.executable} {FAKE} --port {port} --record {self.dir / 'r.jsonl'} --env-file {env_file}"
             with bench.Server("e", shlex.split(command), port, self.dir / "s.log"):
                 pass
-            self.assertEqual(json.loads(env_file.read_text())["MLX_SERVE_HEAD_SHORTLIST"], "1")
+            self.assertEqual(json.loads(env_file.read_text())["LESTO_HEAD_SHORTLIST"], "1")
             other = self.dir / "env-other.json"
             self.engine("e0", f"--env-file {other}")
             rc, out, run = self.go(self.release(("S0", "e0")))
             self.assertEqual(rc, 0, out)
-            self.assertEqual(json.loads(other.read_text())["MLX_SERVE_HEAD_SHORTLIST"], "1")
+            self.assertEqual(json.loads(other.read_text())["LESTO_HEAD_SHORTLIST"], "1")
 
     def test_cooldown_waits_for_65(self):
         clock, temps = FakeClock(), iter([80.0, 70.0, 64.0, 50.0])
@@ -1180,14 +1207,14 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(bench.EXACT_SCOPE, "byte-identical on general-70 (English and Italian, 1k to 16k) on this machine, for this request order and prefix-cache budget")
         lines, _ = self.verdicts({"S0": 100.0, "S1": 106.0, "S0-again": 100.0}, differ={("S1", "c3-04", 2)})
         self.assertFalse(any(l.startswith("SCOPE S1") for l in lines))  # a failed row has no scope to state
-        # the Lesto checkpoint with its Latin head on adds the head's scope; with MLX_SERVE_LATIN_HEAD_OFF=1 it does not
+        # the Lesto checkpoint with its Latin head on adds the head's scope; with LESTO_LATIN_HEAD_OFF=1 it does not
         names = ["L0ref", "L0", "L1"]
         turns = synth_turns(self.CONVS, {"L0ref": 100.0, "L0": 100.2, "L1": 107.0})
-        cells = [{"name": "L0ref", "checkpoint": "lesto", "env": {"MLX_SERVE_LATIN_HEAD_OFF": "1"}}, {"name": "L0", "checkpoint": "lesto", "env": {}}, {"name": "L1", "checkpoint": "lesto", "env": {}}]
+        cells = [{"name": "L0ref", "checkpoint": "lesto", "env": {"LESTO_LATIN_HEAD_OFF": "1"}}, {"name": "L0", "checkpoint": "lesto", "env": {}}, {"name": "L1", "checkpoint": "lesto", "env": {}}]
         lines, _ = bench.general_verdicts(synth_meta(names, checkpoint="lesto", cells=cells, noise_gap_pct=0.8, noise_from="x"), turns, self.CONVS)
         for cell in ("L0", "L1"):
             self.assertIn(f"SCOPE {cell} {bench.EXACT_SCOPE}; {bench.EXACT_SCOPE_LATIN_HEAD}", lines)
-        cells[1]["env"] = {"MLX_SERVE_LATIN_HEAD_OFF": "1"}
+        cells[1]["env"] = {"LESTO_LATIN_HEAD_OFF": "1"}
         lines, _ = bench.general_verdicts(synth_meta(names, checkpoint="lesto", cells=cells, noise_gap_pct=0.8, noise_from="x"), turns, self.CONVS)
         self.assertIn(f"SCOPE L0 {bench.EXACT_SCOPE}", lines)
         self.assertIn(f"SCOPE L1 {bench.EXACT_SCOPE}; {bench.EXACT_SCOPE_LATIN_HEAD}", lines)
@@ -1240,7 +1267,7 @@ class VerdictTests(unittest.TestCase):
     def test_the_latin_head_is_off_whenever_the_variable_is_present(self):
         names = ["L0ref", "L0", "L1"]
         turns = synth_turns(self.CONVS, {"L0ref": 100.0, "L0": 100.2, "L1": 107.0})
-        for env, head_note in (({}, True), ({"MLX_SERVE_LATIN_HEAD_OFF": "1"}, False), ({"MLX_SERVE_LATIN_HEAD_OFF": "0"}, False), ({"MLX_SERVE_LATIN_HEAD_OFF": ""}, False)):
+        for env, head_note in (({}, True), ({"LESTO_LATIN_HEAD_OFF": "1"}, False), ({"LESTO_LATIN_HEAD_OFF": "0"}, False), ({"LESTO_LATIN_HEAD_OFF": ""}, False)):
             cells = [{"name": n, "checkpoint": "lesto", "env": dict(env)} for n in names]
             lines, _ = bench.general_verdicts(synth_meta(names, checkpoint="lesto", cells=cells, noise_gap_pct=0.8, noise_from="x"), turns, self.CONVS)
             scope = next(l for l in lines if l.startswith("SCOPE L0 "))

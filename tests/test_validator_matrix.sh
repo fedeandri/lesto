@@ -40,7 +40,7 @@ GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'; NC='\033[0m'
 # logical|display|path|pi_case|probe_timeout_s
 # pi_case must exist in pi_integration_run.sh's html matrix.
 MODELS=(
-    "gemma4|Gemma 4 E4B 8-bit (gemma4)|$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit|html-e4b|90"
+    "gemma4|Gemma 4 E4B 8-bit (gemma4)|$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit|html-e4b|90"
     "e4b-gguf|Gemma 4 E4B GGUF (llama engine)|$HOME/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf|html-e4b-gguf|150"
 )
 
@@ -66,9 +66,9 @@ if [[ -z "${SKIP_PROBE:-}" && ! -f "$LLMPROBE_MJS" ]]; then
 fi
 
 kill_servers() {
-    pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+    pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
     for _ in $(seq 1 10); do
-        pgrep -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" >/dev/null || return 0
+        pgrep -f "^([^ ]*/)?lesto .*--port $PORT( |$)" >/dev/null || return 0
         sleep 0.5
     done
 }

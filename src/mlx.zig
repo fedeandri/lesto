@@ -115,6 +115,7 @@ pub extern "c" fn mlx_synchronize(s: mlx_stream) c_int;
 
 // Metal
 pub extern "c" fn mlx_metal_is_available(res: *bool) c_int;
+pub extern "c" fn mlx_lesto_residency(renew: bool) usize;
 // Lesto's additions to mlx-c (lib/mlxc-src/mlx/c/metal.cpp): the command-buffer commit policy for what the calling thread encodes.
 pub extern "c" fn mlx_lesto_commit_on_ops_limit_only(on: bool) c_int;
 pub extern "c" fn mlx_lesto_commit_max_mb(mb: c_int) c_int;
@@ -122,6 +123,9 @@ pub extern "c" fn mlx_lesto_command_buffers_committed() u64;
 // Head-dim-512 SDPA keeps MLX's vector kernel for 2 to 8 queries while on (the calling thread's graph builds).
 pub extern "c" fn mlx_lesto_sdpa_d512_multi_query(on: bool) c_int;
 pub extern "c" fn mlx_lesto_quantized_matmul_row_exact(on: bool) c_int;
+// Graph-build pin for this thread (0 restores stock); honored dispatches across the process.
+pub extern "c" fn mlx_lesto_quantized_matmul_split_k_pin(pin: c_int) c_int;
+pub extern "c" fn mlx_lesto_qmm_split_k_pin_dispatches() u64;
 // The row-exact multi-row qmv kernels (lab row lrx1): enabled -1 env, 0 off, 1 on; rps 0 env, else 1, 2 or 4.
 // mlx_lesto_qmv_rows_dispatches: multi-row dispatches at rps 1, 2 or 4; rps 0 counts MLX's stock qmv / qmv_fast.
 pub extern "c" fn mlx_lesto_qmv_rows_override(enabled: c_int, rps: c_int) c_int;
@@ -137,7 +141,7 @@ pub extern "c" fn mlx_lesto_qmv_stock_fast_dispatches() u64;
 // lab row lrx2r: override 5 serves kind 4, kind 3 with kind 2's whole last plain block.
 pub extern "c" fn mlx_lesto_qmv_rows_lo_kind_dispatches(kind: c_int, fast: c_int) u64;
 pub extern "c" fn mlx_lesto_quantized_matmul_wide_rows(on: bool) c_int;
-// Configuration C14 (MLX_SERVE_VERIFY_QMV_ROWS): while on, the row-exact quantized matmuls the calling thread builds run a
+// Configuration C14 (LESTO_VERIFY_QMV_ROWS): while on, the row-exact quantized matmuls the calling thread builds run a
 // bf16 4-bit group-64 product of 2 or 3 rows on the served load-once multi-row qmv kernel (rps 2 whole-block tail, or rps 4
 // where the plain path's last block is partial); its dispatches by path (fast 0 plain, 1 fast), each also counted in
 // mlx_lesto_qmv_rows_lo_kind_dispatches (kind 2 or 3).
@@ -198,7 +202,7 @@ pub extern "c" fn mlx_distributed_recv_like(res: *mlx_array, x: mlx_array, src: 
 pub extern "c" fn mlx_vector_array_new() mlx_vector_array;
 pub extern "c" fn mlx_vector_array_new_data(data: [*]const mlx_array, size: usize) mlx_vector_array;
 pub extern "c" fn mlx_vector_array_free(vec: mlx_vector_array) c_int;
-// Graph printing, for the decode-graph dump diagnostic (MLX_SERVE_DECODE_GRAPH_DUMP).
+// Graph printing, for the decode-graph dump diagnostic (LESTO_DECODE_GRAPH_DUMP).
 pub const mlx_node_namer = extern struct { ctx: ?*anyopaque = null };
 pub extern "c" fn mlx_node_namer_new() mlx_node_namer;
 pub extern "c" fn mlx_node_namer_free(namer: mlx_node_namer) c_int;
@@ -338,7 +342,6 @@ pub extern "c" fn mlx_right_shift(res: *mlx_array, a: mlx_array, b: mlx_array, s
 
 pub extern "c" fn mlx_equal(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int;
 pub extern "c" fn mlx_array_equal(res: *mlx_array, a: mlx_array, b: mlx_array, equal_nan: bool, s: mlx_stream) c_int;
-pub extern "c" fn mlx_remainder(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int;
 pub extern "c" fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_array, s: mlx_stream) c_int;
 
 pub extern "c" fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_dtype, s: mlx_stream) c_int;
@@ -403,7 +406,6 @@ pub extern "c" fn mlx_argpartition_axis(res: *mlx_array, a: mlx_array, kth: c_in
 pub extern "c" fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, s: mlx_stream) c_int;
 pub extern "c" fn mlx_put_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, values: mlx_array, axis: c_int, s: mlx_stream) c_int;
 pub extern "c" fn mlx_logical_and(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int;
-pub extern "c" fn mlx_logical_or(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int;
 pub extern "c" fn mlx_logical_not(res: *mlx_array, a: mlx_array, s: mlx_stream) c_int;
 pub extern "c" fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_int, s: mlx_stream) c_int;
 pub extern "c" fn mlx_tile(res: *mlx_array, arr: mlx_array, reps: [*]const c_int, reps_num: usize, s: mlx_stream) c_int;
@@ -574,8 +576,8 @@ pub fn dtypeStep(prev: mlx_dtype, cur: mlx_dtype) DtypeStep {
     return .changed; // same width, different kernel selection (bf16 vs f16)
 }
 
-/// One-shot latches for `[dtype-trace]`, keyed by forward-path name. A vision
-/// tower and its text trunk are different paths and latch independently.
+/// One-shot latches for `[dtype-trace]`, keyed by forward-path name: different
+/// paths latch independently.
 var dtype_trace_seen: [12]?[]const u8 = @splat(null);
 
 /// True the FIRST time `path` is seen, false forever after. After the first
@@ -804,7 +806,7 @@ pub fn applyWiredPolicy() WiredPolicyResult {
     // would otherwise fail the next request's checkError. A latch pending before the call stays.
     const had_error = errorPending();
     defer dropLatchedErrorUnless(had_error);
-    const mode = WiredMode.fromEnv(if (std.c.getenv("MLX_SERVE_WIRED")) |p| std.mem.span(p) else null);
+    const mode = WiredMode.fromEnv(if (std.c.getenv("LESTO_WIRED")) |p| std.mem.span(p) else null);
     if (noGpuBackend()) return .{ .mode = mode, .target = null };
     var prev: usize = 0;
     switch (mode) {
@@ -826,7 +828,7 @@ pub fn applyWiredPolicy() WiredPolicyResult {
             var active: usize = 0;
             _ = mlx_get_active_memory(&active);
             const slack_mb: usize = blk: {
-                const raw_c = std.c.getenv("MLX_SERVE_WIRED_SLACK_MB") orelse break :blk 64;
+                const raw_c = std.c.getenv("LESTO_WIRED_SLACK_MB") orelse break :blk 64;
                 const raw = std.mem.span(raw_c);
                 break :blk std.fmt.parseInt(usize, raw, 10) catch 64;
             };
@@ -1064,10 +1066,10 @@ fn latchMlxError(msg: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
     log.err("[mlx] {s}\n", .{span});
 }
 
-/// Install the latching handler. Called once from `main()`. `MLX_SERVE_MLX_ERROR_LATCH=0`
+/// Install the latching handler. Called once from `main()`. `LESTO_MLX_ERROR_LATCH=0`
 /// restores mlx-c's `exit(-1)` handler.
 pub fn installErrorHandler() void {
-    if (std.c.getenv("MLX_SERVE_MLX_ERROR_LATCH")) |p| {
+    if (std.c.getenv("LESTO_MLX_ERROR_LATCH")) |p| {
         if (std.mem.eql(u8, std.mem.span(p), "0")) {
             log.info("[mlx] error latch disabled - an MLX error will exit the process\n", .{});
             return;
@@ -1125,12 +1127,12 @@ pub fn dropLatchedErrorUnless(had_error: bool) void {
     }
 }
 
-/// Release-build fault injection: `MLX_SERVE_MLX_FAULT_CHUNK=<n>` latches a synthetic Metal
+/// Release-build fault injection: `LESTO_MLX_FAULT_CHUNK=<n>` latches a synthetic Metal
 /// OOM at the n-th `checkError` of the process, then disarms (`tests/test_mlx_error_recovery.sh`).
-const FAULT_CHUNK_MSG = "[METAL] Command buffer execution failed: Insufficient Memory (injected by MLX_SERVE_MLX_FAULT_CHUNK). at transforms.cpp:15";
-const FAULT_STEP_MSG = "[METAL] Command buffer execution failed: Insufficient Memory (injected by MLX_SERVE_MLX_FAULT_STEP). at transforms.cpp:15";
-/// `MLX_SERVE_MLX_FAULT_KIND=cuda_lost` injects a sticky CUDA error instead of the OOM.
-const FAULT_CUDA_LOST_MSG = "cudaGraphLaunch(graph_exec, stream_) failed: an illegal memory access was encountered (injected by MLX_SERVE_MLX_FAULT_KIND). at array.cpp:352";
+const FAULT_CHUNK_MSG = "[METAL] Command buffer execution failed: Insufficient Memory (injected by LESTO_MLX_FAULT_CHUNK). at transforms.cpp:15";
+const FAULT_STEP_MSG = "[METAL] Command buffer execution failed: Insufficient Memory (injected by LESTO_MLX_FAULT_STEP). at transforms.cpp:15";
+/// `LESTO_MLX_FAULT_KIND=cuda_lost` injects a sticky CUDA error instead of the OOM.
+const FAULT_CUDA_LOST_MSG = "cudaGraphLaunch(graph_exec, stream_) failed: an illegal memory access was encountered (injected by LESTO_MLX_FAULT_KIND). at array.cpp:352";
 
 /// One armed, self-disarming injector; prefill and decode checkpoints count separately.
 const FaultSite = struct {
@@ -1156,7 +1158,7 @@ const FaultSite = struct {
         self.seen += 1;
         if (self.seen != t) return;
         self.at = 0;
-        const kind: []const u8 = if (std.c.getenv("MLX_SERVE_MLX_FAULT_KIND")) |p| std.mem.span(p) else "";
+        const kind: []const u8 = if (std.c.getenv("LESTO_MLX_FAULT_KIND")) |p| std.mem.span(p) else "";
         latchErrorForTest(if (std.mem.eql(u8, kind, "cuda_lost")) FAULT_CUDA_LOST_MSG else self.msg);
     }
 
@@ -1166,8 +1168,8 @@ const FaultSite = struct {
     }
 };
 
-var fault_chunk = FaultSite{ .env = "MLX_SERVE_MLX_FAULT_CHUNK", .msg = FAULT_CHUNK_MSG };
-var fault_step = FaultSite{ .env = "MLX_SERVE_MLX_FAULT_STEP", .msg = FAULT_STEP_MSG };
+var fault_chunk = FaultSite{ .env = "LESTO_MLX_FAULT_CHUNK", .msg = FAULT_CHUNK_MSG };
+var fault_step = FaultSite{ .env = "LESTO_MLX_FAULT_STEP", .msg = FAULT_STEP_MSG };
 
 /// Consume a latched failure: `error.OutOfMemory` for the memory class, else `error.MlxFailure`.
 fn consumeLatch() !void {

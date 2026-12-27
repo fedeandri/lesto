@@ -6,7 +6,7 @@
 #      capture output + TTFT. Assert `[disk-cache] persisted` fires after the
 #      response.
 #   2. Kill the server. Assert chunked entries exist on disk
-#      (~/.mlx-serve/kv-cache/<fp>/e*/{meta.json,tokens.bin,c*.safetensors}).
+#      (~/.lesto/kv-cache/<fp>/e*/{meta.json,tokens.bin,c*.safetensors}).
 #   3. Boot again, re-issue the identical request. Assert:
 #        * `[disk-cache] restored N/M tokens from SSD` fires,
 #        * the restart TTFT beats the cold TTFT by >= 2x,
@@ -22,7 +22,7 @@
 
 set -e
 
-MODEL="${1:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}"
+MODEL="${1:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}"
 PORT="${2:-8096}"
 BASE="http://127.0.0.1:$PORT"
 RED='\033[0;31m'
@@ -31,20 +31,20 @@ YELLOW='\033[0;33m'
 NC='\033[0m'
 
 # Legacy flat layout fallback (pre-two-level model dirs).
-if [ ! -d "$MODEL" ] && [ -d "$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit" ]; then
-    MODEL="$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit"
+if [ ! -d "$MODEL" ] && [ -d "$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit" ]; then
+    MODEL="$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit"
 fi
 if [ ! -d "$MODEL" ]; then
     echo -e "${YELLOW}SKIP${NC} test_prefix_cache_disk: $MODEL not found."
     exit 0
 fi
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found. Build first."
     exit 1
 fi
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 
 # Isolated HOME so the test never touches the user's real kv-cache.
@@ -120,7 +120,7 @@ k = {'A': 1, 'B': 7, 'C': 13}[who]
 lines = [f'Session {who}: read this project log fully, then answer.']
 lines += [f'Log entry {i}: subsystem {(i*k)%17} reported state change {i*31*k%997} with latency {i*7%131} ms and checksum {i*i*k%9973}.' for i in range(1, n + 1)]
 lines.append('Question: which subsystem appears in log entry 42? One short sentence.')
-body = json.dumps({'model': 'mlx-serve', 'messages': [{'role': 'user', 'content': '\n'.join(lines)}],
+body = json.dumps({'model': 'lesto', 'messages': [{'role': 'user', 'content': '\n'.join(lines)}],
                    'max_tokens': 24, 'temperature': 0.0, 'enable_thinking': False, 'stream': False}).encode()
 req = urllib.request.Request(base + '/v1/chat/completions', data=body, headers={'Content-Type': 'application/json'})
 resp = json.load(urllib.request.urlopen(req, timeout=1200))
@@ -156,7 +156,7 @@ fire_long() { # -> "elapsed_ms|content"
     local body
     body=$(python3 -c "
 import json,sys
-print(json.dumps({'model':'mlx-serve','messages':[{'role':'user','content':sys.argv[1]}],'max_tokens':24,'temperature':0.0,'stream':False}))
+print(json.dumps({'model':'lesto','messages':[{'role':'user','content':sys.argv[1]}],'max_tokens':24,'temperature':0.0,'stream':False}))
 " "$LONG_PROMPT")
     python3 - "$BASE" "$body" <<'PY'
 import json, sys, time, urllib.request
@@ -171,7 +171,7 @@ PY
 }
 
 FAIL=0
-KV_DIR="$SCRATCH_HOME/.mlx-serve/kv-cache"
+KV_DIR="$SCRATCH_HOME/.lesto/kv-cache"
 
 echo "== 1. cold boot + long request (persist) =="
 start_server || { echo -e "${RED}FAIL${NC} server 1 failed to start"; exit 1; }
@@ -231,7 +231,7 @@ echo
 echo "== 4. multi-turn extension appends chunks =="
 EXT_BODY=$(python3 -c "
 import json,sys
-print(json.dumps({'model':'mlx-serve','messages':[
+print(json.dumps({'model':'lesto','messages':[
   {'role':'user','content':sys.argv[1]},
   {'role':'assistant','content':sys.argv[2]},
   {'role':'user','content':'Now answer the same question for log entry 43.'}],
@@ -311,10 +311,10 @@ echo "== 8. a restore wider than the fd limit, and a failed restore's fallback =
 # A restore reads one chunk file per 1024 tokens. It must fit under a soft
 # RLIMIT_NOFILE smaller than its chunk count, and an unreadable chunk must
 # fall back to a cold prefill that answers 200.
-MODEL="${1:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}"
+MODEL="${1:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}"
 FD_HOME=$(mktemp -d "$HOME/claude-tmp/prefix-disk-fd.XXXXXX")
 SCRATCH_HOME="$FD_HOME"
-KV_DIR="$SCRATCH_HOME/.mlx-serve/kv-cache"
+KV_DIR="$SCRATCH_HOME/.lesto/kv-cache"
 LONG_PROMPT=$(python3 -c "
 lines = ['You are reviewing a project log. Read it fully, then answer.']
 for i in range(1, 1201):

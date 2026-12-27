@@ -1,12 +1,12 @@
 # Agent eval: does a change still build good things?
 
-Runs a coding agent against mlx-serve on a real task, then grades what it built with a vision judge
+Runs a coding agent against lesto on a real task, then grades what it built with a vision judge
 that answers checkable yes/no claims taken from the task prompt. It catches what token-level benches
 can't: a pack, sampler or spec-decode change that keeps tok/s and MMLU flat but makes the agent loop,
 quit early, or ship a worse app.
 
 ```
-mlx-serve (your arm) ─▶ run.sh: pi, headless, compacting between turns ─▶ out/<task>/<label>-<n>/project
+lesto (your arm) ─▶ run.sh: pi, headless, compacting between turns ─▶ out/<task>/<label>-<n>/project
                     ─▶ capture.sh: npm run build, serve dist/, headless Chrome, frames over time
                     ─▶ judge.py: claude -p reads the frames, answers each rubric claim pass/fail
                     ─▶ per-label table: score ± 95% CI, per-claim pass rate, build, turns, lines

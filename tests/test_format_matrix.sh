@@ -174,7 +174,7 @@ run_model() {
     fi
 
     local log="/tmp/test_format_matrix_$logical.log"
-    pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+    pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
     sleep 1
     "$BINARY" --model "$path" --serve --port "$PORT" --ctx-size 8192 \
         --log-level debug > "$log" 2>&1 &
@@ -301,12 +301,12 @@ run_model() {
     return 0
 }
 
-trap 'pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null' EXIT
+trap 'pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null' EXIT
 
 for entry in "${MODELS[@]}"; do
     IFS='|' read -r logical display path engine has_thinking <<< "$entry"
     run_model "$logical" "$display" "$path" "$engine" "$has_thinking"
-    pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+    pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
     sleep 2
 done
 

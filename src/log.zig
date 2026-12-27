@@ -76,11 +76,11 @@ var sink_path_len: usize = 0;
 var sink_active: bool = false;
 
 /// Build the default log path for a server listening on `port`:
-/// `<home>/.mlx-serve/logs/mlx-serve-<port>.log`. Per-port so the app's server
+/// `<home>/.lesto/logs/lesto-<port>.log`. Per-port so the app's server
 /// and a test server never interleave into one file. Returns the slice written
 /// into `buf`.
 pub fn defaultLogPath(buf: []u8, home: []const u8, port: u16) ![]const u8 {
-    return std.fmt.bufPrint(buf, "{s}/.mlx-serve/logs/mlx-serve-{d}.log", .{ home, port });
+    return std.fmt.bufPrint(buf, "{s}/.lesto/logs/lesto-{d}.log", .{ home, port });
 }
 
 /// Pure rotation policy: would appending `incoming` bytes push the live file
@@ -296,13 +296,13 @@ test "setLevel changes current level" {
     try testing.expect(!isDebug());
 }
 
-test "defaultLogPath is per-port under ~/.mlx-serve/logs" {
+test "defaultLogPath is per-port under ~/.lesto/logs" {
     var buf: [256]u8 = undefined;
     const p = try defaultLogPath(&buf, "/Users/x", 11234);
-    try testing.expectEqualStrings("/Users/x/.mlx-serve/logs/mlx-serve-11234.log", p);
+    try testing.expectEqualStrings("/Users/x/.lesto/logs/lesto-11234.log", p);
     // Per-port: the app's server and a test server never share a file.
     const q = try defaultLogPath(&buf, "/Users/x", 8098);
-    try testing.expectEqualStrings("/Users/x/.mlx-serve/logs/mlx-serve-8098.log", q);
+    try testing.expectEqualStrings("/Users/x/.lesto/logs/lesto-8098.log", q);
 }
 
 test "shouldRotate: caps growth, never loops on an oversized first line" {
@@ -377,7 +377,7 @@ test "file sink: writes lines, honors level, survives reopen, rotates at the cap
     try testing.expect(readFileForTest(rotated, &buf2) > 0); // rotated backup exists
 
     // Nested parents are created: the real default path is
-    // ~/.mlx-serve/logs/… and BOTH components can be missing on a fresh HOME.
+    // ~/.lesto/logs/… and BOTH components can be missing on a fresh HOME.
     try openFile(deep, 0);
     info("deep\n", .{});
     closeFile();

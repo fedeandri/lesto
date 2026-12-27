@@ -1,4 +1,3 @@
-const std = @import("std");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 
@@ -8,20 +7,6 @@ var announced = false;
 
 // Include the final remainder that the chunker may merge into an 8192-token chunk.
 pub const max_seq: c_int = 8192 + @as(c_int, @intCast(@import("generate.zig").TAIL_MERGE_MAX)) - 1;
-
-var enabled_env: ?bool = null;
-
-pub fn enabled() bool {
-    if (enabled_env) |on| return on;
-    const raw = std.c.getenv("MLX_SERVE_HC_PREFILL");
-    const on = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
-    enabled_env = on;
-    return on;
-}
-
-pub fn eligible(batch: c_int, seq: c_int, hc: u32, hidden: u32, inject: mlx.mlx_array, dtype: mlx.mlx_dtype) bool {
-    return inject.ctx != null and dtype == .bfloat16 and mlx.mlx_array_dtype(inject) == .bfloat16 and enabled() and geometry(batch, seq) and hc >= 1 and hc <= 8 and hidden >= 128 and hidden <= 4096 and hidden % 128 == 0;
-}
 
 fn geometry(batch: c_int, seq: c_int) bool {
     return batch >= 1 and batch <= 2 and seq > 16 and seq <= @divTrunc(max_seq, batch);

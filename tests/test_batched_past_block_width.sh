@@ -10,7 +10,7 @@ set -u
 source "$(dirname "$0")/_lib_models.sh"
 MODEL="${BLOCK_WIDTH_MODEL:-$(find_fitting_model mlx-community/gemma-4-e4b-it-4bit)}"
 PORT="${1:-11433}"
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 STREAMS=20
 [ -d "$MODEL" ] || { echo "SKIP test_batched_past_block_width: no fitting Gemma 4 E4B pack"; exit 0; }
 [ -d "$MODEL/drafter" ] || { echo "SKIP test_batched_past_block_width: $MODEL has no drafter/"; exit 0; }

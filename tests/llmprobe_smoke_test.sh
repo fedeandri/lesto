@@ -40,7 +40,7 @@ REPO="$(pwd)"
 
 BINARY="${BINARY:-$REPO/zig-out/bin/lesto}"
 PORT="${PORT:-11299}"
-MODEL_DIR="${MODEL_DIR:-$HOME/.mlx-serve/models}"
+MODEL_DIR="${MODEL_DIR:-$HOME/.lesto/models}"
 DEPTH="${SMOKE_DEPTH:-quick}"        # quick | default | full
 MAX_BYTES=$(( ${SMOKE_MAX_GB:-60} * 1000000000 ))
 TIMEOUT="${SMOKE_TIMEOUT:-180}"      # per-request timeout handed to llmprobe
@@ -61,12 +61,12 @@ mkdir -p "$RESULTS"
 command -v node >/dev/null || { echo "[fatal] node is required (llmprobe + the planner)"; exit 2; }
 
 kill_servers() {
-    pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+    pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
     for _ in $(seq 1 20); do
-        pgrep -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" >/dev/null || return 0
+        pgrep -f "^([^ ]*/)?lesto .*--port $PORT( |$)" >/dev/null || return 0
         sleep 0.5
     done
-    pkill -9 -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+    pkill -9 -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 }
 trap 'kill_servers' EXIT
 

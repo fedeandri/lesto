@@ -68,7 +68,7 @@ var cfg_cache: std.AutoHashMapUnmanaged(CfgKey, mlx.mlx_fast_metal_kernel_config
 var env_enabled: ?bool = null;
 fn enabled() bool {
     if (env_enabled) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_QMV_H2");
+    const raw = std.c.getenv("LESTO_QMV_H2");
     env_enabled = raw == null or raw.?[0] != '0';
     return env_enabled.?;
 }
@@ -436,7 +436,7 @@ pub fn qmmMmaAt(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.m
     defer _ = mlx.mlx_vector_array_free(outs);
     if (!mma_logged) {
         mma_logged = true;
-        log.info("[qmv2] MMA verify lane engaged: M={d} N={d} K={d} (MLX_SERVE_QMV_H2=0 restores stock)\n", .{ m, n, k });
+        log.info("[qmv2] MMA verify lane engaged: M={d} N={d} K={d} (LESTO_QMV_H2=0 restores stock)\n", .{ m, n, k });
     }
     const cfg = try mmaConfig(.{ .n = n, .k = k, .m = m, .dt = dt, .geom = geom });
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, mma_kernel.?, in_vec, cfg, s));

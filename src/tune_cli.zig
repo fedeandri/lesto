@@ -4,7 +4,7 @@
 //! src/kernel_table.zig; which layout the engine serves is `transformer.moeRowsLayoutDecideSources`, which `--show` calls too.
 //!
 //! `envFromProcess` is the only place this file reads the environment; every command takes an `Env`, so the tests build
-//! one on a temporary folder and never touch the real `~/.mlx-serve/` or `~/Library/LaunchAgents/`, nor call `launchctl`.
+//! one on a temporary folder and never touch the real `~/.lesto/` or `~/Library/LaunchAgents/`, nor call `launchctl`.
 const std = @import("std");
 const build_options = @import("build_options");
 const transformer = @import("transformer.zig");
@@ -37,7 +37,7 @@ const MAX_TIMING_BATCHES = 2 * CANDIDATES + 20;
 
 const NO_HOME = "lesto tune: no tune folder (HOME is not set)";
 const CHECK_MODEL = "lesto tune: --check-model is not in this release";
-const OFF_NOTE = "[tune] MLX_SERVE_KERNEL_TABLE is off: the engine will not read the table while the switch is off";
+const OFF_NOTE = "[tune] LESTO_KERNEL_TABLE is off: the engine will not read the table while the switch is off";
 
 const USAGE =
     \\usage: lesto tune [--background | --stop | --show | --verify | --reset] [--idle-minutes <n>]
@@ -80,7 +80,7 @@ pub const Env = struct {
     engine: transformer.MoeRowsLayoutEnv,
     /// `<HOME>/Library/LaunchAgents`, null without `HOME`.
     launch_agents_dir: ?[]const u8,
-    /// `MLX_SERVE_TUNE_FAKE_SIGNALS`: a scripted signals file, null for the real signals.
+    /// `LESTO_TUNE_FAKE_SIGNALS`: a scripted signals file, null for the real signals.
     fake_signals: ?[]const u8,
     stdout_is_tty: bool,
     /// False in the tests: `launchctl` is never called.
@@ -100,7 +100,7 @@ fn getenvSlice(name: [*:0]const u8) ?[]const u8 {
 pub fn envFromProcess(alloc: Allocator, io: std.Io) !Env {
     const engine = try transformer.moeRowsLayoutEnvFromProcess(alloc);
     const agents: ?[]const u8 = if (engine.home) |h| (if (h.len > 0) try std.fmt.allocPrint(alloc, "{s}/Library/LaunchAgents", .{h}) else null) else null;
-    const fake = getenvSlice("MLX_SERVE_TUNE_FAKE_SIGNALS");
+    const fake = getenvSlice("LESTO_TUNE_FAKE_SIGNALS");
     stdout_fw = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     return .{
         .engine = engine,
@@ -241,7 +241,7 @@ pub fn plistText(alloc: Allocator, bin_path: []const u8, idle_minutes: u32, agen
     return plistTextWith(alloc, bin_path, idle_minutes, agent_log, null);
 }
 
-/// `plistText` plus, when `table_path` is set, an `EnvironmentVariables` dict carrying `MLX_SERVE_KERNEL_TABLE` into the
+/// `plistText` plus, when `table_path` is set, an `EnvironmentVariables` dict carrying `LESTO_KERNEL_TABLE` into the
 /// job: launchd does not pass the installing shell's environment, so a custom table path would otherwise be lost.
 /// `error.NotXmlText` when a path holds a byte or character a plist cannot carry.
 pub fn plistTextWith(alloc: Allocator, bin_path: []const u8, idle_minutes: u32, agent_log: []const u8, table_path: ?[]const u8) ![]u8 {
@@ -264,7 +264,7 @@ pub fn plistTextWith(alloc: Allocator, bin_path: []const u8, idle_minutes: u32, 
     try l.appendSlice(alloc, "\t<key>StandardErrorPath</key>\n");
     try appendString(&l, alloc, "\t", agent_log);
     if (table_path) |p| {
-        try l.appendSlice(alloc, "\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>MLX_SERVE_KERNEL_TABLE</key>\n");
+        try l.appendSlice(alloc, "\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>LESTO_KERNEL_TABLE</key>\n");
         try appendString(&l, alloc, "\t\t", p);
         try l.appendSlice(alloc, "\t</dict>\n");
     }
@@ -740,7 +740,7 @@ fn plistCollision(path: []const u8, agents_dir: []const u8) ?[]const u8 {
 /// no command deletes or replaces those as a table.
 fn refuseCollision(env: Env, path: []const u8, root: []const u8) ?u8 {
     const what = tableCollision(path, root) orelse (if (env.launch_agents_dir) |d| plistCollision(path, d) else null) orelse return null;
-    say(env, "lesto tune: the table path {s} names the tuner's own {s}; it is not deleted or written as a table (set MLX_SERVE_KERNEL_TABLE to a table file)", .{ path, what });
+    say(env, "lesto tune: the table path {s} names the tuner's own {s}; it is not deleted or written as a table (set LESTO_KERNEL_TABLE to a table file)", .{ path, what });
     return 2;
 }
 
@@ -1054,7 +1054,7 @@ pub const ProgressLine = struct {
 // The table a run writes
 
 pub const InfoExtras = struct {
-    /// The run's signals were scripted (`MLX_SERVE_TUNE_FAKE_SIGNALS`).
+    /// The run's signals were scripted (`LESTO_TUNE_FAKE_SIGNALS`).
     scripted: bool = false,
     /// UTC ISO 8601; null takes the current time.
     tuned_at: ?[]const u8 = null,
@@ -1240,13 +1240,13 @@ fn plistFailed(env: Env, e: anyerror) u8 {
     if (e == error.NotXmlText) {
         say(env, "lesto tune: a path for the LaunchAgent holds a byte or character a plist cannot carry (a control character, invalid UTF-8, U+FFFE or U+FFFF); use a plain path", .{});
     } else if (e == error.TablePathUnresolved or e == error.TablePathNotAFile) {
-        say(env, "lesto tune: the MLX_SERVE_KERNEL_TABLE path cannot be made absolute for the LaunchAgent ({s}, errno {s}); give an absolute path to a file in an existing folder", .{ @errorName(e), @tagName(last_errno) });
+        say(env, "lesto tune: the LESTO_KERNEL_TABLE path cannot be made absolute for the LaunchAgent ({s}, errno {s}); give an absolute path to a file in an existing folder", .{ @errorName(e), @tagName(last_errno) });
     } else say(env, "lesto tune: the LaunchAgent text could not be built ({s})", .{@errorName(e)});
     return 2;
 }
 
 /// The plist `--background` writes (and `--print-plist-for-test` prints): the agent log in the tune folder, and a custom
-/// `MLX_SERVE_KERNEL_TABLE` path carried into the job's environment.
+/// `LESTO_KERNEL_TABLE` path carried into the job's environment.
 fn agentPlist(a: Allocator, env: Env, root: []const u8, bin: []const u8, idle: u32) ![]u8 {
     const log_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, AGENT_LOG_NAME });
     return plistTextWith(a, bin, idle, log_path, try carriedTablePath(a, env));
@@ -1623,7 +1623,7 @@ fn backgroundAction(a: Allocator, io: std.Io, env: Env, f: Flags) u8 {
     const agents = env.launch_agents_dir orelse return noHome(env);
     if (switchIsOff(env)) {
         // the job would tune a table the engine does not read while the switch is off
-        say(env, "lesto tune: --background refused: MLX_SERVE_KERNEL_TABLE is off, so the engine would not read the table it tunes; unset it (or set it to a table path) and run lesto tune --background again", .{});
+        say(env, "lesto tune: --background refused: LESTO_KERNEL_TABLE is off, so the engine would not read the table it tunes; unset it (or set it to a table path) and run lesto tune --background again", .{});
         return 2;
     }
     // a custom table path that names the plist (or a tuner file) is refused before anything is written: the install
@@ -1639,7 +1639,7 @@ fn backgroundAction(a: Allocator, io: std.Io, env: Env, f: Flags) u8 {
     ensureTuneFolder(root) catch |e| return folderFailed(env, root, e);
     touchPrivate(root, AGENT_LOG_NAME) catch |e| return folderFailed(env, root, e);
     const text = agentPlist(a, env, root, bin, f.idle_minutes) catch |e| return plistFailed(env, e);
-    if (carriedTablePath(a, env) catch null) |p| say(env, "[tune] the LaunchAgent carries MLX_SERVE_KERNEL_TABLE={s}", .{p});
+    if (carriedTablePath(a, env) catch null) |p| say(env, "[tune] the LaunchAgent carries LESTO_KERNEL_TABLE={s}", .{p});
     ensureFolder(agents) catch |e| {
         say(env, "lesto tune: cannot create {s} ({s})", .{ agents, @errorName(e) });
         return 2;
@@ -2105,7 +2105,7 @@ fn verifyAction(a: Allocator, io: std.Io, env: Env, f: Flags) u8 {
     const root = env.engine.tune_root orelse return noHome(env);
     const path = (kernel_table.tablePath(a, root, env.engine.table_switch) catch return oom(env)).?;
     if (env.engine.moe_rows_layout_raw != null or env.engine.gateup_env != null or env.engine.down_env != null) {
-        say(env, "[tune] --verify ignores MLX_SERVE_MOE_ROWS_LAYOUT, MLX_SERVE_MOE_ROWS_LAYOUT_GATEUP and MLX_SERVE_MOE_ROWS_LAYOUT_DOWN (set here): it checks the tables, not the overrides", .{});
+        say(env, "[tune] --verify ignores LESTO_MOE_ROWS_LAYOUT, LESTO_MOE_ROWS_LAYOUT_GATEUP and LESTO_MOE_ROWS_LAYOUT_DOWN (set here): it checks the tables, not the overrides", .{});
     }
     const off = switchIsOff(env);
     if (off) say(env, OFF_NOTE, .{});
@@ -2199,8 +2199,8 @@ fn verifyAction(a: Allocator, io: std.Io, env: Env, f: Flags) u8 {
         .failed => |fl| {
             say(env, "[tune] verify failed: {s} {s}; nothing written", .{ @tagName(fl.kernel), fl.reason });
             if (case == .c) {
-                say(env, "[tune] undo now: MLX_SERVE_MOE_ROWS_LAYOUT=0; fix: lesto tune", .{});
-            } else say(env, "[tune] undo now: MLX_SERVE_KERNEL_TABLE=off; fix: lesto tune --reset, then lesto tune", .{});
+                say(env, "[tune] undo now: LESTO_MOE_ROWS_LAYOUT=0; fix: lesto tune", .{});
+            } else say(env, "[tune] undo now: LESTO_KERNEL_TABLE=off; fix: lesto tune --reset, then lesto tune", .{});
             return 1;
         },
         .identical => |ok| {
@@ -2247,7 +2247,7 @@ fn runVerify(a: Allocator, io: std.Io, root: []const u8, mac: kernel_table.Key, 
 
 const testing = std.testing;
 
-/// A temporary home: `<tmp>/.mlx-serve/tune` as the tune root (not created), `<tmp>/LaunchAgents`, an allocating writer.
+/// A temporary home: `<tmp>/.lesto/tune` as the tune root (not created), `<tmp>/LaunchAgents`, an allocating writer.
 const Harness = struct {
     tmp: testing.TmpDir,
     arena: std.heap.ArenaAllocator,
@@ -2263,7 +2263,7 @@ const Harness = struct {
         var buf: [MAX_PATH]u8 = undefined;
         const a = h.arena.allocator();
         h.home = try a.dupe(u8, buf[0..try h.tmp.dir.realPath(testing.io, &buf)]);
-        h.root = try std.fmt.allocPrint(a, "{s}/.mlx-serve/tune", .{h.home});
+        h.root = try std.fmt.allocPrint(a, "{s}/.lesto/tune", .{h.home});
     }
 
     fn deinit(h: *Harness) void {
@@ -2375,7 +2375,7 @@ test "tune cli: --idle-minutes takes a whole number of at least 1" {
 }
 
 test "tune cli: the plist" {
-    const t = try plistText(testing.allocator, "/opt/lesto/bin/lesto", 7, "/h/.mlx-serve/tune/agent.log");
+    const t = try plistText(testing.allocator, "/opt/lesto/bin/lesto", 7, "/h/.lesto/tune/agent.log");
     defer testing.allocator.free(t);
     try testing.expect(std.mem.indexOf(u8, t, "<key>Label</key>\n\t<string>com.lestoengine.lesto.tune</string>") != null);
     try testing.expect(std.mem.indexOf(u8, t, "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/opt/lesto/bin/lesto</string>\n\t\t<string>tune</string>\n\t\t<string>--agent</string>\n\t\t<string>--idle-minutes</string>\n\t\t<string>7</string>\n\t</array>") != null);
@@ -2383,8 +2383,8 @@ test "tune cli: the plist" {
     try testing.expect(std.mem.indexOf(u8, t, "<key>KeepAlive</key>\n\t<false/>") != null);
     try testing.expect(std.mem.indexOf(u8, t, "<key>ProcessType</key>\n\t<string>Standard</string>") != null);
     try testing.expect(std.mem.indexOf(u8, t, "Background") == null);
-    try testing.expect(std.mem.indexOf(u8, t, "<key>StandardOutPath</key>\n\t<string>/h/.mlx-serve/tune/agent.log</string>") != null);
-    try testing.expect(std.mem.indexOf(u8, t, "<key>StandardErrorPath</key>\n\t<string>/h/.mlx-serve/tune/agent.log</string>") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "<key>StandardOutPath</key>\n\t<string>/h/.lesto/tune/agent.log</string>") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "<key>StandardErrorPath</key>\n\t<string>/h/.lesto/tune/agent.log</string>") != null);
     try testing.expectEqual(std.mem.count(u8, t, "<dict>"), std.mem.count(u8, t, "</dict>"));
     try testing.expectEqual(std.mem.count(u8, t, "<array>"), std.mem.count(u8, t, "</array>"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, t, "<dict>"));
@@ -2587,7 +2587,7 @@ test "tune cli: --show reads the table and the progress file" {
     const ls = lines.items;
     try testing.expect(ls.len > 14);
     try testing.expect(std.mem.startsWith(u8, ls[0], "[tune] table: "));
-    try testing.expect(std.mem.indexOf(u8, ls[0], "/.mlx-serve/tune/kernel-plans.json (valid)") != null);
+    try testing.expect(std.mem.indexOf(u8, ls[0], "/.lesto/tune/kernel-plans.json (valid)") != null);
     for (std.enums.values(kernel_table.KeyField), 1..) |f, i| {
         try testing.expect(std.mem.startsWith(u8, ls[i], try std.fmt.allocPrint(a, "[tune] key {s}: matches", .{@tagName(f)})));
     }
@@ -2876,7 +2876,7 @@ test "tune cli: the bootout verdict" {
 test "tune cli: --background carries a custom table path and refuses the off switch" {
     const with = try plistTextWith(testing.allocator, "/opt/lesto", 5, "/h/agent.log", "/x/a&b.json");
     defer testing.allocator.free(with);
-    try testing.expect(contains(with, "\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>MLX_SERVE_KERNEL_TABLE</key>\n\t\t<string>/x/a&amp;b.json</string>\n\t</dict>\n</dict>\n</plist>\n"));
+    try testing.expect(contains(with, "\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>LESTO_KERNEL_TABLE</key>\n\t\t<string>/x/a&amp;b.json</string>\n\t</dict>\n</dict>\n</plist>\n"));
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, with, "<dict>"));
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, with, "</dict>"));
     const without = try plistText(testing.allocator, "/opt/lesto", 5, "/h/agent.log");
@@ -2891,7 +2891,7 @@ test "tune cli: --background carries a custom table path and refuses the off swi
         var e = h.env();
         e.engine.table_switch = sw;
         try testing.expectEqual(@as(u8, 2), h.run(e, &.{"--background"}));
-        try testing.expect(contains(h.output(), "--background refused: MLX_SERVE_KERNEL_TABLE is off"));
+        try testing.expect(contains(h.output(), "--background refused: LESTO_KERNEL_TABLE is off"));
         try testing.expect(!fileExists(plist));
         try testing.expect(!fileExists(h.root));
     }
@@ -2900,7 +2900,7 @@ test "tune cli: --background carries a custom table path and refuses the off swi
     e.engine.table_switch = .{ .path = custom };
     try testing.expectEqual(@as(u8, 0), h.run(e, &.{"--background"}));
     const text = try readAll(h.arena.allocator(), plist);
-    try testing.expect(contains(text, try std.fmt.allocPrint(h.arena.allocator(), "<key>MLX_SERVE_KERNEL_TABLE</key>\n\t\t<string>{s}</string>", .{custom})));
+    try testing.expect(contains(text, try std.fmt.allocPrint(h.arena.allocator(), "<key>LESTO_KERNEL_TABLE</key>\n\t\t<string>{s}</string>", .{custom})));
     try testing.expectEqual(@as(u32, 0o600), try modeOf(plist));
     try testing.expectEqual(@as(u32, 0o600), try modeOf(h.path("agent.log")));
 }
@@ -3151,7 +3151,7 @@ test "tune cli: a relative custom table path reaches the plist absolute" {
     var e = h.env();
     e.engine.table_switch = .{ .path = "plans-rel.json" };
     try testing.expectEqual(@as(u8, 0), h.run(e, &.{ "--print-plist-for-test", "/opt/lesto" }));
-    try testing.expect(contains(h.output(), try std.fmt.allocPrint(a, "<key>MLX_SERVE_KERNEL_TABLE</key>\n\t\t<string>{s}/plans-rel.json</string>", .{cwd})));
+    try testing.expect(contains(h.output(), try std.fmt.allocPrint(a, "<key>LESTO_KERNEL_TABLE</key>\n\t\t<string>{s}/plans-rel.json</string>", .{cwd})));
     // an absolute path passes as it is
     const abs = try std.fmt.allocPrint(a, "{s}/plans.json", .{h.home});
     e.engine.table_switch = .{ .path = abs };
@@ -4020,7 +4020,7 @@ test "tune cli: reserved names are compared ignoring case" {
     try testing.expectEqual(@as(u8, 2), h.run(e, &.{"--reset"}));
     try testing.expect(contains(h.output(), "names the tuner's own tune.log;"));
     // a parent spelled in another case names the same folder on a case-insensitive volume
-    const upper_root = try std.fmt.allocPrint(a, "{s}/.MLX-SERVE/TUNE", .{h.home});
+    const upper_root = try std.fmt.allocPrint(a, "{s}/.LESTO/TUNE", .{h.home});
     if (fileExists(upper_root)) {
         try testing.expectEqualStrings("tune.log", tableCollision(try std.fmt.allocPrint(a, "{s}/tune.log", .{upper_root}), h.root) orelse "none");
     }

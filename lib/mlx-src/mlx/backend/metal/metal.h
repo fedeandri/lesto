@@ -28,6 +28,9 @@ MLX_API const
 MLX_API void set_metallib_path(const std::string& path);
 MLX_API const std::string& get_metallib_path();
 
+/** Lesto: process-wide count of honored quantized matmul pins, including unsplit (1). */
+MLX_API uint64_t qmm_split_k_pin_dispatches();
+
 /** Lesto (lab row lrx1): the row-exact multi-row qmv kernels' switches for a test or a microbench. enabled -1
  * reads MLX_LESTO_QMV_FAST_ROWS, 0 off, 1 on; rps 0 reads MLX_LESTO_QMV_ROWS_RPS, else 1, 2 or 4 results per
  * simdgroup (other values read as 4). Process-wide, read when a quantized matmul is evaluated. */

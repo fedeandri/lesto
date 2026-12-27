@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -107,6 +108,20 @@ class ParserTests(unittest.TestCase):
             self.assertIn("`Answer: <", prompt)
             self.assertNotIn(chr(0x2014), prompt)
         self.assertIsNone(re.search(r"Answer: [0-9A-J]", quality.MATH_PROMPT + quality.KNOW_PROMPT))
+
+
+class MethodPin(unittest.TestCase):
+    """The prompts, the items' order and the scoring as they were for each QUALITY_METHOD. When this fails: raise QUALITY_METHOD
+    if a prompt, an item, a request or a score can differ, then store the new hash. run_quality and post_stream are pinned
+    whole, since they send the requests: a change there that alters none of the four only stores a new hash."""
+    HASHES = {1: "f19e7a14b723dccc0e630c59adb00684b474aa5173e63038f61d86d683e52328"}
+    FUNCTIONS = ('last_line', 'parse_math', 'parse_know', 'score_math', 'score_know', 'build_prompt', 'score_item', 'seed_order', 'load_items', 'run_quality')
+    VALUES = ('SEED', 'PARTS', 'MAX_TOKENS', 'MATH_ANSWER', 'KNOW_ANSWER', 'MATH_PROMPT', 'KNOW_PROMPT', 'KNOW_OPTIONS')
+
+    def test_scoring_code_matches_its_method_number(self):
+        text = "".join(inspect.getsource(getattr(quality, n)) for n in self.FUNCTIONS)
+        text += inspect.getsource(quality.load_bench().post_stream) + json.dumps([getattr(quality, n) for n in self.VALUES])
+        self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), self.HASHES.get(quality.QUALITY_METHOD))
 
 
 class IntervalTests(unittest.TestCase):
@@ -310,6 +325,10 @@ class RunTests(Cache):
         for key in ("chip", "gpu_cores", "memory_gb", "macos", "method", "run_id", "started_utc", "finished_utc", "checkpoint_fingerprint", "tool_sha256", "dropped"):
             self.assertIn(key, meta)
         self.assertEqual(meta["method"], 3)
+        self.assertIs(type(meta["quality_method"]), int)
+        self.assertEqual(meta["quality_method"], 1)
+        self.assertEqual(meta["tool_sha256"], sha(SCRIPT.read_bytes()))
+        self.assertIn(meta["tool_sha256"], p.stdout)
         self.assertEqual(meta["dropped"], {})
         self.assertEqual(meta["timing"]["math"]["items"], 6)
         self.assertTrue(meta["run_id"].startswith("quality-s0-"))
@@ -399,10 +418,10 @@ class RunTests(Cache):
         # a controlled shell: the four kept variables at known values, plus switches that must never reach the server
         path = "/usr/sbin:/usr/bin:/bin"  # values unlike the real shell's, so a kept variable can only come from the controlled one
         shell = {"PATH": path, "HOME": "/controlled/home", "TMPDIR": "/controlled/tmp", "USER": "quality-test",
-                 "MLX_SERVE_HEAD_SHORTLIST": "1", "SPEC_GATE_WARMUP": "3", "MLX_LESTO_X": "1", "MLX_MAX_OPS_PER_BUFFER": "0",
+                 "LESTO_HEAD_SHORTLIST": "1", "SPEC_GATE_WARMUP": "3", "MLX_LESTO_X": "1", "MLX_MAX_OPS_PER_BUFFER": "0",
                  "LC_ALL": "en_US.UTF-8"}
         expected = {"PATH": path, "HOME": "/controlled/home", "TMPDIR": "/controlled/tmp", "USER": "quality-test",
-                    "LC_ALL": "C", "MLX_SERVE_KERNEL_TABLE": "off"}
+                    "LC_ALL": "C", "LESTO_KERNEL_TABLE": "off"}
         with mock.patch.object(self, "config", config), mock.patch.object(subprocess, "Popen", popen), \
                 mock.patch.dict(os.environ, shell, clear=True):  # only the controlled shell: nothing else can reach a server
             p, out, starts = self.counting_starts("--n", "math=1,know=1", "--previous", sys.executable, version_lines=lines)
@@ -594,7 +613,9 @@ class PairTests(unittest.TestCase):
         folder.mkdir()
         (folder / "quality-items.json").write_text(json.dumps({"run_id": name, "smoke": smoke, "items": items}))
         if meta is not None:
-            keys = {"engine": "lesto-ref", "engine_command": "{lesto} serve --model {model} --port {port}", "lesto_sha": "c074bb80", "prompts_sha256": "p" * 64, "tool_sha256": "t" * 64, "sets_sha256": "s" * 64, "checkpoint": "standard", "checkpoint_fingerprint": "f" * 64}
+            keys = {"engine": "lesto-ref", "engine_command": "{lesto} serve --model {model} --port {port}", "lesto_sha": "c074bb80",
+                    "prompts_sha256": "p" * 64, "tool_sha256": "t" * 64, "quality_method": 1, "sets_sha256": "s" * 64,
+                    "checkpoint": "standard", "checkpoint_fingerprint": "f" * 64}
             keys.update({} if meta is True else meta)
             (folder / "meta.json").write_text(json.dumps({k: v for k, v in keys.items() if v is not None}))
         return folder
@@ -730,9 +751,9 @@ class PairTests(unittest.TestCase):
         p = self.pair(self.side("cand", cand), self.side("ref", ref), "--no-verdict")
         self.assertEqual(p.returncode, 0, p.stdout)
 
-    def test_different_prompts_or_tool_refuse(self):
+    def test_different_prompts_or_sets_refuse(self):
         cand, ref = self.equal_sides()
-        for key in ("prompts_sha256", "tool_sha256", "sets_sha256"):
+        for key in ("prompts_sha256", "sets_sha256"):
             p = self.pair(self.side(f"c-{key}", cand, meta={key: "x" * 64}), self.side(f"r-{key}", ref))
             self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
             self.assertEqual(p.stdout.strip(), f"SAME QUALITY NONE ({key} differs: candidate {'x' * 12}, reference {key[0] * 12})")
@@ -740,6 +761,32 @@ class PairTests(unittest.TestCase):
             self.assertEqual(q.returncode, 2, q.stdout)
             self.assertTrue(q.stdout.startswith("NOT PAIRED ("), q.stdout)
             self.assertNotIn("SAME QUALITY", q.stdout)
+
+    def test_quality_method_not_tool_version(self):
+        cand, ref = self.equal_sides()
+        current = self.side("current", cand)
+        other = self.side("other", ref, meta={"tool_sha256": "a" * 64})
+        self.assertIn("SAME QUALITY PASS", self.pair(current, other).stdout)
+        for i, method in enumerate((True, 1.0, "1", 2)):
+            different = self.side(f"method{i}", ref, meta={"quality_method": method})
+            for extra in ([], ["--no-verdict"]):
+                result = self.pair(current, different, *extra)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("quality_method", result.stdout)
+
+    def test_only_the_two_known_legacy_tools_are_method_one(self):
+        cand, ref = self.equal_sides()
+        current = self.side("current", cand)
+        for i, digest in enumerate(("08f206040b052a3bab24a378ec940ddb47ec1fed6ccd3aa04a76630ff9a54e50",
+                                    "000618b29f4e088eeddb7ce925642b7befc0a3412026379220b4ca78ee851d6c")):
+            legacy = self.side(f"legacy{i}", ref, meta={"quality_method": None, "tool_sha256": digest})
+            self.assertIsNone(quality.same_method_problem(current, legacy))
+            self.assertIsNone(quality.same_method_problem(legacy, current))
+            explicit = self.side(f"explicit{i}", ref, meta={"quality_method": False, "tool_sha256": digest})
+            self.assertIsNotNone(quality.same_method_problem(current, explicit))
+            unknown = self.side(f"unknown{i}", ref, meta={"quality_method": None, "tool_sha256": digest[:-1] + "a"})
+            self.assertIsNotNone(quality.same_method_problem(current, unknown))
+            self.assertIsNotNone(quality.same_method_problem(unknown, unknown))
 
     def test_a_side_without_the_keys_or_without_meta_refuses(self):
         cand, ref = self.equal_sides()

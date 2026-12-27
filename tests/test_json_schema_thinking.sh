@@ -8,7 +8,7 @@
 
 set -u
 
-MODEL=${1:-~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}
+MODEL=${1:-~/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}
 PORT=${2:-8137}
 BASE="http://127.0.0.1:$PORT"
 PASS=0
@@ -23,7 +23,7 @@ if [ ! -x "./zig-out/bin/lesto" ]; then
 fi
 command -v jq >/dev/null 2>&1 || { echo "FAIL: jq is required"; exit 1; }
 
-LOG=/tmp/mlx-serve-json-schema-thinking.log
+LOG=/tmp/lesto-json-schema-thinking.log
 ./zig-out/bin/lesto serve --port $PORT --host 127.0.0.1 --log-level info \
     --model "$MODEL" >"$LOG" 2>&1 &
 SERVER_PID=$!
@@ -47,7 +47,7 @@ PROMPT="A basket starts with 17 apples. Six are removed, then three groups of tw
 
 echo "=== /v1/chat/completions: reasoning_effort + json_schema, non-stream ==="
 BODY=$(curl -s -m 300 "$BASE/v1/chat/completions" -H "Content-Type: application/json" -d "{
-    \"model\": \"mlx-serve\", \"max_tokens\": 512, \"temperature\": 0, \"stream\": false,
+    \"model\": \"lesto\", \"max_tokens\": 512, \"temperature\": 0, \"stream\": false,
     \"reasoning_effort\": \"medium\",
     \"response_format\": {\"type\": \"json_schema\", \"json_schema\": {\"name\": \"answer\", \"strict\": true, \"schema\": $SCHEMA}},
     \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}]
@@ -62,7 +62,7 @@ fi
 
 echo "=== /v1/chat/completions: same request, stream ==="
 STREAM=$(curl -s -m 300 -N "$BASE/v1/chat/completions" -H "Content-Type: application/json" -d "{
-    \"model\": \"mlx-serve\", \"max_tokens\": 512, \"temperature\": 0, \"stream\": true,
+    \"model\": \"lesto\", \"max_tokens\": 512, \"temperature\": 0, \"stream\": true,
     \"reasoning_effort\": \"low\",
     \"response_format\": {\"type\": \"json_schema\", \"json_schema\": {\"name\": \"answer\", \"strict\": true, \"schema\": $SCHEMA}},
     \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}]
@@ -76,7 +76,7 @@ fi
 
 echo "=== /v1/chat/completions: finite reasoning budget + json_schema, stream ==="
 STREAM=$(curl -s -m 300 -N "$BASE/v1/chat/completions" -H "Content-Type: application/json" -d "{
-    \"model\": \"mlx-serve\", \"max_tokens\": 512, \"temperature\": 0, \"stream\": true,
+    \"model\": \"lesto\", \"max_tokens\": 512, \"temperature\": 0, \"stream\": true,
     \"enable_thinking\": true, \"reasoning_budget_tokens\": 256,
     \"response_format\": {\"type\": \"json_schema\", \"json_schema\": {\"name\": \"answer\", \"strict\": true, \"schema\": $SCHEMA}},
     \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}]
@@ -95,7 +95,7 @@ fi
 for STREAMING in false true; do
     echo "=== /v1/chat/completions: reasoning exhausts max_tokens, stream=$STREAMING ==="
     BODY=$(curl -s -m 300 -N "$BASE/v1/chat/completions" -H "Content-Type: application/json" -d "{
-        \"model\": \"mlx-serve\", \"max_tokens\": 64, \"temperature\": 0, \"stream\": $STREAMING,
+        \"model\": \"lesto\", \"max_tokens\": 64, \"temperature\": 0, \"stream\": $STREAMING,
         \"enable_thinking\": true, \"reasoning_budget_tokens\": -1,
         \"stream_options\": {\"include_usage\": true},
         \"response_format\": {\"type\": \"json_schema\", \"json_schema\": {\"name\": \"answer\", \"strict\": true, \"schema\": $SCHEMA}},

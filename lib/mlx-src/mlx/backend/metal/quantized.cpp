@@ -502,6 +502,7 @@ static constexpr int QMV_ROWS_LO_KINDS = 5;
 static std::atomic<uint64_t> qmv_rows_lo_kind_dispatched[QMV_ROWS_LO_KINDS][2] = {};
 // Configuration C14: dispatches of the served multi-row choice by path (0 plain, 1 fast); each also counts in its kind.
 static std::atomic<uint64_t> qmv_rows_served_dispatched[2] = {0, 0};
+static std::atomic<uint64_t> qmm_split_k_pin_dispatched{0};
 // Lab row lrx2k: MLX_LESTO_QMV_PIPELINE_LOG=1 prints each quantized qmv pipeline's maxTotalThreadsPerThreadgroup (it
 // falls when a kernel needs more registers) once per kernel name.
 static void log_qmv_pipeline(const std::string& name, MTL::ComputePipelineState* k) {
@@ -528,6 +529,9 @@ static void log_qmv_pipeline(const std::string& name, MTL::ComputePipelineState*
 }
 
 namespace metal {
+uint64_t qmm_split_k_pin_dispatches() {
+  return qmm_split_k_pin_dispatched.load();
+}
 uint64_t qmv_stock_fast_dispatches() {
   return qmv_stock_fast_dispatched.load();
 }
@@ -592,7 +596,7 @@ bool qmv_fast_rows(
   }
   // The same fast/plain choice qmv() makes for one vector.
   const bool fast_path = N % 8 == 0 && K % qmv_fast_k_alignment(bits) == 0;
-  // Configuration C15 (the primitive's served_rows_, set by Lesto under MLX_SERVE_VERIFY_QMV_ROWS=1; on row/c14s it was
+  // Configuration C15 (the primitive's served_rows_, set by Lesto under LESTO_VERIFY_QMV_ROWS=1; on row/c14s it was
   // C14's lrx2t pick): a bf16 4-bit group-64 product of 2 or 3 rows takes the per-path pick lab row lrx2r measured,
   // fixed here and independent of the environment values and test overrides below: on the fast path the load-once
   // kernel at rps 2 with the whole last block through the load-once body (kind 2, `_r_2_lo_tail`), on the plain path
@@ -719,7 +723,7 @@ bool qmv_fast_rows(
     std::fprintf(
         stderr,
         "[verify-row-qmm] fast-rows kernel engaged: %s rows=%d N=%d K=%d "
-        "rps=%d load_once=%d served=%d (on by Lesto's MLX_SERVE_VERIFY_QMV_ROWS=1 (served=1), MLX_LESTO_QMV_FAST_ROWS=1 or the lrx1 test override; off gives stock qmv, one grid row of threadgroups per input row)\n",
+        "rps=%d load_once=%d served=%d (on by Lesto's LESTO_VERIFY_QMV_ROWS=1 (served=1), MLX_LESTO_QMV_FAST_ROWS=1 or the lrx1 test override; off gives stock qmv, one grid row of threadgroups per input row)\n",
         fast ? "qmv_fast_rows" : "qmv_rows",
         M,
         N,
@@ -1423,6 +1427,13 @@ void qmm(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
+inline int qmm_k_alignment(int group_size) {
+  // Each partition needs whole quantization groups and whole BK=32 tiles.
+  // qmm_t_splitk does not bound K, so smaller tiles (e.g. nvfp4's group
+  // size of 16) would over-read into the next partition.
+  return std::max(group_size, 32);
+}
+
 void qmm_splitk(
     const array& x,
     const array& w,
@@ -1436,24 +1447,20 @@ void qmm_splitk(
     int K,
     metal::Device& d,
     const Stream& s,
-    const std::string& mode) {
-  // Choose split_k to target ~512 threadgroups
+    const std::string& mode,
+    int split_k) {
   int bm = 32, bn = 32;
   int n_tiles = (N + bn - 1) / bn;
   int m_tiles = (M + bm - 1) / bm;
-  int current_tgs = n_tiles * m_tiles;
-  int split_k = std::max(1, 512 / current_tgs);
 
-  // Each K partition must be a whole number of BK-wide (32) K-tiles as well as
-  // whole quantization groups. The qmm_t_splitk kernels tile K by BK=32 and do
-  // not bound the K dimension, so a partition smaller than BK (e.g. nvfp4's
-  // group_size=16) would over-read into the next group's weights/scales.
-  int k_align = group_size > 32 ? group_size : 32;
-  split_k = std::min(split_k, K / k_align);
-
-  // Ensure K divides evenly by split_k * k_align
-  while (split_k > 1 && (K % (split_k * k_align) != 0)) {
-    split_k--;
+  if (split_k == 0) {
+    // Stock dispatch targets ~512 threadgroups.
+    int k_align = qmm_k_alignment(group_size);
+    int current_tgs = n_tiles * m_tiles;
+    split_k = std::min(std::max(1, 512 / current_tgs), K / k_align);
+    while (split_k > 1 && (K % (split_k * k_align) != 0)) {
+      split_k--;
+    }
   }
   if (split_k <= 1) {
     return qmm(
@@ -2214,11 +2221,32 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto mode = quantization_mode_to_string(mode_);
   // It is a matrix matrix product.
   if (M >= vector_limit) {
-    // Use split-K qmm for small M with transposed weights (non-batched only)
+    // Select the K split (including unsplit) for unbatched transposed weights.
     int B = out.size() / M / N;
     if (transpose_ && B == 1) {
+      // Check the partition size without multiplying an arbitrary pin by
+      // the alignment. Invalid pins fall back to the full stock heuristic.
+      const int pin = split_k_pin_;
+      const bool pinned = pin > 0 && M >= 64 && pin <= K && K % pin == 0 &&
+          (K / pin) % qmm_k_alignment(group_size_) == 0;
       qmm_splitk(
-          x, w, scales, biases, out, group_size_, bits_, M, N, K, d, s, mode);
+          x,
+          w,
+          scales,
+          biases,
+          out,
+          group_size_,
+          bits_,
+          M,
+          N,
+          K,
+          d,
+          s,
+          mode,
+          pinned ? pin : 0);
+      if (pinned) {
+        qmm_split_k_pin_dispatched.fetch_add(1);
+      }
       return;
     }
     qmm(x,

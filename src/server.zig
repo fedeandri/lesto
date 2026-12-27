@@ -1,5 +1,6 @@
 const std = @import("std");
 const keep_warm = @import("keep_warm.zig");
+const keep_resident = @import("keep_resident.zig");
 const crt = @import("crt.zig");
 const builtin = @import("builtin");
 const mlx = @import("mlx.zig");
@@ -7,6 +8,7 @@ const transformer_mod = @import("transformer.zig");
 const kv_quant_mod = @import("kv_quant.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const generate_mod = @import("generate.zig");
+const dense_ne = @import("dense_ne.zig");
 const generation_settings = @import("generation_settings.zig");
 const drafter_mod = @import("drafter.zig");
 const chat_mod = @import("chat.zig");
@@ -28,7 +30,7 @@ const Generator = generate_mod.Generator;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
 /// Global flag set by signal handler for graceful shutdown.
-var shutdown_requested = std.atomic.Value(bool).init(false);
+const shutdown_requested = &dense_ne.server_stop;
 /// Number of live per-connection threads. Incremented before each spawn,
 /// decremented when the thread's handler returns. On shutdown, `serve` waits
 /// for this to reach 0 before returning (which runs `scheduler.deinit`) — a
@@ -591,7 +593,7 @@ fn payloadTooLargeMessage(buf: []u8, got: usize, cap: usize) []const u8 {
 }
 
 pub const RequestModel = union(enum) {
-    /// A registered id, or "" / "lesto" / "mlx-serve" (the default; "mlx-serve" is the old name), passed through.
+    /// A registered id, or "" / "lesto" (the default), passed through.
     id: []const u8,
     /// Not registered: dispatch serves the default so SDK names like "gpt-4" work.
     unknown_name,
@@ -607,7 +609,7 @@ var g_model_aliases: model_settings_mod.Cache = .{ .path = "" };
 /// alias. Dispatch reads this. The registry is
 /// NOT locked here.
 fn resolveRequestModelId(registry: *ModelRegistry, aliases: *model_settings_mod.Cache, id: []const u8) RequestModel {
-    if (id.len == 0 or std.mem.eql(u8, id, "lesto") or std.mem.eql(u8, id, "mlx-serve")) return .{ .id = id };
+    if (id.len == 0 or std.mem.eql(u8, id, "lesto")) return .{ .id = id };
     if (registry.peek(id)) |e| return .{ .id = e.id };
     // A path is never an SDK marketing name, and a default-model answer to it
     // would serve a pack that failed to load with another model's weights.
@@ -677,14 +679,15 @@ pub const PREFIX_CACHE_MEM_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
 /// Set by `--prefix-cache-mem`: an operator's number is used as given, even when it equals the default.
 pub var prefix_cache_mem_explicit = false;
 
+/// Bytes one cached session at `ctx_tokens` holds: its KV and state. A cached session has shed
+/// its wide prefill buffers in `compactAfterPrefill`, so its ring holds keep + ring_slack.
+pub fn oneSessionEntryBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ctx_tokens: u64) u64 {
+    return sessionBytesAtChunk(config, kv_bits, ctx_tokens, model_mod.ModelConfig.ring_slack);
+}
+
 /// The hot-cache ask when nobody named one: one session at the working context, never under
 /// 2 GB. Below one session the cache keeps only a prefix of the longest conversations, the
 /// ones whose reuse saves the most prefill. Any other ask (an operator's, an embedder's) stands.
-/// Bytes one cached session at `ctx_tokens` holds: its KV and state.
-pub fn oneSessionEntryBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ctx_tokens: u64) u64 {
-    return sessionBytesPerToken(config, kv_bits) *| ctx_tokens;
-}
-
 pub fn defaultPrefixCacheAsk(requested: u64, explicit: bool, session_kv: u64) u64 {
     if (explicit or requested != PREFIX_CACHE_MEM_DEFAULT) return requested;
     return @max(requested, session_kv);
@@ -716,7 +719,7 @@ pub fn clearResolvedPrefixCacheMem() void {
 
 /// SSD tier for the hot prefix cache (`--prefix-cache-disk`). Committed KV
 /// prefixes persist as chunked safetensors under
-/// `~/.mlx-serve/kv-cache/<model-fingerprint>` and are restored across RAM
+/// `~/.lesto/kv-cache/<model-fingerprint>` and are restored across RAM
 /// evictions AND server restarts instead of recomputed — a cold 30-50 s
 /// long-context TTFT becomes a bounded SSD read. LRU-evicted to this byte
 /// budget.
@@ -1310,7 +1313,7 @@ fn loopTrimmedIds(ids: []const u32, start: ?usize) []const u32 {
     return ids[0..s];
 }
 
-/// Debug-only corpus-harvest aid (`MLX_SERVE_RAW_DUMP_FILE`). Appends ONE framed
+/// Debug-only corpus-harvest aid (`LESTO_RAW_DUMP_FILE`). Appends ONE framed
 /// record per tools request: the DECLARED TOOLS SCHEMA and the raw pre-parse text
 /// together, written at the one site where both are in scope. Correlating them
 /// any other way is unsound — the debug log truncates lines at 16 KB (so a large
@@ -1480,6 +1483,17 @@ const StartupResponder = struct {
     }
 };
 
+fn installShutdownHandlers() void {
+    // Install signal handlers for graceful shutdown.
+    const sigact = std.posix.Sigaction{
+        .handler = .{ .handler = signalHandler },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.INT, &sigact, null);
+    std.posix.sigaction(std.posix.SIG.TERM, &sigact, null);
+}
+
 pub fn serve(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -1494,13 +1508,16 @@ pub fn serve(
     cfg: ServerConfig,
 ) !void {
     server_config = cfg;
+    // The setup gate precedes Scheduler.init returning. SIGTERM must
+    // interrupt it even before the ordinary accept loop exists.
+    if (dense_ne.enabled) installShutdownHandlers();
     // Before `Scheduler.init`: that call is the model load and every load-time bill inside it
     // asks for the KV width.
     configured_kv_quant = load_params.kv_quant_config;
     defer configured_kv_quant = null;
 
     // ── Phase A1: spin up the scheduler. Its inference thread does the
-    //    Transformer/vision/drafter load, JIT compile, and warmup before
+    //    Transformer/drafter load, JIT compile, and warmup before
     //    `Scheduler.init` returns. From this point on, mlx ops are bound
     //    to the inference thread's GPU stream.
     // Bound before the startup load, which can take minutes:
@@ -1511,18 +1528,16 @@ pub fn serve(
         return err;
     };
     defer server.deinit(io);
-    var startup: StartupResponder = .{ .server = &server, .registry = load_params.registry, .allocator = allocator, .io = io };
-    if (!load_params.no_initial_load) startup.start();
-    defer startup.stop();
-
-    var scheduler = try scheduler_mod.Scheduler.init(
-        allocator,
-        io,
-        load_params,
-        max_concurrent,
-    );
+    // Join the responder before either handoff or teardown, including a
+    // stop that raced the last part of Scheduler.init.
+    var scheduler = boot: {
+        var startup: StartupResponder = .{ .server = &server, .registry = load_params.registry, .allocator = allocator, .io = io };
+        if (!load_params.no_initial_load) startup.start();
+        defer startup.stop();
+        break :boot try scheduler_mod.Scheduler.init(allocator, io, load_params, max_concurrent);
+    };
     defer scheduler.deinit();
-    startup.stop();
+    if (shutdown_requested.load(.acquire)) return;
     global_scheduler = scheduler;
     defer global_scheduler = null;
     // The inference thread's evict-or-refuse hook (#353); the scheduler has no server import.
@@ -1621,14 +1636,7 @@ pub fn serve(
     } else {
         log.info("Concurrency: --max-concurrent={d}, batched decode off (arch: {s}); concurrent requests interleave serially\n", .{ max_concurrent, config.model_type });
     }
-    // Install signal handlers for graceful shutdown.
-    const sigact = std.posix.Sigaction{
-        .handler = .{ .handler = signalHandler },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(std.posix.SIG.INT, &sigact, null);
-    std.posix.sigaction(std.posix.SIG.TERM, &sigact, null);
+    if (!dense_ne.enabled) installShutdownHandlers();
 
     // Freeze the auto-context NOW, at startup, while the model is freshly
     // loaded and nothing else has taken RAM. Clients read this number once
@@ -1678,7 +1686,7 @@ pub fn serve(
         scheduler.drafter_block_size >= 1 and scheduler.drafter_block_size <= 3 and
         transformer_mod.decodeLanesSwitch(config.isMoe()))
     {
-        log.info("[decode-lanes] on: a drafting request's one-row decode takes the verify lanes (MLX_SERVE_DECODE_LANES, with MLX_SERVE_VERIFY_QMV_ROWS=0)\n", .{});
+        log.info("[decode-lanes] on: a drafting request's one-row decode takes the verify lanes (LESTO_DECODE_LANES, with LESTO_VERIFY_QMV_ROWS=0)\n", .{});
     }
     log.info("\nServer listening on http://{s}:{d}\n", .{ host, port });
     if (g_api_key != null) {
@@ -1707,6 +1715,8 @@ pub fn serve(
         });
     }
 
+    const resident_thread = keep_resident.start(io);
+    defer if (resident_thread) |t| keep_resident.stop(t);
     while (!shutdown_requested.load(.acquire)) {
         // Poll with 1-second timeout so we can check shutdown flag
         const ready = socketReadable(server.socket.handle, 1000) catch |err| {
@@ -2049,6 +2059,9 @@ fn handleConnection(
         return;
     }
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) {
+        if (dense_ne.enabled and (shutdown_requested.load(.acquire) or
+            (if (global_scheduler) |sch| sch.denseLoading() else false)))
+            return sendResponse(stream, "503 Service Unavailable", "application/json", "{\"status\":\"loading\"}");
         if (mlx.gpuContextLost()) return sendResponse(stream, "503 Service Unavailable", "application/json", "{\"status\":\"cuda context lost\"}");
         log.debug("GET  /health -> 200\n", .{});
         try sendResponse(stream, "200 OK", "application/json", "{\"status\":\"ok\"}");
@@ -2516,7 +2529,7 @@ pub fn mlxCacheLimitBytes(total_ram: u64) u64 {
     return @max(2 * GB, @min(8 * GB, total_ram / 16));
 }
 
-/// PURE: resolve the cap from `MLX_SERVE_CACHE_LIMIT` (bytes) over the
+/// PURE: resolve the cap from `LESTO_CACHE_LIMIT` (bytes) over the
 /// RAM-proportional default. `0` means "leave MLX's default alone" — the
 /// same-boot A/B off-switch. Anything unparseable falls through to the default
 /// rather than silently disabling the cap.
@@ -2535,7 +2548,7 @@ pub fn mlxCacheLimitFromEnv(raw: ?[]const u8, total_ram: u64) u64 {
 ///
 /// Never RAISES a tighter existing cap: iOS boots at 384 MB.
 pub fn applyMlxCacheLimit() void {
-    const env: ?[]const u8 = if (std.c.getenv("MLX_SERVE_CACHE_LIMIT")) |p|
+    const env: ?[]const u8 = if (std.c.getenv("LESTO_CACHE_LIMIT")) |p|
         std.mem.span(p)
     else
         null;
@@ -2560,14 +2573,14 @@ pub fn staticGpuMemoryCeiling() u64 {
     return getGpuWorkingSetLimit();
 }
 
-/// Diagnostic: `MLX_SERVE_GPU_CEILING_MB=N` stands in for the working-set limit in every bill
+/// Diagnostic: `LESTO_GPU_CEILING_MB=N` stands in for the working-set limit in every bill
 /// (absent or 0 = the machine's). It bounds the guards' arithmetic, not what Metal will grant.
 pub fn applyGpuCeilingEnv() void {
-    const raw = std.c.getenv("MLX_SERVE_GPU_CEILING_MB") orelse return;
+    const raw = std.c.getenv("LESTO_GPU_CEILING_MB") orelse return;
     const mb = std.fmt.parseInt(u64, std.mem.sliceTo(raw, 0), 10) catch return;
     if (mb == 0) return;
     static_ceiling_override = mb << 20;
-    log.warn("[diag] GPU ceiling forced to {d} MB (MLX_SERVE_GPU_CEILING_MB)\n", .{mb});
+    log.warn("[diag] GPU ceiling forced to {d} MB (LESTO_GPU_CEILING_MB)\n", .{mb});
 }
 
 /// THE ceiling helper: `available`, `/props`, the hot-cache clamp, the auto-context pin and the
@@ -2700,11 +2713,11 @@ pub fn prefillTransientReserveAtKv(
 
 var ctx_bar_cached: ?bool = null;
 
-/// `MLX_SERVE_PREFILL_CHUNK_CTX_BAR=0` restores the share-only rung cap.
+/// `LESTO_PREFILL_CHUNK_CTX_BAR=0` restores the share-only rung cap.
 pub fn ctxBarEnabled() bool {
     if (ctx_bar_cached) |v| return v;
     const v = blk: {
-        const raw = std.c.getenv("MLX_SERVE_PREFILL_CHUNK_CTX_BAR") orelse break :blk true;
+        const raw = std.c.getenv("LESTO_PREFILL_CHUNK_CTX_BAR") orelse break :blk true;
         break :blk !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0");
     };
     ctx_bar_cached = v;
@@ -2730,26 +2743,20 @@ const HOT_CACHE_FLOOR_BYTES: u64 = 1024 * 1024 * 1024;
 /// PURE: the widest prefill chunk THIS machine can afford for THIS model.
 ///
 /// The chunk multiplies the biggest term in the memory bill, and until now
-/// nothing tied it to the machine: `--prefill-chunk` defaults to 8192, the app
-/// never passes the flag, so a 16 GB Mac reserved the same 5-7 GB MLP envelope
-/// a 128 GB one does. Measured on a 16 GB profile (a 7B 4-bit model, weights
-/// 3.80 GB against an 11.9 GB Metal ceiling): the reserve at chunk 8192 alone
-/// exceeded what was left after the weights, so the sizer reported 1024 tokens
-/// and the admission guard refused a 10k-token prompt for "needing" 9.2 GB —
-/// a prompt whose measured peak is 2.39 GB. Stepping to chunk 512 costs prefill
-/// throughput and buys 22k tokens of context back.
+/// nothing tied it to the machine: `--prefill-chunk` defaults to 8192 (2048 on
+/// Gemma 4 26B-A4B), the app never passes the flag, so a 16 GB Mac reserved the
+/// same 5-7 GB MLP envelope a 128 GB one does. Measured on a 16 GB profile (a 7B
+/// 4-bit model, weights 3.80 GB against an 11.9 GB Metal ceiling): the reserve
+/// at chunk 8192 alone exceeded what was left after the weights, so the sizer
+/// reported 1024 tokens and the admission guard refused a 10k-token prompt for
+/// "needing" 9.2 GB, a prompt whose measured peak is 2.39 GB. Stepping to chunk
+/// 512 costs prefill throughput and buys 22k tokens of context back.
 ///
 /// Never raises anything: `effectivePrefillChunk` takes the MIN of this and the
 /// launch chunk, and an explicit `--prefill-chunk` outranks it entirely.
 ///
-/// It does not read the hot-cache ask: the clamp downstream subtracts this chunk's reserve
-/// from the cache's headroom, so feeding the ask in here was non-monotone (a bigger
-/// `--prefix-cache-mem` stepped the chunk down and handed the cache MORE bytes). The chunk is
-/// sized against the serving budget alone; the cache is the residual claimant. `ctx_kv_bytes`
-/// is the KV a pinned context has already spoken for (0 under auto-context).
-/// The byte cap one prefill forward's transient may claim, and the one place the sizer's two
-/// changes (dropping the ask, adding the ctx bar) are gated by arch; every other arch keeps
-/// the previous arithmetic. `MLX_SERVE_PREFILL_CHUNK_CTX_BAR=0` drops the ctx bar inside the gate.
+/// Only long-context gated models check the live session's bill at each
+/// candidate width. Ungated models reserve the hot-cache ask instead.
 pub fn prefillChunkCap(
     config: *const model_mod.ModelConfig,
     ceiling: u64,
@@ -2776,15 +2783,17 @@ pub fn resolvePrefillChunk(
     kv_bits: u64,
     ceiling: u64,
     active_mem: u64,
-    ctx_kv_bytes: u64,
+    explicit_ctx: u32,
     hot_cache_ask: u64,
 ) u32 {
-    const cap: u64 = prefillChunkCap(config, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask);
+    const top_rung: u32 = config.defaultPrefillChunk();
     for (PREFILL_CHUNK_LADDER) |chunk| {
-        if (chunk == generate_mod.WIDE_PREFILL_CHUNK and config.prefillScoreHeadDim() != 0) continue;
+        if (chunk > top_rung) continue;
+        const ctx_kv_bytes = sizerCtxKvBytes(config, kv_bits, explicit_ctx, chunk);
+        const cap = prefillChunkCap(config, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask);
         if (prefillTransientReserve(config, kv_bits, chunk) <= cap) return chunk;
     }
-    // Nothing fits the share — the model barely fits at all. Take the narrowest
+    // Nothing fits the share: the model barely fits at all. Take the narrowest
     // rung: it is the smallest bill this box can be asked for, and returning 0
     // would read as "not pinned" and hand the forward the launch width.
     return PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1];
@@ -2793,7 +2802,7 @@ pub fn resolvePrefillChunk(
 /// The width `--prefill-chunk` asked for, or 0. The bill must let it outrank the pin as the
 /// forward does: `--prefill-chunk 4096` used to run against a 512-token reserve.
 pub fn explicitPrefillChunk() u32 {
-    // `MLX_SERVE_PREFILL_CHUNK` outranks everything in `generate.effectivePrefillChunk`, so the
+    // `LESTO_PREFILL_CHUNK` outranks everything in `generate.effectivePrefillChunk`, so the
     // bill must see it too. Clamped: the env value is unbounded at its source.
     const env_w: usize = @min(generate_mod.envPrefillChunk(), @as(usize, std.math.maxInt(u32)));
     if (env_w > 0) return @intCast(env_w);
@@ -2809,12 +2818,13 @@ pub fn billedPrefillChunk(
     kv_bits: u64,
     ceiling: u64,
     active_mem: u64,
-    ctx_kv_bytes: u64,
+    explicit_ctx: u32,
     hot_cache_ask: u64,
     chunk_override: u32,
 ) u32 {
+    if (dense_ne.selected(config)) return @intCast(generate_mod.denseWidth(config, 0, false));
     if (chunk_override > 0) return chunk_override;
-    return @min(resolvePrefillChunk(config, kv_bits, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask), autoPrefillChunkCap());
+    return @min(resolvePrefillChunk(config, kv_bits, ceiling, active_mem, explicit_ctx, hot_cache_ask), autoPrefillChunkCap());
 }
 
 /// The widest chunk the auto sizer allows: unbounded, the billed size alone limits it. An
@@ -2840,11 +2850,55 @@ test "the auto prefill chunk has no cap of its own" {
     try std.testing.expectEqual(@as(u32, 4096), billedPrefillChunk(&cfg, 16, roomy, 2 << 30, 0, 0, 4096));
 }
 
-/// The context KV the chunk sizer must leave standing: the pinned context's bill under an
-/// explicit `--ctx-size`, 0 while the context is auto (the auto sizer adapts to the rung).
-pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
-    if (manualContext(config) == 0) return 0;
-    return sessionBytesPerToken(config, kv_bits) *| manualContext(config);
+/// A live ring holds keep + the candidate chunk, not the compacted cache entry.
+/// Auto context adapts to the chosen rung, so it reserves nothing here.
+pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64, explicit_ctx: u32, chunk: u32) u64 {
+    if (explicit_ctx == 0) return 0;
+    return sessionBytesAtChunk(config, kv_bits, explicit_ctx, chunk);
+}
+
+/// The prefill chunk reported by `/props`: other models report
+/// `generate.prefill_chunk_override` as before; Gemma 4 26B-A4B reports the
+/// width that runs (`LESTO_PREFILL_CHUNK` > `--prefill-chunk` >
+/// `config.pinned_prefill_chunk`, bounded by `config.defaultPrefillChunk()`
+/// and `machine_prefill_chunk_cap`).
+pub fn reportedPrefillChunk(config: *const model_mod.ModelConfig) usize {
+    if (!dense_ne.selected(config) and !config.isGemma4SlidingMoe()) return generate_mod.prefill_chunk_override;
+    return @intCast(sizingPrefillChunk(config));
+}
+
+pub const PrefillChunkLog = struct {
+    emit: bool,
+    width: usize,
+    default_width: u32,
+    lowered_by_memory: bool,
+};
+
+/// Pure summary of the load-time prefill chunk log line for `config`.
+/// Only Gemma 4 26B-A4B prints an unconditional load line stating the width
+/// that runs; every other model stays quiet unless memory sizing lowered the
+/// pin below the launch width (matching pre-change logs).
+pub fn prefillChunkLogFor(config: *const model_mod.ModelConfig) PrefillChunkLog {
+    if (config.isGemma4SlidingMoe()) {
+        const width: usize = @intCast(sizingPrefillChunk(config));
+        const default_width: u32 = config.defaultPrefillChunk();
+        const lowered = explicitPrefillChunk() == 0 and width < default_width;
+        return .{
+            .emit = true,
+            .width = width,
+            .default_width = default_width,
+            .lowered_by_memory = lowered,
+        };
+    }
+    const lowered = !generate_mod.prefill_chunk_explicit and
+        config.pinned_prefill_chunk > 0 and
+        @as(usize, config.pinned_prefill_chunk) < generate_mod.prefill_chunk_override;
+    return .{
+        .emit = lowered,
+        .width = if (lowered) @as(usize, config.pinned_prefill_chunk) else generate_mod.prefill_chunk_override,
+        .default_width = @as(u32, @intCast(@min(generate_mod.prefill_chunk_override, @as(usize, std.math.maxInt(u32))))),
+        .lowered_by_memory = lowered,
+    };
 }
 
 /// Freeze this model's prefill chunk at load, from live memory. Idempotent.
@@ -2854,6 +2908,11 @@ pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
 /// bill and the forward cannot drift.
 pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
     if (config.pinned_prefill_chunk == 0) {
+        if (dense_ne.selected(config)) {
+            config.pinned_prefill_chunk = @intCast(generate_mod.denseWidth(config, 0, false));
+            log.info("[dense-ne] prefill cap: {d} rows before context and logprob limits\n", .{config.pinned_prefill_chunk});
+            return config.pinned_prefill_chunk;
+        }
         var active_mem: usize = 0;
         _ = mlx.mlx_get_active_memory(&active_mem);
         const kv_bits: u64 = defaultKvBits(config);
@@ -2868,7 +2927,7 @@ pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
             kv_bits,
             currentGpuMemoryCeiling(config, active_mem),
             active_mem,
-            sizerCtxKvBytes(config, kv_bits),
+            manualContext(config),
             hot_cache_ask,
             pin_override,
         );
@@ -2876,16 +2935,18 @@ pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
         if (ctxBarEnabled() and config.longCtxGated() and explicitPrefillChunk() == 0) {
             const share_only = resolvePrefillChunk(config, kv_bits, currentGpuMemoryCeiling(config, active_mem), active_mem, 0, hot_cache_ask);
             if (share_only > config.pinned_prefill_chunk) {
-                log.info("[prefill] chunk {d} (ctx bar: the --ctx-size KV bill; share-only would allow {d}; MLX_SERVE_PREFILL_CHUNK_CTX_BAR=0 restores)\n", .{ config.pinned_prefill_chunk, share_only });
+                log.info("[prefill] chunk {d} (ctx bar: the --ctx-size KV bill; share-only would allow {d}; LESTO_PREFILL_CHUNK_CTX_BAR=0 restores)\n", .{ config.pinned_prefill_chunk, share_only });
             }
         }
-        // Say it once per model, wherever the model was pinned from (startup
-        // primary or on-demand load) — a narrowed prefill otherwise reads as an
-        // unexplained slowdown.
-        if (config.pinned_prefill_chunk < generate_mod.prefill_chunk_override and
-            !generate_mod.prefill_chunk_explicit)
-        {
-            log.info("Prefill chunk: {d} tokens (memory-sized down from {d}; --prefill-chunk overrides)\n", .{ config.pinned_prefill_chunk, generate_mod.prefill_chunk_override });
+        // Print once per model load: always for Gemma 4 26B-A4B, and for other
+        // models only when memory sizing lowered the pin below the launch width.
+        const summary = prefillChunkLogFor(config);
+        if (summary.emit) {
+            if (summary.lowered_by_memory) {
+                log.info("Prefill chunk: {d} tokens (memory-sized down from {d}; --prefill-chunk overrides)\n", .{ summary.width, summary.default_width });
+            } else {
+                log.info("Prefill chunk: {d} tokens\n", .{summary.width});
+            }
         }
     }
     return config.pinned_prefill_chunk;
@@ -2942,14 +3003,14 @@ pub fn planHotCache(
     ceiling: u64,
     active_weights: u64,
     ctx_tokens: u64,
-    sizer_ctx_kv: u64,
+    explicit_ctx: u32,
     requested: u64,
     chunk_override: u32,
 ) HotCachePlan {
-    const chunk = billedPrefillChunk(config, kv_bits, ceiling, active_weights, sizer_ctx_kv, requested, chunk_override);
+    const chunk = billedPrefillChunk(config, kv_bits, ceiling, active_weights, explicit_ctx, requested, chunk_override);
     const reserve_chunk = clampReserveWidth(config, chunk);
     const reserve = prefillTransientReserve(config, kv_bits, reserve_chunk);
-    const ctx_kv: u64 = sessionBytesPerToken(config, kv_bits) *| ctx_tokens;
+    const ctx_kv = sessionBytesAtChunk(config, kv_bits, ctx_tokens, chunk);
     return .{
         .chunk = chunk,
         .reserve_chunk = reserve_chunk,
@@ -3019,7 +3080,7 @@ fn ssdFirstSessionTokensNow(config: *const model_mod.ModelConfig, kv_bits: u64, 
         ceiling,
         active_mem,
         ctxSizingCacheReserve(config),
-        prefillTransientReserve(config, kv_bits, chunk),
+        prefillTransientReserve(config, kv_bits, chunk) +| sessionFixedBytes(config, kv_bits, chunk),
         sessionBytesPerToken(config, kv_bits),
         config.contextCap(),
     );
@@ -3027,8 +3088,7 @@ fn ssdFirstSessionTokensNow(config: *const model_mod.ModelConfig, kv_bits: u64, 
 
 /// The bytes the SSD-first budget floors at: one session at the working context, at the width the cache stores.
 fn ssdFirstSessionKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u32) u64 {
-    return sessionBytesPerToken(config, kv_bits) *|
-        ssdFirstSessionTokensNow(config, kv_bits, ceiling, active_mem, chunk);
+    return sessionBytesAtChunk(config, kv_bits, ssdFirstSessionTokensNow(config, kv_bits, ceiling, active_mem, chunk), chunk);
 }
 
 /// The SSD-first arm of `prefixCacheMemForLoad`, gate and log included. Null when the arch
@@ -3095,10 +3155,19 @@ fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, ac
         currentGpuMemoryCeiling(config, active_mem),
         active_mem,
         ctxSizingCacheReserve(config),
-        prefillTransientReserve(config, kv_bits, chunk),
+        prefillTransientReserve(config, kv_bits, chunk) +| sessionFixedBytes(config, kv_bits, chunk),
         sessionBytesPerToken(config, kv_bits),
         config.contextCap(),
     );
+}
+
+/// Nominal prefill width used by `prefixCacheMemForLoad` on non-long-context
+/// models. Models without the sliding ring (other than Gemma 4 26B-A4B) keep
+/// the memory-pinned width they used before; sliding-ring models and Gemma 4
+/// 26B-A4B use `sizingPrefillChunk`.
+pub fn prefixCacheBudgetChunk(config: *const model_mod.ModelConfig, pinned: u32) u64 {
+    if (config.sliding_ring or dense_ne.selected(config) or config.isGemma4SlidingMoe()) return sizingPrefillChunk(config);
+    return @as(u64, pinned);
 }
 
 /// `revise` marks a post-load re-clamp (#364): the cache's own resident bytes come off the
@@ -3114,10 +3183,10 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     // load-time context resolver, the floor-width reserve), all measured on one hybrid trunk alone.
     // Ungated is the previous `prefixCacheMemForLoad`.
     if (!config.longCtxGated()) {
-        const chunk: u64 = pinPrefillChunk(config);
+        const pinned: u32 = pinPrefillChunk(config);
+        const chunk: u64 = prefixCacheBudgetChunk(config, pinned);
         // `statePerTokenBilled` is 0 off that trunk.
-        const ctx_kv: u64 = (kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(config)) *|
-            getEffectiveContextLength(config);
+        const ctx_kv = sessionBytesAtChunk(config, kv_bits, getEffectiveContextLength(config), chunk);
         const ask = requested;
         const clamped = clampedPrefixCacheMem(
             ask,
@@ -3156,7 +3225,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
         staticGpuMemoryCeiling(),
         active_mem,
         ctx_tokens,
-        sizerCtxKvBytes(config, kv_bits),
+        manualContext(config),
         ask,
         pinned,
     );
@@ -3272,32 +3341,34 @@ test "admissionVerdict names the same three arms the guard acts on" {
     try t.expectEqualStrings("refuse", AdmissionVerdict.refuse.name());
 }
 
+/// A zero context asks for the widest forward any prompt can run.
+fn sizingPrefillChunk(config: *const model_mod.ModelConfig) u64 {
+    if (dense_ne.selected(config)) return generate_mod.denseWidth(config, 0, false);
+    return @intCast(generate_mod.effectivePrefillChunkForConfig(
+        config,
+        0,
+        config.longCtxGated(),
+        config.pinned_prefill_chunk,
+    ));
+}
+
 /// The largest context this model's per-token footprint fits into RAM right now, ignoring the checkpoint's own maximum.
 fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
     const heads: u64 = config.num_attention_heads;
     if (heads == 0) return 16384;
-
-    //   KV cache: the arch's own caching-layer count and K/V widths, billed at the active kv-quant width.
     const kv_bits: u64 = defaultKvBits(config);
     const per_tok: u64 = sessionBytesPerToken(config, kv_bits);
-
-    // `total_ctx = 0` asks for the unshrunk cap: the widest forward any prompt can run.
-    const chunk: u64 = @intCast(generate_mod.effectivePrefillChunk(
-        config.prefillScoreHeadDim(),
-        config.num_attention_heads,
-        0,
-        config.has_sliding_window,
-        config.isMoe(),
-        config.longCtxGated(),
-        config.pinned_prefill_chunk,
-    ));
+    const chunk = sizingPrefillChunk(config);
 
     var active_mem: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_mem);
 
     // Real reachable ceiling, so auto-context shrinks under external memory pressure (#64).
     const ceiling = currentGpuMemoryCeiling(config, active_mem);
-    const transient = prefillTransientReserve(config, kv_bits, chunk);
+    const transient = prefillTransientReserve(config, kv_bits, chunk) +| sessionFixedBytes(config, kv_bits, chunk);
+    // With no global layers there is no per-token denominator. Once the
+    // fixed allocation fits, only the model's own context cap binds.
+    if (config.sliding_ring and per_tok == 0 and ceiling > active_mem +| transient) return std.math.maxInt(u32);
     return safeContextForBudget(
         ceiling,
         active_mem,
@@ -3329,7 +3400,7 @@ fn ctxSizingCacheReserve(config: *const model_mod.ModelConfig) u64 {
 ///   - scores: the composed-SDPA scratch [heads, chunk, seq] — materialized
 ///     only for head_dims no fused kernel covers (transformer.
 ///     prefillHeadDimFused: <= 128 via MLX, 256 via msv_attn_p256 — unfused
-///     only under the MLX_SERVE_FUSED_256=0 kill switch or an exotic dim).
+///     only under the LESTO_FUSED_256=0 kill switch or an exotic dim).
 ///     Bounded to ~one layer by the adaptive eval cadence
 ///     (transformer.prefillEvalCadence).
 ///   - dequant: dense-fp16 rebuild of the FULL quantized cache each layer
@@ -3489,7 +3560,7 @@ pub fn prefillMemoryNeeded(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64,
     // The dequant+GEMM prefill route (transformer.prefillDqGemm) materializes
     // a bf16 copy of the weight it is about to multiply plus its transpose,
     // and only at forwards wide enough to take that route. Kill-switch A/B
-    // (MLX_SERVE_PREFILL_DQ_GEMM=0): +0.51 GB on a 27B at chunk
+    // (LESTO_PREFILL_DQ_GEMM=0): +0.51 GB on a 27B at chunk
     // 2048, +0.17-0.21 on a 2.6B, ~0 at chunk 8192 where the envelope
     // already dominates.
     const dq_weights: u64 = if (fwd >= req.dq_min_rows) dequant_weights else 0;
@@ -3581,10 +3652,8 @@ fn mlxMemoryGuardApplies(engine_backed: bool) bool {
 /// `lm` is the resolved model: an engine-backed model skips this guard
 /// entirely (see `mlxMemoryGuardApplies`) — this is the single chokepoint, so
 /// every current and future call site is covered without per-site gating.
-/// Per-token bytes of the arch's out-of-cache request state as billed: the QSA indexer history
-/// at the copies a live slot holds (one by default; two with `MLX_SERVE_QSA_HISTORY_SHARE=0`
-/// or `MLX_SERVE_KV_RESERVE=0`), plus the f32 block-score bank the two-copy slack used to
-/// hide. One helper because the auto-context sizer and the admission guard must agree.
+/// Gemma 4 has no per-token state to bill outside the KV cache. The auto-context
+/// sizer and the admission guard use the same accounting.
 pub fn statePerTokenBilled(config: *const model_mod.ModelConfig) u64 {
     _ = config;
     return 0;
@@ -3601,6 +3670,16 @@ fn sessionBytesPerToken(config: *const model_mod.ModelConfig, kv_bits: u64) u64 
     return kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(config);
 }
 
+/// One bounded allocation per slot. Never multiply it by context or
+/// subtract it as a per-token credit on a warm restore.
+fn sessionFixedBytes(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) u64 {
+    return kvBytesPerTokenAtBits(config.kvFixedBytes(chunk), kv_bits);
+}
+
+fn sessionBytesAtChunk(config: *const model_mod.ModelConfig, kv_bits: u64, tokens: u64, chunk: u64) u64 {
+    return sessionBytesPerToken(config, kv_bits) *| tokens +| sessionFixedBytes(config, kv_bits, chunk);
+}
+
 /// The per-request terms of the admission bill, in one place.
 pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: WarmPrefix) PrefillRequestTerms {
     // Arch gate for the reservation and state terms (measured on one hybrid trunk alone; the
@@ -3610,6 +3689,7 @@ pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_t
         // A checked-out entry is the slot's own buffer on every arch; both terms are zero for a share.
         const kv_per_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
         return .{
+            .reserved_kv_bytes = sessionFixedBytes(config, kv_bits, chunk),
             .shared_resident_bytes = warm.creditedRows(seq) *| kv_per_tok,
             .grow_coexist_bytes = growCoexistBytes(config, warm, seq, kv_per_tok),
             .dq_min_rows = dq_min_rows,
@@ -3623,7 +3703,7 @@ pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_t
     // privatised on restore (`seedCapBuf`), so crediting it cancelled the one-copy bill outright.
     const credited = warm.creditedRows(reserved);
     return .{
-        .reserved_kv_bytes = (reserved -| seq) * kv_per_tok,
+        .reserved_kv_bytes = (reserved -| seq) * kv_per_tok +| sessionFixedBytes(config, kv_bits, chunk),
         .state_bytes = reserved * statePerTokenBilled(config),
         .shared_resident_bytes = credited *| kv_per_tok,
         .grow_coexist_bytes = growCoexistBytes(config, warm, seq, kv_per_tok),
@@ -3908,11 +3988,12 @@ pub const PREFILL_WIDE_RUNG_MARGIN_PCT: u64 = 22;
 /// Test hook for `perRequestPrefillChunkEnabled`'s kill switch.
 pub var per_request_chunk_override: ?bool = null;
 
-/// The arch capability AND the kill switch (`MLX_SERVE_PREFILL_CHUNK_PER_REQUEST=0` restores the load-time pin).
+/// The arch capability AND the kill switch (`LESTO_PREFILL_CHUNK_PER_REQUEST=0` restores the load-time pin).
 pub fn perRequestPrefillChunkEnabled(config: *const model_mod.ModelConfig) bool {
+    if (dense_ne.selected(config)) return false;
     if (!config.perRequestPrefillChunk()) return false;
     if (per_request_chunk_override) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_PREFILL_CHUNK_PER_REQUEST") orelse return true;
+    const raw = std.c.getenv("LESTO_PREFILL_CHUNK_PER_REQUEST") orelse return true;
     return !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0");
 }
 
@@ -3948,14 +4029,11 @@ pub fn chooseRequestPrefillChunk(
 /// The width one ladder rung forwards at. `long_ctx_gated = false` asks what the rung would be
 /// without the long-context gate, i.e. the width the load-time machine cap still bounds.
 fn rungWidth(config: *const model_mod.ModelConfig, seq: u64, rung: u32, long_ctx_gated: bool) u64 {
-    // `effectivePrefillChunk` can return `MLX_SERVE_PREFILL_CHUNK` verbatim; clamp before narrowing.
+    // `effectivePrefillChunkForConfig` can return `LESTO_PREFILL_CHUNK` verbatim; clamp before narrowing.
     return @min(
-        @as(u64, generate_mod.effectivePrefillChunk(
-            config.prefillScoreHeadDim(),
-            config.num_attention_heads,
+        @as(u64, generate_mod.effectivePrefillChunkForConfig(
+            config,
             @intCast(seq),
-            config.has_sliding_window,
-            config.isMoe(),
             long_ctx_gated,
             rung,
         )),
@@ -3970,16 +4048,14 @@ pub fn requestPrefillChunkNow(
     prompt_len: usize,
     max_tokens: u32,
     kv_cfg: transformer_mod.KVQuantConfig,
-    unchunked_prefill: bool,
     warm_matched: u64,
     warm_capacity: u64,
     warm_will_donate: bool,
 ) u32 {
+    if (dense_ne.selected(config)) return @intCast(generate_mod.denseWidth(config, prompt_len, false));
     const pin: u32 = config.pinned_prefill_chunk;
     const explicit: u32 = explicitPrefillChunk();
     if (explicit > 0) return explicit;
-    // The vision kill switch forwards the whole prompt; there is no chunk to choose.
-    if (unchunked_prefill) return pin;
     if (!perRequestPrefillChunkEnabled(config)) return pin;
 
     const seq: u64 = @intCast(prompt_len);
@@ -4002,7 +4078,7 @@ pub fn requestPrefillChunkNow(
 pub var adaptive_chunk_override: ?bool = null;
 
 /// The per-chunk adaptive width: subordinate to the per-request gate, plus
-/// `MLX_SERVE_PREFILL_CHUNK_ADAPTIVE=0`, plus "no operator pinned a width".
+/// `LESTO_PREFILL_CHUNK_ADAPTIVE=0`, plus "no operator pinned a width".
 pub fn adaptivePrefillChunkEnabled(config: *const model_mod.ModelConfig) bool {
     // Arch first: the cheapest and most selective, and this runs once per chunk boundary.
     if (!config.perRequestPrefillChunk()) return false;
@@ -4010,7 +4086,7 @@ pub fn adaptivePrefillChunkEnabled(config: *const model_mod.ModelConfig) bool {
     if (generate_mod.envPrefillChunk() > 0) return false;
     if (!perRequestPrefillChunkEnabled(config)) return false;
     if (adaptive_chunk_override) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_PREFILL_CHUNK_ADAPTIVE") orelse return true;
+    const raw = std.c.getenv("LESTO_PREFILL_CHUNK_ADAPTIVE") orelse return true;
     return !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0");
 }
 
@@ -4020,16 +4096,14 @@ pub const PREFILL_WIDEN_PROBES: u8 = 2;
 
 /// What one chunk of `width` costs beyond what is already resident: its transient envelope
 /// plus the per-token state the chunk is about to write. The growth term is billed even under
-/// the default reservation (`MLX_SERVE_KV_RESERVE=0` and short prompts do grow per chunk).
+/// the default reservation (`LESTO_KV_RESERVE=0` and short prompts do grow per chunk).
 pub fn prefillChunkCost(
     config: *const model_mod.ModelConfig,
     kv_bits: u64,
     width: u64,
     kv_len: u64,
 ) u64 {
-    const per_tok: u64 = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +|
-        statePerTokenBilled(config);
-    return prefillTransientReserveAtKv(config, kv_bits, width, kv_len) +| (width *| per_tok);
+    return prefillTransientReserveAtKv(config, kv_bits, width, kv_len) +| sessionBytesAtChunk(config, kv_bits, width, width);
 }
 
 /// The width the next chunk runs at. Asymmetric because a Metal abort is uncatchable: HOLD
@@ -4047,14 +4121,15 @@ pub fn adaptivePrefillWidth(
     st: *generate_mod.AdaptiveWidthState,
 ) u32 {
     if (cap == 0 or current == 0) return current;
-    const floor: u32 = @min(cap, @as(u32, @intCast(generate_mod.PREFILL_CHUNK_FLOOR)));
+    const effective_cap: u32 = if (explicitPrefillChunk() > 0) cap else @min(cap, config.defaultPrefillChunk());
+    const floor: u32 = @min(effective_cap, @as(u32, @intCast(generate_mod.PREFILL_CHUNK_FLOOR)));
 
     if (prefillChunkCost(config, kv_bits, current, kv_len) > headroom) {
         st.supporting = 0;
         st.ratcheted = true;
         var best: u32 = floor;
         for (PREFILL_CHUNK_LADDER) |rung| {
-            const w: u32 = @min(rung, cap);
+            const w: u32 = @min(rung, effective_cap);
             if (w >= current) continue;
             if (prefillChunkCost(config, kv_bits, w, kv_len) <= headroom) {
                 best = w;
@@ -4066,7 +4141,7 @@ pub fn adaptivePrefillWidth(
 
     var next: u32 = 0;
     for (PREFILL_CHUNK_LADDER) |rung| {
-        const w: u32 = @min(rung, cap);
+        const w: u32 = @min(rung, effective_cap);
         if (w > current and (next == 0 or w < next)) next = w;
     }
     if (next == 0 or st.ratcheted) {
@@ -4151,7 +4226,7 @@ pub fn adaptivePrefillWidthNow(
     return next;
 }
 
-pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_override: ?transformer_mod.KVQuantConfig, unchunked_prefill: bool, prompt_tokens: ?[]const u32, warm: WarmPrefix) AdmissionBill {
+pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_override: ?transformer_mod.KVQuantConfig, prompt_tokens: ?[]const u32, warm: WarmPrefix) AdmissionBill {
     const heads = config.num_attention_heads;
     if (heads == 0) return .{ .needed = 0, .available = std.math.maxInt(u64) };
     const seq: u64 = @intCast(prompt_len);
@@ -4165,16 +4240,9 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     const total_limit: u64 = currentGpuMemoryCeiling(config, active_mem);
     const available = if (total_limit > active_mem) total_limit - active_mem else 0;
 
-    // A vision prefill chunks like text since issue #197 (the splice resumes
-    // its row index across chunks), so it bills the chunk-bounded envelope —
-    // UNLESS the MLX_SERVE_VISION_CHUNKED=0 kill switch restored the
-    // whole-prompt forward, in which case `unchunked_prefill` bills the real
-    // width. Call sites pass generate_mod.visionPrefillUnchunked(has_vision)
-    // so the guard and the prefill loop cannot disagree.
-    //
-    // Otherwise the width comes from `chooseRequestPrefillChunk`, the same rule the scheduler
+    // The width comes from `chooseRequestPrefillChunk`, the same rule the scheduler
     // pins with. An ungated arch (or an explicit `--prefill-chunk`) gets the load-time pin.
-    const chosen: u32 = if (unchunked_prefill) 0 else chooseRequestPrefillChunk(
+    const chosen: u32 = chooseRequestPrefillChunk(
         config,
         seq,
         max_tokens,
@@ -4184,10 +4252,17 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
         explicitPrefillChunk(),
         warm,
     );
-    const chunk: u64 = if (unchunked_prefill)
-        @max(seq, 1)
+    // Price the actual fixed forward (an upper bound for prompt logprobs).
+    // Pressure can evict, defer or refuse; it never buys a different graph.
+    const chunk: u64 = if (dense_ne.selected(config))
+        generate_mod.denseWidth(config, prompt_len, false)
     else
-        @intCast(generate_mod.effectivePrefillChunk(config.prefillScoreHeadDim(), config.num_attention_heads, prompt_len, config.has_sliding_window, config.isMoe(), config.longCtxGated(), chosen));
+        @intCast(generate_mod.effectivePrefillChunkForConfig(
+            config,
+            prompt_len,
+            config.longCtxGated(),
+            chosen,
+        ));
     // RAM hot-cache restores rebind MLX array handles by refcount; they do not
     // allocate another copy of the cached buffers. `active_mem` above already
     // includes the resident entry, while `prefillMemoryNeeded` bills the full
@@ -4283,8 +4358,8 @@ fn logAdmissionDecision(bill: AdmissionBill) void {
 /// Inference-thread predicate behind the scheduler's admission hook: does this request fit
 /// right now, with live memory re-read? Every input is forwarded, none defaulted (a hardcoded
 /// `kv_override = null` priced a `kv_quant: 4` request at fp16 and evicted a cache for nothing).
-pub fn prefillFitsNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, unchunked_prefill: bool, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool) bool {
-    return prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, unchunked_prefill, null, .{
+pub fn prefillFitsNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool) bool {
+    return prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{
         .matched_tokens = warm_matched,
         .capacity_tokens = warm_capacity,
         .will_donate = warm_will_donate,
@@ -4292,15 +4367,15 @@ pub fn prefillFitsNow(config: *const model_mod.ModelConfig, prompt_len: usize, m
 }
 
 /// {needed, available} of the cold bill, live memory re-read, for the scheduler's sibling ledger.
-pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, unchunked_prefill: bool) [2]u64 {
-    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, unchunked_prefill, null, .{});
+pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig) [2]u64 {
+    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{});
     return .{ bill.needed, bill.available };
 }
 
 /// The inference thread's refusal, quoting the numbers it compared; returns {needed, available} for the client.
-pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, unchunked_prefill: bool, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool) [2]u64 {
+pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool) [2]u64 {
     // The same warm inputs the probe was refused on, the checkout decision included.
-    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, unchunked_prefill, null, .{
+    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{
         .matched_tokens = warm_matched,
         .capacity_tokens = warm_capacity,
         .will_donate = warm_will_donate,
@@ -4323,14 +4398,12 @@ pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize
     return .{ bill.needed, bill.available };
 }
 
-fn checkAttentionMemory(allocator: std.mem.Allocator, stream: *Conn, prompt_ids: []const u32, max_tokens: u32, config: *const model_mod.ModelConfig, kv_override: ?transformer_mod.KVQuantConfig, lm: *const LoadedModel, unchunked_prefill: bool, media_bytes: u64) !bool {
+fn checkAttentionMemory(allocator: std.mem.Allocator, stream: *Conn, prompt_ids: []const u32, max_tokens: u32, config: *const model_mod.ModelConfig, kv_override: ?transformer_mod.KVQuantConfig, lm: *const LoadedModel) !bool {
     const prompt_len: usize = prompt_ids.len;
     if (!mlxMemoryGuardApplies(lm.engineBacked())) return true;
     if (config.num_attention_heads == 0) return true; // unknown architecture, skip check
     // The connection thread has no slot and no cache: it bills cold and defers a warm prompt.
-    var bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_override, unchunked_prefill, prompt_ids, .{});
-    // The request's media rows are one more tensor the prefill allocates.
-    bill.needed += media_bytes;
+    var bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_override, prompt_ids, .{});
     logAdmissionDecision(bill);
     const needed = bill.needed;
     const available = bill.available;
@@ -4360,8 +4433,6 @@ fn checkAttentionMemory(allocator: std.mem.Allocator, stream: *Conn, prompt_ids:
             prompt_ids: []const u32,
             max_tokens: u32,
             kv_override: ?transformer_mod.KVQuantConfig,
-            unchunked: bool,
-            media_bytes: u64,
             fn fits(r: *@This()) bool {
                 return r.bill.fits();
             }
@@ -4369,12 +4440,11 @@ fn checkAttentionMemory(allocator: std.mem.Allocator, stream: *Conn, prompt_ids:
                 const id = r.sch.idleModelToUnload(r.keep) orelse return false;
                 log.info("  prompt {d} tokens does not fit - unloading idle model {s} first\n", .{ r.prompt_ids.len, id });
                 r.sch.unloadModelIfIdle(id, 0) catch return false;
-                r.bill.* = prefillAdmissionBill(r.config, r.prompt_ids.len, r.max_tokens, r.kv_override, r.unchunked, r.prompt_ids, .{});
-                r.bill.needed += r.media_bytes;
+                r.bill.* = prefillAdmissionBill(r.config, r.prompt_ids.len, r.max_tokens, r.kv_override, r.prompt_ids, .{});
                 return true;
             }
         };
-        var rebill = Rebill{ .sch = sch, .keep = lm.id, .bill = &bill, .config = config, .prompt_ids = prompt_ids, .max_tokens = max_tokens, .kv_override = kv_override, .unchunked = unchunked_prefill, .media_bytes = media_bytes };
+        var rebill = Rebill{ .sch = sch, .keep = lm.id, .bill = &bill, .config = config, .prompt_ids = prompt_ids, .max_tokens = max_tokens, .kv_override = kv_override };
         if (fitAfterUnloadingIdle(&rebill, Rebill.fits, Rebill.unloadOne)) return true;
     };
     if (bill.needed > bill.available) {
@@ -4867,8 +4937,8 @@ test "renderModelEntry: a Windows path id stays valid JSON" {
     const a = std.testing.allocator;
     var e = model_registry_mod.LoadedModel{
         .allocator = a,
-        .id = "C:\\Users\\d\\.mlx-serve\\models\\org\\m",
-        .path = "C:\\Users\\d\\.mlx-serve\\models\\org\\m",
+        .id = "C:\\Users\\d\\.lesto\\models\\org\\m",
+        .path = "C:\\Users\\d\\.lesto\\models\\org\\m",
         .bytes_on_disk = null,
         .arch_hint = "",
         .config = null,
@@ -5141,7 +5211,6 @@ const PropsSettings = struct {
     engine: []const u8,
     kv_quant: []const u8,
     kv_attn_mode: KvAttnMode,
-    decode_attn_quant: bool,
     prefill_chunk: usize,
     drafter: []const u8,
     pld: PldDefaults,
@@ -5160,8 +5229,7 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
         .engine = "mlx",
         .kv_quant = if (kv.isQuant()) (if (kv.bits == 4) "4" else "8") else "off",
         .kv_attn_mode = server_config.kv_attn_mode,
-        .decode_attn_quant = transformer_mod.decodeAttnQuantEnabled() and (if (lm.transformer) |x| x.dense_attn_proj else false),
-        .prefill_chunk = generate_mod.prefill_chunk_override,
+        .prefill_chunk = reportedPrefillChunk(config),
         .drafter = if (lm.dflash != null) "dflash" else if (lm.drafter != null) "assistant" else "none",
         .pld = .{ .enable = server_config.default_enable_pld, .draft_len = server_config.default_pld_draft_len, .key_len = server_config.default_pld_key_len },
         .max_concurrent = max_concurrent,
@@ -5174,15 +5242,14 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
 
 /// The /props "settings" object: leading-comma fragment spliced before the props root close.
 fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 {
-    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":\"{s}\",\"engine\":\"{s}\",\"kv_quant\":\"{s}\",\"kv_attn_mode\":\"{s}\",\"decode_attn_quant\":{},\"prefill_chunk\":{d},\"drafter\":\"{s}\",\"pld\":{{\"default_on\":{},\"draft_len\":{d},\"key_len\":{d}}},\"max_concurrent\":{d},\"prefill_decode_share\":{d:.2},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d}}}}}", .{
-        build_options.version,                      st.engine,
-        st.kv_quant,                                @tagName(st.kv_attn_mode),
-        st.decode_attn_quant,                       st.prefill_chunk,
-        st.drafter,                                 st.pld.enable,
-        st.pld.draft_len,                           st.pld.key_len,
-        st.max_concurrent,                          st.prefill_decode_share,
-        st.prefix_cache_ram_enabled,                st.prefix_cache_mem_bytes,
-        st.prefix_cache_disk_bytes,
+    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":\"{s}\",\"engine\":\"{s}\",\"kv_quant\":\"{s}\",\"kv_attn_mode\":\"{s}\",\"prefill_chunk\":{d},\"drafter\":\"{s}\",\"pld\":{{\"default_on\":{},\"draft_len\":{d},\"key_len\":{d}}},\"max_concurrent\":{d},\"prefill_decode_share\":{d:.2},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d}}}}}", .{
+        build_options.version,       st.engine,
+        st.kv_quant,                 @tagName(st.kv_attn_mode),
+        st.prefill_chunk,            st.drafter,
+        st.pld.enable,               st.pld.draft_len,
+        st.pld.key_len,              st.max_concurrent,
+        st.prefill_decode_share,     st.prefix_cache_ram_enabled,
+        st.prefix_cache_mem_bytes,   st.prefix_cache_disk_bytes,
     });
 }
 
@@ -5428,7 +5495,7 @@ fn embeddingRows(
             return null;
         };
     }
-    return generate_mod.computeEmbeddingsBatchWith(allocator, xfm, seqs) catch |err| {
+    return generate_mod.computeEmbeddingsBatch(allocator, xfm, seqs) catch |err| {
         log.err("  embedding error: {}\n", .{err});
         try sendErrorResponse(allocator, stream, "500 Internal Server Error", "server_error", "Failed to compute embedding", null);
         return null;
@@ -5497,7 +5564,7 @@ fn sendEmbeddings(
     log.info("  <- {d} embeddings ({d} tokens)\n", .{ embeddings.len, total_tokens });
 }
 
-/// `POST /v1/embeddings` with `messages`: only a multimodal embedding model serves it, so a Gemma 4 LM
+/// `POST /v1/embeddings` with `messages`, which a text-only server cannot embed: it
 /// answers one of three 400s: an empty `messages`, an image, video or audio part, or the pointer to `input`.
 fn handleMessagesEmbedding(
     allocator: std.mem.Allocator,
@@ -6453,7 +6520,7 @@ fn handleChatCompletions(
     const effective_max_tokens = clampMaxTokens(max_tokens, prompt_ids.len, effective_ctx);
 
     // Check if attention computation would exceed GPU memory.
-    if (!try checkAttentionMemory(allocator, stream, prompt_ids, effective_max_tokens, config, kv_quant_override, lm, generate_mod.visionPrefillUnchunked(false), 0)) return;
+    if (!try checkAttentionMemory(allocator, stream, prompt_ids, effective_max_tokens, config, kv_quant_override, lm)) return;
 
     log.info("  prompt={d} tokens, max_gen={d}, ctx={d}\n", .{ prompt_ids.len, effective_max_tokens, effective_ctx });
 
@@ -6493,9 +6560,6 @@ fn handleChatCompletions(
         }
     }
 
-    // Prompt caching: reuse KV cache for shared prefix.
-    // Force invalidation when images are present — image tokens have identical IDs
-    // but different vision embeddings, so prefix matching would reuse stale features.
     const eos_slice = requestEosSlice(config, root);
 
     var sampling = generate_mod.SamplingParams{
@@ -6563,13 +6627,13 @@ fn handleChatCompletions(
     }
 
     if (is_stream) {
-        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, include_usage, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, null, &.{}, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
+        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, include_usage, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
             logStreamError(err);
             // One mapping with the non-streaming arm: an HTTP status before the SSE head, an SSE `error` event after.
             sendGenerationError(allocator, stream, err, .openai) catch {};
         };
     } else {
-        handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, null, &.{}, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
+        handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             sendGenerationError(allocator, stream, err, .openai) catch {};
         };
@@ -6725,11 +6789,6 @@ fn visibleToolPreamble(content: []const u8) []const u8 {
 /// Run a non-streaming generation through the scheduler. Returns the same
 /// shape as `generate.generate` so the calling handler's response builder
 /// is unchanged.
-///
-/// `vision_embeddings` (Phase A4/A8): when non-null, ownership transfers
-/// into the slot — the slot's deinit frees the array. Each handler holds a
-/// per-request `?mlx_array` local; it nulls its copy before passing here so
-/// its own `defer` doesn't double-free.
 fn nonStreamingViaScheduler(
     allocator: std.mem.Allocator,
     sch: *scheduler_mod.Scheduler,
@@ -6746,8 +6805,6 @@ fn nonStreamingViaScheduler(
     enable_pld: bool,
     enable_drafter: bool,
     timeout_ns: u64,
-    vision_embeddings: ?mlx.mlx_array,
-    media: []const prefix_cache_mod.MediaSpan,
     cache_key: u64,
     logprobs_n: u32,
     /// Echo: score the prompt's own tokens too (`GenerationResult.prompt_logprobs`).
@@ -6779,8 +6836,6 @@ fn nonStreamingViaScheduler(
         .pld_draft_len = server_config.default_pld_draft_len,
         .pld_key_len = server_config.default_pld_key_len,
         .kv_attn_fused = resolveKvAttnFused(lm.config.?, kv_attn_explicit, prompt_ids.len, kv_quant_override),
-        .vision_embeddings = vision_embeddings,
-        .media = media,
         .cache_key = cache_key,
         .client = if (conn) |c| c.client else .other,
         .logprobs_n = logprobs_n,
@@ -6838,7 +6893,6 @@ fn nonStreamingViaScheduler(
     // streaming client has already received the tail.
     const emit_ids = loopTrimmedIds(output_ids.items, slot.loop_trim_start);
     const text = try decodeTokens(allocator, lm, tok, emit_ids, strip_leading);
-    const token_ids = try output_ids.toOwnedSlice(allocator);
 
     // Convert the generator's (token index, byte offset) payload boundary
     // into a byte offset inside `text`. The prefix decode uses the same
@@ -6859,6 +6913,12 @@ fn nonStreamingViaScheduler(
             if (b <= text.len) constraint_payload_byte = b;
         }
     }
+
+    // A loop cut can split a byte run. Only the ids seen by the full-text
+    // decoder determine whether that run was valid.
+    if (logprobs_n > 0 and emit_ids.len < output_ids.items.len and hasByteTokens(allocator, tok, emit_ids))
+        output_ids.shrinkRetainingCapacity(emit_ids.len);
+    const token_ids = try output_ids.toOwnedSlice(allocator);
 
     // Phase A5: take ownership of the slot's accumulated logprobs. After
     // `toOwnedSlice` the slot's list is empty, so `Slot.deinit` doesn't try
@@ -6944,8 +7004,6 @@ fn handleNonStreamingGeneration(
     reasoning_budget: i32,
     enable_pld: bool,
     enable_drafter: bool,
-    vision_embeddings: ?mlx.mlx_array,
-    media: []const prefix_cache_mod.MediaSpan,
     cache_key: u64,
     /// Wave 1.A: per-request KV-quant override; null = inherit scheduler default.
     kv_quant_override: ?transformer_mod.KVQuantConfig,
@@ -6954,14 +7012,6 @@ fn handleNonStreamingGeneration(
     /// the non-streaming chat response carries `timings.tokenize_ms`.
     tokenize_ns: u64,
 ) !void {
-    // Phase A8: this handler owns the vision array on entry; ownership
-    // transfers to the slot on submit (the scheduler's `Slot.deinit` frees
-    // it). Nulled before transfer so the early-return defer is a no-op.
-    var ve_local = vision_embeddings;
-    defer {
-        if (ve_local) |arr| _ = mlx.mlx_array_free(arr);
-    }
-
     var timer = Stopwatch.init(stream.io);
 
     // Speculative-decoding dispatch (priority: drafter > PLD > regular).
@@ -6974,14 +7024,8 @@ fn handleNonStreamingGeneration(
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;
 
-    // Transfer vision ownership into the slot via the scheduler.
-    const slot_ve: ?mlx.mlx_array = blk: {
-        const v = ve_local;
-        ve_local = null;
-        break :blk v;
-    };
     // Propagates to `handleChatCompletions`' one error arm, shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, getTimeoutNs(), slot_ve, media, cache_key, logprobs_n, false, kv_quant_override, kv_attn_explicit, stream);
+    const result = try nonStreamingViaScheduler(allocator, global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, getTimeoutNs(), cache_key, logprobs_n, false, kv_quant_override, kv_attn_explicit, stream);
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
     defer if (result.logprobs) |lps| {
@@ -7157,7 +7201,8 @@ fn handleNonStreamingGeneration(
     var logprobs_allocated = false;
     if (result.logprobs) |lps| {
         const n = @min(result.token_ids.len, lps.len);
-        const r = contentTokenRange(allocator, tok, result.token_ids[0..n], final_text, content_text);
+        const strip_leading = tok.tok_type == .sentencepiece_bpe and !constrained_proto;
+        const r = contentTokenRange(allocator, tok, result.token_ids[0..n], final_text, content_text, strip_leading);
         const a = @min(r.start, n);
         const b = @min(@max(r.end, a), n);
         logprobs_json = try formatLogprobsObject(allocator, tok, result.token_ids[a..b], lps[a..b]);
@@ -7577,7 +7622,7 @@ test "startup prints the decode-lanes line only where the lanes serve a drafting
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    if (scheduler.drafter != null and scheduler.dflash == null and\n" ++
         "        scheduler.drafter_block_size >= 1 and scheduler.drafter_block_size <= 3 and\n" ++
         "        transformer_mod.decodeLanesSwitch(config.isMoe()))\n    {\n" ++
-        "        log.info(\"[decode-lanes] on: a drafting request's one-row decode takes the verify lanes (MLX_SERVE_DECODE_LANES, with MLX_SERVE_VERIFY_QMV_ROWS=0)\\n\", .{});\n    }\n"));
+        "        log.info(\"[decode-lanes] on: a drafting request's one-row decode takes the verify lanes (LESTO_DECODE_LANES, with LESTO_VERIFY_QMV_ROWS=0)\\n\", .{});\n    }\n"));
 }
 
 pub const RequestSpec = struct { use_drafter: bool, use_pld: bool };
@@ -7662,8 +7707,6 @@ fn handleStreamingGeneration(
     reasoning_budget: i32,
     enable_pld: bool,
     enable_drafter: bool,
-    vision_embeddings: ?mlx.mlx_array,
-    media: []const prefix_cache_mod.MediaSpan,
     cache_key: u64,
     /// Wave 1.A: per-request KV-quant override; null = inherit scheduler default.
     kv_quant_override: ?transformer_mod.KVQuantConfig,
@@ -7674,14 +7717,6 @@ fn handleStreamingGeneration(
     /// non-streaming.
     tokenize_ns: u64,
 ) !void {
-    // Vision array ownership: held by this handler on entry, transfers to
-    // the slot on submit (slot.deinit frees). Nulled before transfer so
-    // the early-return defer is a no-op.
-    var ve_local = vision_embeddings;
-    defer {
-        if (ve_local) |arr| _ = mlx.mlx_array_free(arr);
-    }
-
     const config = lm.config.?;
     const chat_id = nowMs(stream.io);
 
@@ -7712,9 +7747,6 @@ fn handleStreamingGeneration(
     var slot_handle: ?*scheduler_mod.Slot = null;
     defer if (slot_handle) |s| global_scheduler.?.complete(s);
 
-    // Transfer vision ownership into the slot.
-    const slot_ve_s = ve_local;
-    ve_local = null;
     const sch = global_scheduler.?;
     slot_handle = try sch.submit(.{
         .model = lm,
@@ -7736,8 +7768,6 @@ fn handleStreamingGeneration(
         .pld_key_len = server_config.default_pld_key_len,
         .kv_attn_fused = resolveKvAttnFused(config, kv_attn_explicit, prompt_ids.len, kv_quant_override),
         .logprobs_n = logprobs_n,
-        .vision_embeddings = slot_ve_s,
-        .media = media,
         .cache_key = cache_key,
         .client = stream.client,
         .kv_quant_config = kv_quant_override,
@@ -8248,11 +8278,11 @@ fn handleStreamingGeneration(
         if (log.isDebug() and text_buf.items.len > 0) {
             log.debug("  raw generated text before tool parse ({d}b): {s}\n", .{ text_buf.items.len, text_buf.items[0..@min(text_buf.items.len, 4000)] });
             // Corpus-harvest aid: the inline dump caps at 4KB, useless for
-            // >30KB mega-tool-calls. Set MLX_SERVE_RAW_DUMP_FILE=<abs path> to
+            // >30KB mega-tool-calls. Set LESTO_RAW_DUMP_FILE=<abs path> to
             // APPEND the FULL pre-parse buffer of every tools request, framed so
             // a harvester can slice each record exactly (the text is arbitrary
             // bytes, so the byte count — not a delimiter — defines the record).
-            if (std.c.getenv("MLX_SERVE_RAW_DUMP_FILE")) |dump_path| {
+            if (std.c.getenv("LESTO_RAW_DUMP_FILE")) |dump_path| {
                 appendRawToolDump(std.mem.span(dump_path), tools_json, text_buf.items);
             }
         }
@@ -9205,7 +9235,7 @@ fn apiKeyAuthorized(raw_headers: []const u8, raw_path: []const u8) bool {
 
 /// The console's login cookie: the key as the form percent-encoded it. HttpOnly, so page
 /// scripts never read it; the browser sends it on the page load and on the console's own calls.
-const KEY_COOKIE = "mlx_serve_key";
+const KEY_COOKIE = "lesto_key";
 
 fn encodedKeyMatches(encoded: []const u8, key: []const u8) bool {
     var buf: [512]u8 = undefined;
@@ -9263,7 +9293,7 @@ fn loginPageHtml(comptime note: []const u8) []const u8 {
     \\<html lang="en"><head><meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width,initial-scale=1">
     \\<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'">
-    \\<title>MLX Serve · API key required</title>
+    \\<title>Lesto · API key required</title>
     \\<style>
     \\:root{color-scheme:light dark;font-family:system-ui,sans-serif}
     \\body{margin:0;min-height:100vh;display:grid;place-items:center;background:Canvas;color:CanvasText}
@@ -9275,7 +9305,7 @@ fn loginPageHtml(comptime note: []const u8) []const u8 {
     \\button{border:0;background:#0a6cff;color:#fff;cursor:pointer}
     \\</style></head><body><main>
     \\<h1>API key required</h1>
-    \\<p>This MLX Serve server requires an API key. Enter the key the server was started with.</p>
+    \\<p>This Lesto server requires an API key. Enter the key the server was started with.</p>
     \\
 ++ note ++
     \\<form method="post">
@@ -9293,7 +9323,7 @@ fn sendUnauthorized(stream: *Conn) !void {
     const body = "{\"error\":{\"message\":\"missing or invalid API key\",\"type\":\"authentication_error\"}}";
     logHttpResponse("401 Unauthorized", "application/json", body);
     var hdr_buf: [512]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nWWW-Authenticate: Basic realm=\"mlx-serve\"\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key\r\n\r\n", .{body.len}) catch return error.Overflow;
+    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nWWW-Authenticate: Basic realm=\"lesto\"\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key\r\n\r\n", .{body.len}) catch return error.Overflow;
     try stream.writeAll(hdr);
     stream.length_framed = true;
     try stream.writeAll(body);
@@ -9405,7 +9435,6 @@ test "resolveRequestModelId: a path names its own entry, never the default model
     try std.testing.expect(resolveRequestModelId(reg, &aliases, "/m/org/missing") == .unknown_path);
     // Plain unknown names and the alias keep the default-model fallback.
     try std.testing.expect(resolveRequestModelId(reg, &aliases, "gpt-4") == .unknown_name);
-    try std.testing.expectEqualStrings("mlx-serve", resolveRequestModelId(reg, &aliases, "mlx-serve").id);
     try std.testing.expectEqualStrings("lesto", resolveRequestModelId(reg, &aliases, "lesto").id);
     try std.testing.expectEqualStrings("", resolveRequestModelId(reg, &aliases, "").id);
 }
@@ -10061,8 +10090,8 @@ fn formatTokenLogprob(
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
 
-    const strip = tok.tok_type == .sentencepiece_bpe;
-    const token_text = try tok.decode(allocator, &[_]u32{token_id}, strip and false);
+    // Only the JSON string is lossy. Keep the original piece for the bytes array.
+    const token_text = try tok.decodeStreamPiece(allocator, token_id);
     defer allocator.free(token_text);
 
     const escaped_token = try jsonEscape(allocator, token_text);
@@ -10087,7 +10116,7 @@ fn formatTokenLogprob(
     for (top_logprobs, 0..) |tlp, i| {
         if (i > 0) try top_buf.appendSlice(allocator, ",");
 
-        const tlp_text = try tok.decode(allocator, &[_]u32{tlp.token_id}, strip and false);
+        const tlp_text = try tok.decodeStreamPiece(allocator, tlp.token_id);
         defer allocator.free(tlp_text);
         const escaped_tlp = try jsonEscape(allocator, tlp_text);
         defer allocator.free(escaped_tlp);
@@ -10159,7 +10188,7 @@ fn formatCompletionsLogprobs(
             try tops.appendSlice(allocator, ",");
             try offs.appendSlice(allocator, ",");
         }
-        const text = try tok.decode(allocator, &[_]u32{token_ids[i]}, false);
+        const text = try tok.decodeStreamPiece(allocator, token_ids[i]);
         defer allocator.free(text);
         const esc = try jsonEscape(allocator, text);
         defer allocator.free(esc);
@@ -10179,7 +10208,7 @@ fn formatCompletionsLogprobs(
         try tops.appendSlice(allocator, "{");
         for (lp.top_logprobs, 0..) |t, j| {
             if (j > 0) try tops.appendSlice(allocator, ",");
-            const ttext = try tok.decode(allocator, &[_]u32{t.token_id}, false);
+            const ttext = try tok.decodeStreamPiece(allocator, t.token_id);
             defer allocator.free(ttext);
             const tesc = try jsonEscape(allocator, ttext);
             defer allocator.free(tesc);
@@ -10203,6 +10232,23 @@ fn formatCompletionsLogprobs(
 /// The half-open token range whose decoded text lands inside `content`.
 const ContentTokenRange = struct { start: usize, end: usize };
 
+/// An ordinary one-byte token ends a fallback run. Only the tokenizer
+/// decides whether a candidate spelling actually decodes to a byte.
+fn fallbackByte(allocator: std.mem.Allocator, tok: *const Tokenizer, id: u32) !?u8 {
+    if (!tok.byte_fallback_decode) return null;
+    const name = tok.id_to_token.get(id) orelse return null;
+    if (!std.mem.startsWith(u8, name, "<0x")) return null;
+    const piece = try tok.decodeStreamPiece(allocator, id);
+    defer allocator.free(piece);
+    return if (piece.len == 1) piece[0] else null;
+}
+
+fn hasByteTokens(allocator: std.mem.Allocator, tok: *const Tokenizer, ids: []const u32) bool {
+    if (!tok.byte_fallback_decode) return false;
+    for (ids) |id| if ((fallbackByte(allocator, tok, id) catch return false) != null) return true;
+    return false;
+}
+
 /// Which of the generated tokens survive into `message.content`.
 ///
 /// OpenAI defines `logprobs.content` as the tokens of the message CONTENT, but
@@ -10222,6 +10268,7 @@ fn contentTokenRange(
     token_ids: []const u32,
     full_text: []const u8,
     content: []const u8,
+    strip_leading: bool,
 ) ContentTokenRange {
     const all = ContentTokenRange{ .start = 0, .end = token_ids.len };
     if (content.len == 0) return .{ .start = 0, .end = 0 };
@@ -10234,17 +10281,47 @@ fn contentTokenRange(
         std.mem.indexOf(u8, full_text, content) orelse return all;
     const end_off = start_off + content.len;
 
+    var run: std.ArrayList(u8) = .empty;
+    defer run.deinit(allocator);
+    var pending: []const u8 = "";
+    var valid = true;
     var start: ?usize = null;
     var off: usize = 0;
-    for (token_ids, 0..) |id, i| {
-        if (off >= end_off) return .{ .start = start orelse i, .end = i };
-        const text = tok.decode(allocator, &[_]u32{id}, false) catch return all;
-        defer allocator.free(text);
-        // A token straddling the boundary belongs to content: it put bytes there.
-        if (start == null and off + text.len > start_off) start = i;
-        off += text.len;
+    var i: usize = 0;
+    while (i < token_ids.len and off < end_off) {
+        // ByteFallback validates a whole run, not each byte or character.
+        // Even a valid prefix becomes one U+FFFD per byte if the run is bad.
+        if (pending.len == 0 and tok.byte_fallback_decode) {
+            run.clearRetainingCapacity();
+            for (token_ids[i..]) |id| {
+                const byte = (fallbackByte(allocator, tok, id) catch return all) orelse break;
+                run.append(allocator, byte) catch return all;
+            }
+            pending = run.items;
+            if (pending.len > 0) valid = std.unicode.utf8ValidateSlice(pending);
+        }
+        var count: usize = 1;
+        var width: usize = undefined;
+        if (pending.len > 0) {
+            // SentencePiece also folds a byte-spelled ▁ to a single space.
+            if (valid and std.mem.startsWith(u8, pending, "▁")) count = "▁".len;
+            width = if (valid) 1 else "\u{fffd}".len;
+            if (i == 0 and strip_leading and valid and (count > 1 or pending[0] == ' ')) width = 0;
+            pending = pending[count..];
+        } else {
+            const text = tok.decodeStreamPiece(allocator, token_ids[i]) catch return all;
+            defer allocator.free(text);
+            width = text.len;
+            // Honor the full decoder's strip without changing non-byte replies.
+            if (i == 0 and strip_leading and std.mem.startsWith(u8, text, " ") and hasByteTokens(allocator, tok, token_ids))
+                width -= 1;
+        }
+        off += width;
+        // A token straddling the boundary put bytes into content.
+        if (start == null and off > start_off) start = i;
+        i += count;
     }
-    return .{ .start = start orelse token_ids.len, .end = token_ids.len };
+    return .{ .start = start orelse i, .end = i };
 }
 
 /// Build the full logprobs object for a non-streaming response.
@@ -10428,8 +10505,8 @@ test "Conn.close does not wait for the peer after a Content-Length response" {
     try expectCloseWaitsForPeer(false);
 }
 
-/// `request` through `StartupResponder.answer` over a socketpair from `peer`; the reply's bytes.
-fn startupReply(r: *StartupResponder, request: []const u8, peer: std.Io.net.IpAddress, out: []u8) ![]const u8 {
+/// Exercise the startup responder, or the live handler after handoff, over a socketpair.
+fn startupReply(r: ?*StartupResponder, request: []const u8, peer: std.Io.net.IpAddress, out: []u8) ![]const u8 {
     var sv: [2]std.posix.fd_t = undefined;
     try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
     defer _ = std.c.close(sv[1]);
@@ -10438,10 +10515,59 @@ fn startupReply(r: *StartupResponder, request: []const u8, peer: std.Io.net.IpAd
     defer conn.close();
     try testing.expectEqual(@as(isize, @intCast(request.len)), std.c.send(sv[1], request.ptr, request.len, 0));
     _ = std.c.shutdown(sv[1], 1);
-    try r.answer(&conn);
+    if (r) |responder| try responder.answer(&conn) else try handleConnection(testing.allocator, &conn);
     try conn.flush();
     const got = std.c.recv(sv[1], out.ptr, out.len, std.c.MSG.DONTWAIT);
     return out[0..@intCast(@max(got, 0))];
+}
+
+test "dense ne boot refuses inference and health stays unavailable through a demand load" {
+    const saved = dense_ne.enabled;
+    defer dense_ne.enabled = saved;
+    dense_ne.enabled = true;
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    const saved_registry = global_registry;
+    defer global_registry = saved_registry;
+    global_registry = reg;
+    const local: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var boot: StartupResponder = .{ .server = undefined, .registry = reg, .allocator = testing.allocator, .io = testing.io };
+    var buf: [4096]u8 = undefined;
+    const health = "GET /health HTTP/1.1\r\n\r\n";
+    const chat = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
+    var sch: scheduler_mod.Scheduler = undefined;
+    sch.registry = reg;
+    sch.io = testing.io;
+    sch.dense_loads = 0;
+    const saved_scheduler = global_scheduler;
+    defer global_scheduler = saved_scheduler;
+    global_scheduler = &sch;
+    const cfg = testRing26BA4B();
+    const a = try reg.registerStub("a", "/models/a", 10);
+    const b = try reg.registerStub("b", "/models/b", 10);
+    const other = try reg.registerStub("other", "/models/other", 10);
+    reg.mutex.lockUncancelable(testing.io);
+    sch.beginLoadLocked(a, &cfg);
+    sch.beginLoadLocked(b, &cfg);
+    sch.beginLoadLocked(other, &.{});
+    reg.mutex.unlock(testing.io);
+    try testing.expect(std.mem.startsWith(u8, try startupReply(&boot, chat, local, &buf), "HTTP/1.1 503"));
+    try testing.expect(std.mem.startsWith(u8, try startupReply(&boot, health, local, &buf), "HTTP/1.1 503"));
+    try testing.expect(std.mem.startsWith(u8, try startupReply(null, health, local, &buf), "HTTP/1.1 503"));
+    reg.mutex.lockUncancelable(testing.io);
+    sch.endLoadLocked(a, &cfg, .{ .ready = 10 });
+    reg.mutex.unlock(testing.io);
+    try testing.expect(std.mem.startsWith(u8, try startupReply(null, health, local, &buf), "HTTP/1.1 503"));
+    reg.mutex.lockUncancelable(testing.io);
+    sch.endLoadLocked(b, &cfg, .unloaded);
+    reg.mutex.unlock(testing.io);
+    try testing.expect(std.mem.startsWith(u8, try startupReply(null, health, local, &buf), "HTTP/1.1 200"));
+    reg.mutex.lockUncancelable(testing.io);
+    sch.beginLoadLocked(b, &cfg);
+    sch.endLoadLocked(b, &cfg, .{ .failed = "LoadFailed" });
+    sch.endLoadLocked(other, &.{}, .unloaded);
+    reg.mutex.unlock(testing.io);
+    try testing.expect(std.mem.startsWith(u8, try startupReply(null, health, local, &buf), "HTTP/1.1 200"));
 }
 
 test "PLD: the request's flag, else the default" {
@@ -11021,6 +11147,24 @@ test "context sizer: the prompt-cache reserve never takes more than half the roo
     // 128 GB Mac: the room dwarfs the reserve, which is billed in full as before.
     const big = resolvedContextForLoad(0, 0, 100_000 * MiB, 60_000 * MiB, reserve, transient, per_tok, 0);
     try t.expectEqual(autoContextFrom(safeContextForBudget(100_000 * MiB, 60_000 * MiB, reserve +| transient, per_tok, 0), 0), big);
+}
+
+test "sliding ring sink adds one fixed prefix per sliding producer to the cached session bill" {
+    var cfg = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .sliding_ring = true,
+        .num_hidden_layers = 30,
+        .sliding_window_pattern = 6,
+        .num_key_value_heads = 8,
+        .head_dim = 256,
+    };
+    const before = oneSessionEntryBytes(&cfg, 16, 16384);
+    cfg.sliding_ring_sink_rows = transformer_mod.SLIDING_RING_SINK_ROWS;
+    const extra: u64 = 25 * 8 * 256 * 4 * transformer_mod.SLIDING_RING_SINK_ROWS;
+    try testing.expectEqual(before + extra, oneSessionEntryBytes(&cfg, 16, 16384));
+    try testing.expectEqual(kvBytesPerTokenAtBits(before + extra, 8), oneSessionEntryBytes(&cfg, 8, 16384));
+    cfg.sliding_ring = false;
+    try testing.expectEqual(@as(u64, 0), sessionFixedBytes(&cfg, 16, 8192));
 }
 
 test "kvBytesPerTokenAtBits: the KV bill follows the CONFIGURED quant width" {
@@ -11659,7 +11803,6 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
         .engine = "mlx",
         .kv_quant = "8",
         .kv_attn_mode = .auto,
-        .decode_attn_quant = true,
         .prefill_chunk = 8192,
         .drafter = "none",
         .pld = .{ .enable = false, .draft_len = 5, .key_len = 3 },
@@ -11678,11 +11821,10 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     try testing.expectEqualStrings(build_options.version, st.get("version").?.string);
     try testing.expectEqualStrings("8", st.get("kv_quant").?.string);
     try testing.expectEqualStrings("auto", st.get("kv_attn_mode").?.string);
-    try testing.expect(st.get("decode_attn_quant").?.bool);
     try testing.expect(st.get("mtp") == null);
     try testing.expectEqual(@as(i64, 4), st.get("max_concurrent").?.integer);
 
-    const second = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "8", .kv_attn_mode = .dense, .decode_attn_quant = false, .prefill_chunk = 4096, .drafter = "dflash", .pld = PldDefaults.off, .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0 });
+    const second = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "8", .kv_attn_mode = .dense, .prefill_chunk = 4096, .drafter = "dflash", .pld = PldDefaults.off, .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0 });
     defer testing.allocator.free(second);
     var sp = try std.json.parseFromSlice(std.json.Value, testing.allocator, second[",\"settings\":".len..], .{});
     defer sp.deinit();
@@ -11691,7 +11833,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
 }
 
 test "settingsPropsJson: /props reports the prefill decode share" {
-    const frag = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "off", .kv_attn_mode = .auto, .decode_attn_quant = false, .prefill_chunk = 8192, .drafter = "none", .pld = PldDefaults.off, .max_concurrent = 8, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .prefill_decode_share = 0.5 });
+    const frag = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "off", .kv_attn_mode = .auto, .prefill_chunk = 8192, .drafter = "none", .pld = PldDefaults.off, .max_concurrent = 8, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .prefill_decode_share = 0.5 });
     defer testing.allocator.free(frag);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, frag[",\"settings\":".len..], .{});
     defer parsed.deinit();
@@ -11752,7 +11894,7 @@ test "mlxCacheLimitBytes: RAM-proportional cap, 2 GB floor, 8 GB ceiling" {
 
 test "mlxCacheLimitFromEnv: explicit bytes win, 0 disables, garbage falls through" {
     const GB: u64 = 1 << 30;
-    // The A/B off-switch: MLX_SERVE_CACHE_LIMIT=0 leaves MLX's default in
+    // The A/B off-switch: LESTO_CACHE_LIMIT=0 leaves MLX's default in
     // place so the pre-#110 behavior stays reachable in a same-boot A/B.
     try testing.expectEqual(@as(u64, 0), mlxCacheLimitFromEnv("0", 128 * GB));
     try testing.expectEqual(@as(u64, 3 * GB), mlxCacheLimitFromEnv("3221225472", 128 * GB));
@@ -12763,6 +12905,186 @@ test "prefillMemoryNeeded: fused hd-256 kernel drops the score bill, keeps KV + 
     );
 }
 
+fn testRing26BA4B() model_mod.ModelConfig {
+    return .{
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .hidden_size = 2816,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .head_dim = 256,
+        .global_head_dim = 512,
+        .num_global_key_value_heads = 2,
+        .attention_k_eq_v = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .sliding_ring = true,
+        .sliding_ring_sink_rows = 256,
+        .num_experts = 128,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 704,
+        .intermediate_size = 2112,
+        .intermediate_size_declared = true,
+        .vocab_size = 262144,
+        .tie_word_embeddings = true,
+        .quant_bits = 4,
+        .quant_group_size = 64,
+    };
+}
+
+test "dense ne admission prices the same width under pressure and after a warm restore" {
+    const saved = dense_ne.enabled;
+    defer dense_ne.enabled = saved;
+    dense_ne.enabled = true;
+    var cfg = testRing26BA4B();
+    try testing.expect(dense_ne.selected(&cfg));
+    const cap = pinPrefillChunk(&cfg);
+    try testing.expect(cap <= dense_ne.width);
+    try testing.expectEqual(cap, billedPrefillChunk(&cfg, 16, 1 << 40, 0, 0, 0, 0));
+    try testing.expectEqual(cap, billedPrefillChunk(&cfg, 16, 1 << 30, 1 << 30, 0, 0, 0));
+    cfg.pinned_prefill_chunk = 8192; // stale memory pin on a retained config
+    const width: u32 = @intCast(generate_mod.denseWidth(&cfg, 4096, false));
+    const kv = transformer_mod.KVQuantConfig.dense;
+    try testing.expectEqual(width, requestPrefillChunkNow(&cfg, 4096, 32, kv, 0, 0, false));
+    try testing.expectEqual(width, requestPrefillChunkNow(&cfg, 4096, 32, kv, 1024, 4096, true));
+}
+
+test "dense ne sizing, prefix budget and forward use the engine cap, not the memory pin or decode share" {
+    const saved = .{ dense_ne.enabled, generate_mod.prefill_chunk_explicit, generate_mod.prefill_chunk_override };
+    defer {
+        dense_ne.enabled = saved[0];
+        generate_mod.prefill_chunk_explicit = saved[1];
+        generate_mod.prefill_chunk_override = saved[2];
+    }
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    dense_ne.enabled = true;
+    var cfg = testRing26BA4B();
+    cfg.pinned_prefill_chunk = 512;
+    generate_mod.prefill_chunk_explicit = false;
+    try testing.expectEqual(@as(usize, 2048), generate_mod.forwardPrefillChunk(&cfg, 4096, 512, 1024));
+    try testing.expectEqual(@as(usize, 256), generate_mod.forwardPrefillChunk(&cfg, 4096, 512, generate_mod.prompt_logprobs_chunk));
+    try testing.expectEqual(@as(usize, 1024), generate_mod.forwardPrefillChunk(&cfg, 100_000, 512, 0));
+
+    generate_mod.prefill_chunk_explicit = true;
+    generate_mod.prefill_chunk_override = 8192;
+    // Engine selection is independent of the sliding-layer and ring predicates.
+    for ([_]bool{ true, false }) |sliding| {
+        cfg.has_sliding_window = sliding;
+        cfg.sliding_ring = sliding;
+        try testing.expect(dense_ne.selected(&cfg));
+        const width = generate_mod.forwardPrefillChunk(&cfg, 4096, 512, 1024);
+        try testing.expectEqual(@as(usize, 2048), width);
+        try testing.expectEqual(width, reportedPrefillChunk(&cfg));
+        try testing.expectEqual(@as(u64, width), sizingPrefillChunk(&cfg));
+        try testing.expectEqual(@as(u64, width), prefixCacheBudgetChunk(&cfg, cfg.pinned_prefill_chunk));
+    }
+}
+
+test "sliding ring review: chunk 2048 preserves the 26B-A4B auto-context configuration" {
+    const saved = .{
+        transformer_mod.vqmm_nax_probe_override,
+        transformer_mod.fused256_override,
+        transformer_mod.prefill_dq_gemm_override,
+        server_config.max_context_size,
+    };
+    defer {
+        transformer_mod.vqmm_nax_probe_override = saved[0];
+        transformer_mod.fused256_override = saved[1];
+        transformer_mod.prefill_dq_gemm_override = saved[2];
+        server_config.max_context_size = saved[3];
+    }
+    transformer_mod.vqmm_nax_probe_override = false; // No device probe.
+    transformer_mod.fused256_override = true;
+    transformer_mod.prefill_dq_gemm_override = true;
+    server_config.max_context_size = 0;
+    var cfg = testRing26BA4B();
+
+    // Auto reserves zero context bytes. With 16 GiB resident, the original
+    // share is (27648 - 16384 - 2048) / 4 = 2304 MiB. The MoE reserve is
+    // (512 MiB + 3*5632*2816*2 + chunk*(90112 + 450560)) * 5/4:
+    // 3393.4375 MiB at 4096, 2073.4375 MiB at 2048.
+    const explicit_ctx = manualContext(&cfg);
+    try testing.expectEqual(@as(u64, 0), sizerCtxKvBytes(&cfg, 16, explicit_ctx, 2048));
+    cfg.pinned_prefill_chunk = resolvePrefillChunk(&cfg, 16, 27648 << 20, 16 << 30, explicit_ctx, PREFIX_CACHE_MEM_DEFAULT);
+    try testing.expectEqual(@as(u32, 2048), cfg.pinned_prefill_chunk);
+
+    // At the reported auto context, both layouts have keep + 2048 and a sink.
+    cfg.pinned_context = 19456;
+    const session: u64 = 25 * 8 * 256 * 4 * (1024 + 2048 + 2048 + 256) + 5 * 2 * 512 * 4 * 19456;
+    try testing.expectEqual(session, sessionBytesAtChunk(&cfg, 16, cfg.pinned_context, cfg.pinned_prefill_chunk));
+    try testing.expectEqual(session, oneSessionEntryBytes(&cfg, 16, cfg.pinned_context));
+    // Fused hd-256 and dense KV: neither transient fires, so eval every four layers.
+    try testing.expectEqual(@as(u32, 4), Transformer.prefillEvalCadenceFor(Transformer.PREFILL_EVAL_CADENCE_DEFAULT, &cfg, 2048, 16 * 1024, false));
+}
+
+test "sliding ring review: live session pays for each candidate chunk before the pin" {
+    var cfg = testRing26BA4B();
+    const ctx = 262144;
+    const globals: u64 = 5 * 2 * 512 * 4 * ctx;
+    const row: u64 = 25 * 8 * 256 * 4;
+    const keep: u64 = 1024 + model_mod.ModelConfig.ring_slack;
+    const sink = 256;
+    for (PREFILL_CHUNK_LADDER) |chunk| {
+        const live = globals + row * (keep + chunk + sink);
+        try testing.expectEqual(live, sizerCtxKvBytes(&cfg, 16, ctx, chunk));
+    }
+
+    // Compaction replaces the wide chunk with ring slack, keeping the sink.
+    cfg.pinned_prefill_chunk = 8192;
+    const compact = globals + row * (keep + model_mod.ModelConfig.ring_slack + sink);
+    try testing.expectEqual(compact, oneSessionEntryBytes(&cfg, 16, ctx));
+}
+
+test "sliding ring review: explicit context preserves the share-only chunks of 8192 and 2048" {
+    const saved = .{
+        transformer_mod.vqmm_nax_probe_override,
+        transformer_mod.fused256_override,
+        transformer_mod.prefill_dq_gemm_override,
+    };
+    defer {
+        transformer_mod.vqmm_nax_probe_override = saved[0];
+        transformer_mod.fused256_override = saved[1];
+        transformer_mod.prefill_dq_gemm_override = saved[2];
+    }
+    transformer_mod.vqmm_nax_probe_override = false;
+    transformer_mod.fused256_override = true;
+    transformer_mod.prefill_dq_gemm_override = true;
+
+    const ctx = 262144;
+    const active: u64 = 16 << 30;
+    const hot = PREFIX_CACHE_MEM_DEFAULT;
+    const dense = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .sliding_ring = true,
+        .sliding_ring_sink_rows = 256,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .num_hidden_layers = 60,
+        .num_key_value_heads = 8,
+        .head_dim = 256,
+        .num_global_key_value_heads = 4,
+        .global_head_dim = 512,
+        .hidden_size = 4096,
+        .intermediate_size = 12288,
+        .intermediate_size_declared = true,
+        .quant_bits = 4,
+    };
+
+    // (48 - 16 - 2) GiB / 4 = 7680 MiB. The widest dense chunk, 8192, costs 6760 MiB.
+    // Subtracting the live session from the 30 GiB budget would leave only 5740 MiB.
+    const roomy: u64 = 48 << 30;
+    try testing.expect(prefillTransientReserve(&dense, 16, 8192) <= (roomy - active - hot) / 4);
+    try testing.expectEqual(@as(u32, 8192), resolvePrefillChunk(&dense, 16, roomy, active, ctx, hot));
+
+    // (27648 - 16384 - 2048) MiB / 4 = 2304 MiB. On the 26B-A4B, 2048 fits but 4096 does not.
+    const moe = testRing26BA4B();
+    const ceiling: u64 = 27648 << 20;
+    const share = (ceiling - active - hot) / 4;
+    try testing.expect(prefillTransientReserve(&moe, 16, 4096) > share);
+    try testing.expect(prefillTransientReserve(&moe, 16, 2048) <= share);
+    try testing.expectEqual(@as(u32, 2048), resolvePrefillChunk(&moe, 16, ceiling, active, ctx, hot));
+}
+
 test "resolvePrefillChunk: a squeezed box steps the chunk down; a roomy one keeps it" {
     // The reserve at the widest chunk must never claim more than a quarter of
     // what is left after the weights. Numbers are the measured 16 GB profile: Metal's working
@@ -13009,41 +13331,40 @@ test "checkAttentionMemory does not bill resident hot-cache buffers twice" {
 test "the chunk the guard BILLS is the chunk the forward will RUN" {
     // Fatal-class drift: the bill is linear in the chunk, so a guard that
     // models 512 while `generate` forwards 8192 admits a prefill that dies in
-    // an uncatchable Metal completion-handler throw. `effectivePrefillChunk`
-    // is the single resolver and every call site must hand it the model's
-    // pinned width — the sizer, the admission guard, and the prefill loop.
+    // an uncatchable Metal completion-handler throw. `effectivePrefillChunkForConfig`
+    // is the single resolver shared by the sizer, the admission guard, the ladder,
+    // and `generate.forwardPrefillChunk`, and every server call site must hand it
+    // the model's pinned or candidate width.
     const t = std.testing;
-    const srcs = [_][]const u8{ @embedFile("server.zig"), @embedFile("generate.zig") };
+    const server_src = @embedFile("server.zig");
+    const gen_src = @embedFile("generate.zig");
     var sites: usize = 0;
-    for (srcs) |src| {
-        var i: usize = 0;
-        // Needle split so this scan's own source cannot satisfy it.
-        const needle = "effectivePrefill" ++ "Chunk(";
-        while (std.mem.indexOfPos(u8, src, i, needle)) |at| {
-            i = at + 1;
-            // Skip the declaration itself.
-            if (at >= 3 and std.mem.eql(u8, src[at - 3 .. at], "fn ")) continue;
-            // Skip test call sites: a hit belongs to a test when the nearest `test "` above it is
-            // nearer than the nearest function header.
-            const before = src[0..at];
-            const last_test = std.mem.lastIndexOf(u8, before, "\ntest \"");
-            const last_fn = std.mem.lastIndexOf(u8, before, "\nfn ") orelse 0;
-            const last_pub_fn = std.mem.lastIndexOf(u8, before, "\npub fn ") orelse 0;
-            if (last_test) |lt| {
-                if (lt > @max(last_fn, last_pub_fn)) continue;
-            }
-            const tail = src[at..@min(src.len, at + 512)];
-            const end = std.mem.indexOf(u8, tail, "));") orelse
-                std.mem.indexOf(u8, tail, ");") orelse return error.CallSiteMoved;
-            // `rung` is a candidate being priced and `chosen`/the ladder floor becomes the pin; all
-            // are billed by `prefillNeededAtChunk`. A bare launch-width argument still fails.
-            const args = tail[0..end];
-            try t.expect(std.mem.indexOf(u8, args, "pinned_prefill_chunk") != null or
-                std.mem.indexOf(u8, args, "rung") != null or
-                std.mem.indexOf(u8, args, "chosen") != null or
-                std.mem.indexOf(u8, args, "PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1]") != null);
-            sites += 1;
+    var i: usize = 0;
+    // Needle split so this scan's own source cannot satisfy it.
+    const needle = "effectivePrefill" ++ "ChunkForConfig(";
+    while (std.mem.indexOfPos(u8, server_src, i, needle)) |at| {
+        i = at + 1;
+        if (at >= 3 and std.mem.eql(u8, server_src[at - 3 .. at], "fn ")) continue;
+        // Skip test call sites: a hit belongs to a test when the nearest `test "` above it is
+        // nearer than the nearest function header.
+        const before = server_src[0..at];
+        const last_test = std.mem.lastIndexOf(u8, before, "\ntest \"");
+        const last_fn = std.mem.lastIndexOf(u8, before, "\nfn ") orelse 0;
+        const last_pub_fn = std.mem.lastIndexOf(u8, before, "\npub fn ") orelse 0;
+        if (last_test) |lt| {
+            if (lt > @max(last_fn, last_pub_fn)) continue;
         }
+        const tail = server_src[at..@min(server_src.len, at + 512)];
+        const end = std.mem.indexOf(u8, tail, "));") orelse
+            std.mem.indexOf(u8, tail, ");") orelse return error.CallSiteMoved;
+        // `rung` is a candidate being priced and `chosen`/the ladder floor becomes the pin; all
+        // are billed by `prefillNeededAtChunk`. A bare launch-width argument still fails.
+        const args = tail[0..end];
+        try t.expect(std.mem.indexOf(u8, args, "pinned_prefill_chunk") != null or
+            std.mem.indexOf(u8, args, "rung") != null or
+            std.mem.indexOf(u8, args, "chosen") != null or
+            std.mem.indexOf(u8, args, "PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1]") != null);
+        sites += 1;
     }
     try t.expect(sites >= 3);
 
@@ -13059,12 +13380,25 @@ test "the chunk the guard BILLS is the chunk the forward will RUN" {
     try t.expect(std.mem.indexOf(u8, sched, ".pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk,") != null);
     try t.expect(std.mem.indexOf(u8, sched, "const req_prefill_chunk: u32 = if (slot.model.config) |cfg| blk: {") != null);
     try t.expect(std.mem.indexOf(u8, sched, "const pin = cfg.pinned_prefill_chunk;") != null);
-    try t.expect(std.mem.indexOf(u8, srcs[1], "xfm.config.pinned_prefill_chunk") == null);
+    try t.expect(std.mem.indexOf(u8, gen_src, "xfm.config.pinned_prefill_chunk") == null);
+
+    // Inside `Generator.initWithOptions` itself, `PREFILL_CHUNK` must come from
+    // `forwardPrefillChunk` (the single function tested across generate/server/scheduler).
+    const init_at = std.mem.indexOf(u8, gen_src, "pub fn initWithOptions(") orelse return error.CallSiteMoved;
+    const init_tail = gen_src[init_at..];
+    const init_end = std.mem.indexOfPos(u8, init_tail, 1, "\n    pub fn ") orelse init_tail.len;
+    const init_body = init_tail[0..init_end];
+    const chunk_stmt = std.mem.indexOf(u8, init_body, "const PREFILL_CHUNK: usize = forwardPrefill" ++ "Chunk(") orelse return error.CallSiteMoved;
+    const chunk_tail = init_body[chunk_stmt..@min(init_body.len, chunk_stmt + 256)];
+    const chunk_end = std.mem.indexOf(u8, chunk_tail, ");") orelse return error.CallSiteMoved;
+    const chunk_call = chunk_tail[0..chunk_end];
+    try t.expect(std.mem.indexOf(u8, chunk_call, "&xfm.config") != null);
+    try t.expect(std.mem.indexOf(u8, chunk_call, "options.pinned_prefill_chunk") != null);
+    try t.expect(std.mem.indexOf(u8, chunk_call, "options.decode_share_width_cap") != null);
 
     // And the width has to be frozen BEFORE anything is computed from it:
     // `pinPrefillChunk` runs at the top of `pinAutoContext`, above the
     // `--ctx-size` early-out, because the guard reads it on every request.
-    const server_src = srcs[0];
     const pin = std.mem.indexOf(u8, server_src, "fn pinAutoContext(") orelse return error.CallSiteMoved;
     const body = server_src[pin..@min(server_src.len, pin + 800)];
     const chunk_at = std.mem.indexOf(u8, body, "pinPrefillChunk(config)") orelse return error.PinMissing;
@@ -13599,6 +13933,124 @@ test "logprobs token strings are valid UTF-8 - a split multi-byte token can't br
     try std.testing.expectEqualStrings("é€", clean_parsed.value.object.get("token").?.string);
 }
 
+fn logprobBytesTokenizer() !Tokenizer {
+    var tok = Tokenizer.initEmptyForTests(testing.allocator, .sentencepiece_bpe);
+    errdefer tok.deinit();
+    tok.byte_fallback_decode = true;
+    try tok.id_to_token.put(1, "a");
+    try tok.id_to_token.put(2, "<0xC2>");
+    try tok.id_to_token.put(3, "<0xA0>");
+    try tok.id_to_token.put(4, "b");
+    try tok.id_to_token.put(5, "tail");
+    try tok.id_to_token.put(6, "<think>");
+    try tok.id_to_token.put(7, "</think>");
+    return tok;
+}
+
+test "logprobs bytes: every token of a split character survives and the bytes reconstruct the reply" {
+    const allocator = testing.allocator;
+    var tok = try logprobBytesTokenizer();
+    defer tok.deinit();
+    const ids = [_]u32{ 1, 2, 3, 4 };
+    const full = try tok.decode(allocator, &ids, false);
+    defer allocator.free(full);
+    try testing.expectEqualStrings("a\xc2\xa0b", full);
+
+    const r = contentTokenRange(allocator, &tok, &ids, full, full, false);
+    const lps: [ids.len]generate_mod.LogprobResult = @splat(.{ .token_logprob = -0.5, .top_logprobs = &.{} });
+    const json = try formatLogprobsObject(allocator, &tok, ids[r.start..r.end], lps[r.start..r.end]);
+    defer allocator.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    const entries = parsed.value.object.get("content").?.array.items;
+    try testing.expectEqual(ids.len, entries.len);
+    for (entries, full) |entry, byte| {
+        const bytes = entry.object.get("bytes").?.array.items;
+        try testing.expectEqual(@as(usize, 1), bytes.len);
+        try testing.expectEqual(@as(i64, byte), bytes[0].integer);
+        if (byte >= 0x80) try testing.expectEqualStrings("\u{fffd}", entry.object.get("token").?.string);
+    }
+}
+
+test "logprobs bytes: split characters before and after the reasoning cut, with a trimmed tail" {
+    const allocator = testing.allocator;
+    var tok = try logprobBytesTokenizer();
+    defer tok.deinit();
+    const ids = [_]u32{ 6, 2, 3, 7, 1, 2, 3, 4, 5 };
+    const full = try tok.decode(allocator, &ids, false);
+    defer allocator.free(full);
+    const cut = full[0 .. full.len - "tail".len];
+    const content = cut["<think>\xc2\xa0</think>".len..];
+    const r = contentTokenRange(allocator, &tok, &ids, cut, content, false);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, ids[r.start..r.end]);
+}
+
+test "logprobs bytes: an invalid run puts one replacement per byte into the full text" {
+    const allocator = testing.allocator;
+    var tok = try logprobBytesTokenizer();
+    defer tok.deinit();
+    // An unfinished lead invalidates the ASCII byte before it too, so "A" puts three bytes into the text.
+    try tok.id_to_token.put(9, "<0x41>");
+    const ids = [_]u32{ 9, 2, 4, 5 };
+    const full = try tok.decode(allocator, &ids, false);
+    defer allocator.free(full);
+    try testing.expectEqualStrings("\u{fffd}\u{fffd}btail", full);
+    const r = contentTokenRange(allocator, &tok, &ids, full, full[3..7], false);
+    try testing.expectEqualSlices(u32, &.{ 2, 4 }, ids[r.start..r.end]);
+}
+
+test "logprobs bytes: a stripped leading space does not displace the last token" {
+    const allocator = testing.allocator;
+    var tok = try logprobBytesTokenizer();
+    defer tok.deinit();
+    try tok.id_to_token.put(8, "▁");
+    const ids = [_]u32{ 8, 2, 3, 4 };
+    const full = try tok.decode(allocator, &ids, true);
+    defer allocator.free(full);
+    const r = contentTokenRange(allocator, &tok, &ids, full, full, true);
+    try testing.expectEqualSlices(u32, &.{ 2, 3, 4 }, ids[r.start..r.end]);
+}
+
+test "logprobs bytes: a byte alternative keeps its raw byte and a valid token string" {
+    const allocator = testing.allocator;
+    var tok = try logprobBytesTokenizer();
+    defer tok.deinit();
+    const json = try formatTokenLogprob(allocator, &tok, 1, -0.5, &.{.{ .token_id = 3, .logprob = -2.0 }});
+    defer allocator.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    const alt = parsed.value.object.get("top_logprobs").?.array.items[0].object;
+    try testing.expectEqualStrings("\u{fffd}", alt.get("token").?.string);
+    const bytes = alt.get("bytes").?.array.items;
+    try testing.expectEqual(@as(usize, 1), bytes.len);
+    try testing.expectEqual(@as(i64, 0xa0), bytes[0].integer);
+}
+
+test "logprobs bytes: completion offsets count a split character once across chunks and in one reply" {
+    const allocator = testing.allocator;
+    var tok = try logprobBytesTokenizer();
+    defer tok.deinit();
+    const ids = [_]u32{ 1, 2, 3, 4 };
+    var top = [_]generate_mod.TokenLogprob{.{ .token_id = 2, .logprob = -2.0 }};
+    const lps: [ids.len]generate_mod.LogprobResult = @splat(.{ .token_logprob = -0.5, .top_logprobs = &top });
+    for ([_]usize{ ids.len, 1 }) |chunk| {
+        var base: usize = 0;
+        var i: usize = 0;
+        while (i < ids.len) : (i += chunk) {
+            const json = try formatCompletionsLogprobs(allocator, &tok, ids[i..][0..chunk], lps[i..][0..chunk], false, &base);
+            defer allocator.free(json);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+            defer parsed.deinit();
+            const o = parsed.value.object;
+            const offsets = o.get("text_offset").?.array.items;
+            try testing.expectEqual(chunk, offsets.len);
+            for (offsets, i..) |offset, expected| try testing.expectEqual(@as(i64, @intCast(expected)), offset.integer);
+            try testing.expect(o.get("top_logprobs").?.array.items[0].object.get("\u{fffd}") != null);
+        }
+        try testing.expectEqual("a\xc2\xa0b".len, base);
+    }
+}
+
 test "contentTokenRange: logprobs cover the CONTENT, not the reasoning we stripped" {
     // `logprobs.content` is defined as the tokens of the message content, but we
     // built it from the whole generation — so on every model that thinks, entry
@@ -13623,29 +14075,29 @@ test "contentTokenRange: logprobs cover the CONTENT, not the reasoning we stripp
     const content = full[("<think>\nBecause.\n</think>").len..];
     try std.testing.expectEqualStrings("Canberra", content);
 
-    const r = contentTokenRange(allocator, &tok, &token_ids, full, content);
+    const r = contentTokenRange(allocator, &tok, &token_ids, full, content, false);
     try std.testing.expectEqual(@as(usize, 3), r.start);
     try std.testing.expectEqual(@as(usize, 5), r.end);
 
     // Whole text as content (a model that did not think) keeps every entry.
-    const all = contentTokenRange(allocator, &tok, &token_ids, full, full);
+    const all = contentTokenRange(allocator, &tok, &token_ids, full, full, false);
     try std.testing.expectEqual(@as(usize, 0), all.start);
     try std.testing.expectEqual(@as(usize, 5), all.end);
 
     // Empty content (a turn that was all reasoning) emits no entries rather
     // than the reasoning's.
-    const none = contentTokenRange(allocator, &tok, &token_ids, full, full[0..0]);
+    const none = contentTokenRange(allocator, &tok, &token_ids, full, full[0..0], false);
     try std.testing.expectEqual(@as(usize, 0), none.start);
     try std.testing.expectEqual(@as(usize, 0), none.end);
 
     // A content slice we cannot locate keeps the full range: an array we can't
     // align is still better than dropping it silently.
-    const foreign = contentTokenRange(allocator, &tok, &token_ids, full, "not in there");
+    const foreign = contentTokenRange(allocator, &tok, &token_ids, full, "not in there", false);
     try std.testing.expectEqual(@as(usize, 0), foreign.start);
     try std.testing.expectEqual(@as(usize, 5), foreign.end);
 
     // A token straddling the boundary belongs to content — it put bytes there.
-    const mid = contentTokenRange(allocator, &tok, &token_ids, full, full[("<think>\nBecause.\n</thi").len..]);
+    const mid = contentTokenRange(allocator, &tok, &token_ids, full, full[("<think>\nBecause.\n</thi").len..], false);
     try std.testing.expectEqual(@as(usize, 2), mid.start);
 }
 
@@ -13822,7 +14274,7 @@ const CheckoutCase = struct {
 
 test "growCoexistBytes: a MoE is billed the whole old cache on a growing append" {
     // The switch turns the predicate off for the whole process (cached env read): nothing to test then.
-    if (std.c.getenv("MLX_SERVE_MOE_SHORT_PREFILL_ONE_EVAL_OFF") != null) return error.SkipZigTest;
+    if (std.c.getenv("LESTO_MOE_SHORT_PREFILL_ONE_EVAL_OFF") != null) return error.SkipZigTest;
     // Its short forwards run without the mid-loop cadence, so the old buffer can live the whole loop.
     const t = std.testing;
     var cfg = model_mod.ModelConfig{};
@@ -14090,4 +14542,407 @@ test "resolvePrefillChunk: a dense arch keeps the 8192 rung" {
     const dense: model_mod.ModelConfig = .{ .model_type = "gemma4", .head_dim = 128, .num_attention_heads = 32, .num_key_value_heads = 8, .hidden_size = 4096, .intermediate_size = 14336, .num_hidden_layers = 32 };
     const huge: u64 = 1 << 50;
     try std.testing.expectEqual(@as(u32, 8192), resolvePrefillChunk(&dense, 16, huge, 0, 0, 0));
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "Gemma 4 26B-A4B default prefill chunk: sizer, per-request choice, adaptive width, props and log agree" {
+    const saved = .{
+        generate_mod.prefill_chunk_override,
+        generate_mod.prefill_chunk_explicit,
+        generate_mod.machine_prefill_chunk_cap,
+        transformer_mod.vqmm_nax_probe_override,
+        transformer_mod.fused256_override,
+        transformer_mod.prefill_dq_gemm_override,
+    };
+    defer {
+        generate_mod.prefill_chunk_override = saved[0];
+        generate_mod.prefill_chunk_explicit = saved[1];
+        generate_mod.machine_prefill_chunk_cap = saved[2];
+        transformer_mod.vqmm_nax_probe_override = saved[3];
+        transformer_mod.fused256_override = saved[4];
+        transformer_mod.prefill_dq_gemm_override = saved[5];
+    }
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    generate_mod.prefill_chunk_override = generate_mod.DEFAULT_PREFILL_CHUNK;
+    generate_mod.prefill_chunk_explicit = false;
+    generate_mod.machine_prefill_chunk_cap = std.math.maxInt(usize);
+    transformer_mod.vqmm_nax_probe_override = false;
+    transformer_mod.fused256_override = true;
+    transformer_mod.prefill_dq_gemm_override = true;
+
+    var cfg = testRing26BA4B();
+    const huge: u64 = 1 << 40;
+    // Even on a roomy machine where 8192 fits easily, resolvePrefillChunk and billedPrefillChunk stop at 2048.
+    try testing.expectEqual(@as(u32, 2048), resolvePrefillChunk(&cfg, 16, huge, 16 << 30, 0, PREFIX_CACHE_MEM_DEFAULT));
+    try testing.expectEqual(@as(u32, 2048), billedPrefillChunk(&cfg, 16, huge, 16 << 30, 0, PREFIX_CACHE_MEM_DEFAULT, 0));
+    cfg.pinned_prefill_chunk = 2048;
+
+    // Per-request choice keeps 2048.
+    try testing.expectEqual(@as(u32, 2048), chooseRequestPrefillChunk(&cfg, 16384, 256, 16, huge, cfg.pinned_prefill_chunk, 0, .{}));
+
+    // Adaptive width never widens Gemma 4 26B-A4B past 2048, even if handed cap=8192 and huge headroom.
+    var st = generate_mod.AdaptiveWidthState{};
+    try testing.expectEqual(@as(u32, 2048), adaptivePrefillWidth(&cfg, 16, 4096, huge, 2048, 8192, &st));
+    try testing.expectEqual(@as(u32, 2048), adaptivePrefillWidth(&cfg, 16, 4096, huge, 2048, 8192, &st));
+    try testing.expectEqual(@as(u32, 2048), adaptCapFor(&cfg, 16384));
+
+    // Reported /props setting and load-time log report 2048 without claiming memory lowered it.
+    try testing.expectEqual(@as(usize, 2048), reportedPrefillChunk(&cfg));
+    const log_default = prefillChunkLogFor(&cfg);
+    try testing.expect(log_default.emit);
+    try testing.expectEqual(@as(usize, 2048), log_default.width);
+    try testing.expectEqual(@as(u32, 2048), log_default.default_width);
+    try testing.expect(!log_default.lowered_by_memory);
+
+    // Explicit --prefill-chunk 8192 and 4096 restore those widths across bill, props and log.
+    try testing.expectEqual(@as(u32, 8192), billedPrefillChunk(&cfg, 16, huge, 16 << 30, 0, PREFIX_CACHE_MEM_DEFAULT, 8192));
+    try testing.expectEqual(@as(u32, 4096), billedPrefillChunk(&cfg, 16, huge, 16 << 30, 0, PREFIX_CACHE_MEM_DEFAULT, 4096));
+    generate_mod.prefill_chunk_explicit = true;
+    generate_mod.prefill_chunk_override = 8192;
+    try testing.expectEqual(@as(u32, 8192), explicitPrefillChunk());
+    try testing.expectEqual(@as(usize, 8192), reportedPrefillChunk(&cfg));
+    try testing.expect(prefillChunkLogFor(&cfg).emit);
+    try testing.expect(!prefillChunkLogFor(&cfg).lowered_by_memory);
+    generate_mod.prefill_chunk_override = 4096;
+    try testing.expectEqual(@as(u32, 4096), explicitPrefillChunk());
+    try testing.expectEqual(@as(usize, 4096), reportedPrefillChunk(&cfg));
+    try testing.expect(prefillChunkLogFor(&cfg).emit);
+    try testing.expect(!prefillChunkLogFor(&cfg).lowered_by_memory);
+
+    // Explicit LESTO_PREFILL_CHUNK=8192 and 4096 restore those widths across bill, props and log.
+    generate_mod.prefill_chunk_explicit = false;
+    generate_mod.prefill_chunk_override = generate_mod.DEFAULT_PREFILL_CHUNK;
+    _ = setenv("LESTO_PREFILL_CHUNK", "8192", 1);
+    defer _ = unsetenv("LESTO_PREFILL_CHUNK");
+    try testing.expectEqual(@as(u32, 8192), explicitPrefillChunk());
+    try testing.expectEqual(@as(usize, 8192), reportedPrefillChunk(&cfg));
+    try testing.expect(prefillChunkLogFor(&cfg).emit);
+    try testing.expect(!prefillChunkLogFor(&cfg).lowered_by_memory);
+    _ = setenv("LESTO_PREFILL_CHUNK", "4096", 1);
+    try testing.expectEqual(@as(u32, 4096), explicitPrefillChunk());
+    try testing.expectEqual(@as(usize, 4096), reportedPrefillChunk(&cfg));
+    try testing.expect(prefillChunkLogFor(&cfg).emit);
+    try testing.expect(!prefillChunkLogFor(&cfg).lowered_by_memory);
+}
+
+test "Gemma 4 26B-A4B memory lowering: steps below 2048 on little memory and logs it" {
+    const saved = .{
+        generate_mod.prefill_chunk_override,
+        generate_mod.prefill_chunk_explicit,
+        generate_mod.machine_prefill_chunk_cap,
+        transformer_mod.vqmm_nax_probe_override,
+        transformer_mod.fused256_override,
+        transformer_mod.prefill_dq_gemm_override,
+    };
+    defer {
+        generate_mod.prefill_chunk_override = saved[0];
+        generate_mod.prefill_chunk_explicit = saved[1];
+        generate_mod.machine_prefill_chunk_cap = saved[2];
+        transformer_mod.vqmm_nax_probe_override = saved[3];
+        transformer_mod.fused256_override = saved[4];
+        transformer_mod.prefill_dq_gemm_override = saved[5];
+    }
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    generate_mod.prefill_chunk_override = generate_mod.DEFAULT_PREFILL_CHUNK;
+    generate_mod.prefill_chunk_explicit = false;
+    generate_mod.machine_prefill_chunk_cap = std.math.maxInt(usize);
+    transformer_mod.vqmm_nax_probe_override = false;
+    transformer_mod.fused256_override = true;
+    transformer_mod.prefill_dq_gemm_override = true;
+
+    var cfg = testRing26BA4B();
+    const active: u64 = 16 << 30;
+    const hot: u64 = PREFIX_CACHE_MEM_DEFAULT;
+    const res_1024 = prefillTransientReserve(&cfg, 16, 1024);
+    const res_2048 = prefillTransientReserve(&cfg, 16, 2048);
+    try testing.expect(res_1024 < res_2048);
+
+    // Choose a ceiling whose quarter-share fits 1024 but not 2048.
+    const ceil_1024: u64 = active + hot + res_1024 * 4;
+    try testing.expectEqual(@as(u32, 1024), resolvePrefillChunk(&cfg, 16, ceil_1024, active, 0, hot));
+    cfg.pinned_prefill_chunk = 1024;
+    try testing.expectEqual(@as(usize, 1024), reportedPrefillChunk(&cfg));
+    const log_1024 = prefillChunkLogFor(&cfg);
+    try testing.expect(log_1024.emit);
+    try testing.expectEqual(@as(usize, 1024), log_1024.width);
+    try testing.expectEqual(@as(u32, 2048), log_1024.default_width);
+    try testing.expect(log_1024.lowered_by_memory);
+
+    // Even tighter ceiling steps down to the 512 floor.
+    const ceil_512: u64 = active + hot + (64 << 20);
+    try testing.expectEqual(@as(u32, 512), resolvePrefillChunk(&cfg, 16, ceil_512, active, 0, hot));
+
+    // Adaptive width also steps down below 2048 when headroom is under chunk cost.
+    const cost_1024 = prefillChunkCost(&cfg, 16, 1024, 4096);
+    var st = generate_mod.AdaptiveWidthState{};
+    try testing.expectEqual(@as(u32, 1024), adaptivePrefillWidth(&cfg, 16, 4096, cost_1024, 2048, 2048, &st));
+    try testing.expect(st.ratcheted);
+}
+
+test "billed width equals running width across admission guard, ring, context sizer and forward" {
+    const saved = .{
+        generate_mod.prefill_chunk_override,
+        generate_mod.prefill_chunk_explicit,
+        generate_mod.machine_prefill_chunk_cap,
+        transformer_mod.vqmm_nax_probe_override,
+        transformer_mod.fused256_override,
+        transformer_mod.prefill_dq_gemm_override,
+    };
+    defer {
+        generate_mod.prefill_chunk_override = saved[0];
+        generate_mod.prefill_chunk_explicit = saved[1];
+        generate_mod.machine_prefill_chunk_cap = saved[2];
+        transformer_mod.vqmm_nax_probe_override = saved[3];
+        transformer_mod.fused256_override = saved[4];
+        transformer_mod.prefill_dq_gemm_override = saved[5];
+    }
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    generate_mod.prefill_chunk_override = generate_mod.DEFAULT_PREFILL_CHUNK;
+    generate_mod.prefill_chunk_explicit = false;
+    generate_mod.machine_prefill_chunk_cap = std.math.maxInt(usize);
+    transformer_mod.vqmm_nax_probe_override = false;
+    transformer_mod.fused256_override = true;
+    transformer_mod.prefill_dq_gemm_override = true;
+
+    var cfg = testRing26BA4B();
+    cfg.pinned_prefill_chunk = 2048;
+
+    // Context sizer and /props agree with the forward's base width.
+    try testing.expectEqual(@as(u64, 2048), sizingPrefillChunk(&cfg));
+    try testing.expectEqual(@as(usize, 2048), reportedPrefillChunk(&cfg));
+
+    // Across every prompt length, the admission guard bills the exact chunk `forwardPrefillChunk` runs,
+    // and the sliding ring fixed bytes bill keep + that exact chunk + sink.
+    for ([_]usize{ 1024, 2560, 8192, 16384, 32768, 100_000, 262_144 }) |seq| {
+        const bill = prefillAdmissionBill(&cfg, seq, 256, transformer_mod.KVQuantConfig.dense, null, .{});
+        const forward_chunk = generate_mod.forwardPrefillChunk(&cfg, seq, cfg.pinned_prefill_chunk, 0);
+        try testing.expectEqual(@as(u64, forward_chunk), bill.chunk);
+        try testing.expect(bill.chunk <= 2048);
+        try testing.expectEqual(cfg.kvFixedBytes(bill.chunk), sessionFixedBytes(&cfg, 16, bill.chunk));
+        try testing.expectEqual(prefillNeededAtChunk(&cfg, seq, 256, 16, bill.chunk, .{}), bill.needed);
+    }
+
+    // With explicit --prefill-chunk 8192, both guard and forward agree on 8192 at 16k and 4096 at 32k,
+    // and the 2048 default bills strictly less memory than 8192 at 16k.
+    const bill_2048 = prefillAdmissionBill(&cfg, 16384, 256, transformer_mod.KVQuantConfig.dense, null, .{});
+    generate_mod.prefill_chunk_explicit = true;
+    generate_mod.prefill_chunk_override = 8192;
+    try testing.expectEqual(@as(u64, 8192), sizingPrefillChunk(&cfg));
+    const bill_8192 = prefillAdmissionBill(&cfg, 16384, 256, transformer_mod.KVQuantConfig.dense, null, .{});
+    try testing.expectEqual(@as(u64, 8192), bill_8192.chunk);
+    try testing.expect(bill_2048.needed < bill_8192.needed);
+    try testing.expectEqual(@as(u64, 4096), prefillAdmissionBill(&cfg, 32768, 256, transformer_mod.KVQuantConfig.dense, null, .{}).chunk);
+}
+
+test "Gemma 4 26B-A4B offers the same context where memory already allowed at most 2048, never less where it ran wider" {
+    const saved = .{
+        transformer_mod.vqmm_nax_probe_override,
+        transformer_mod.fused256_override,
+        transformer_mod.prefill_dq_gemm_override,
+    };
+    defer {
+        transformer_mod.vqmm_nax_probe_override = saved[0];
+        transformer_mod.fused256_override = saved[1];
+        transformer_mod.prefill_dq_gemm_override = saved[2];
+    }
+    transformer_mod.vqmm_nax_probe_override = false;
+    transformer_mod.fused256_override = true;
+    transformer_mod.prefill_dq_gemm_override = true;
+
+    const cfg = testRing26BA4B();
+    const hot: u64 = PREFIX_CACHE_MEM_DEFAULT;
+    const Case = struct { ceiling_mib: u64, resident_mib: u64, before: u32, after: u32, offered_before: u32, offered_after: u32 };
+    for ([_]Case{
+        .{ .ceiling_mib = 24576, .resident_mib = 13619, .before = 2048, .after = 2048, .offered_before = 160768, .offered_after = 160768 },
+        .{ .ceiling_mib = 24576, .resident_mib = 15769, .before = 1024, .after = 1024, .offered_before = 128000, .offered_after = 128000 },
+        .{ .ceiling_mib = 27648, .resident_mib = 16384, .before = 2048, .after = 2048, .offered_before = 168960, .offered_after = 168960 },
+        .{ .ceiling_mib = 32768, .resident_mib = 17000, .before = 4096, .after = 2048, .offered_before = 246784, .offered_after = 262144 },
+        .{ .ceiling_mib = 49152, .resident_mib = 16384, .before = 8192, .after = 2048, .offered_before = 262144, .offered_after = 262144 },
+    }) |c| {
+        const ceiling = c.ceiling_mib << 20;
+        const resident = c.resident_mib << 20;
+        // The ladder from 8192 down is what sized this model before its own default.
+        const before: u32 = for (PREFILL_CHUNK_LADDER) |rung| {
+            if (rung <= 8192 and prefillTransientReserve(&cfg, 16, rung) <= prefillChunkCap(&cfg, ceiling, resident, 0, hot)) break rung;
+        } else 512;
+        const after = resolvePrefillChunk(&cfg, 16, ceiling, resident, 0, hot);
+        try testing.expectEqual(c.before, before);
+        try testing.expectEqual(c.after, after);
+        const offered = [2]u32{ contextAtChunk(&cfg, ceiling, resident, before), contextAtChunk(&cfg, ceiling, resident, after) };
+        std.debug.print("ceiling {d} MiB, resident {d} MiB: chunk {d} -> {d}, offered context {d} -> {d}\n", .{ c.ceiling_mib, c.resident_mib, before, after, offered[0], offered[1] });
+        try testing.expectEqual(c.offered_before, offered[0]);
+        try testing.expectEqual(c.offered_after, offered[1]);
+    }
+}
+
+fn contextAtChunk(config: *const model_mod.ModelConfig, ceiling: u64, resident: u64, chunk: u32) u32 {
+    const reserve = PREFIX_CACHE_MEM_DEFAULT +| prefillTransientReserve(config, 16, chunk) +| sessionFixedBytes(config, 16, chunk);
+    return autoContextFrom(safeContextForBudget(ceiling, resident, reserve, sessionBytesPerToken(config, 16), 0), 262_144);
+}
+
+test "prefixCacheBudgetChunk: models without the sliding ring keep the memory-pinned width" {
+    const saved = .{
+        generate_mod.prefill_chunk_override,
+        generate_mod.prefill_chunk_explicit,
+        generate_mod.machine_prefill_chunk_cap,
+    };
+    defer {
+        generate_mod.prefill_chunk_override = saved[0];
+        generate_mod.prefill_chunk_explicit = saved[1];
+        generate_mod.machine_prefill_chunk_cap = saved[2];
+    }
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    generate_mod.prefill_chunk_override = 4096;
+    generate_mod.prefill_chunk_explicit = true;
+    generate_mod.machine_prefill_chunk_cap = std.math.maxInt(usize);
+
+    // Non-target model without the sliding ring keeps the memory-pinned width (8192), not sizingPrefillChunk (4096).
+    var dense_no_ring = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 60,
+        .num_attention_heads = 16,
+        .head_dim = 256,
+        .has_sliding_window = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .sliding_ring = false,
+        .pinned_prefill_chunk = 8192,
+    };
+    try testing.expectEqual(@as(u64, 8192), prefixCacheBudgetChunk(&dense_no_ring, 8192));
+
+    // Same model WITH the sliding ring uses sizingPrefillChunk (4096).
+    var dense_ring = dense_no_ring;
+    dense_ring.sliding_ring = true;
+    try testing.expectEqual(@as(u64, 4096), prefixCacheBudgetChunk(&dense_ring, 8192));
+
+    // Env override on a model without the ring still keeps the memory-pinned width.
+    generate_mod.prefill_chunk_explicit = false;
+    generate_mod.prefill_chunk_override = generate_mod.DEFAULT_PREFILL_CHUNK;
+    _ = setenv("LESTO_PREFILL_CHUNK", "4096", 1);
+    defer _ = unsetenv("LESTO_PREFILL_CHUNK");
+    try testing.expectEqual(@as(u64, 8192), prefixCacheBudgetChunk(&dense_no_ring, 8192));
+    try testing.expectEqual(@as(u64, 4096), prefixCacheBudgetChunk(&dense_ring, 8192));
+
+    // Gemma 4 26B-A4B uses sizingPrefillChunk whether the ring is on or off.
+    var target_no_ring = testRing26BA4B();
+    target_no_ring.sliding_ring = false;
+    target_no_ring.pinned_prefill_chunk = 2048;
+    try testing.expectEqual(@as(u64, 4096), prefixCacheBudgetChunk(&target_no_ring, 2048));
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    try testing.expectEqual(@as(u64, 2048), prefixCacheBudgetChunk(&target_no_ring, 2048));
+}
+
+test "other models keep their old resolved, billed, adaptive, reported and logged widths" {
+    const saved = .{
+        generate_mod.prefill_chunk_override,
+        generate_mod.prefill_chunk_explicit,
+        generate_mod.machine_prefill_chunk_cap,
+        transformer_mod.vqmm_nax_probe_override,
+        transformer_mod.fused256_override,
+        transformer_mod.prefill_dq_gemm_override,
+    };
+    defer {
+        generate_mod.prefill_chunk_override = saved[0];
+        generate_mod.prefill_chunk_explicit = saved[1];
+        generate_mod.machine_prefill_chunk_cap = saved[2];
+        transformer_mod.vqmm_nax_probe_override = saved[3];
+        transformer_mod.fused256_override = saved[4];
+        transformer_mod.prefill_dq_gemm_override = saved[5];
+    }
+    _ = unsetenv("LESTO_PREFILL_CHUNK");
+    generate_mod.prefill_chunk_override = generate_mod.DEFAULT_PREFILL_CHUNK;
+    generate_mod.prefill_chunk_explicit = false;
+    generate_mod.machine_prefill_chunk_cap = std.math.maxInt(usize);
+    transformer_mod.vqmm_nax_probe_override = false;
+    transformer_mod.fused256_override = true;
+    transformer_mod.prefill_dq_gemm_override = true;
+
+    const huge: u64 = 1 << 42;
+
+    // 1. Dense Gemma 4: keeps 8192 default, long-context 4096 at 32k, adaptive step-up past 2048.
+    var dense_gemma = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 60,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .head_dim = 256,
+        .num_global_key_value_heads = 4,
+        .global_head_dim = 512,
+        .hidden_size = 4096,
+        .intermediate_size = 12288,
+        .intermediate_size_declared = true,
+        .has_sliding_window = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .quant_bits = 4,
+    };
+    try testing.expectEqual(@as(u32, 8192), resolvePrefillChunk(&dense_gemma, 16, huge, 16 << 30, 0, PREFIX_CACHE_MEM_DEFAULT));
+    dense_gemma.pinned_prefill_chunk = 8192;
+    try testing.expectEqual(@as(usize, 8192), reportedPrefillChunk(&dense_gemma));
+    try testing.expect(!prefillChunkLogFor(&dense_gemma).emit);
+    try testing.expectEqual(@as(u64, 8192), prefillAdmissionBill(&dense_gemma, 16384, 256, null, null, .{}).chunk);
+    try testing.expectEqual(@as(u64, 4096), prefillAdmissionBill(&dense_gemma, 32768, 256, null, null, .{}).chunk);
+    var st_dense = generate_mod.AdaptiveWidthState{};
+    _ = adaptivePrefillWidth(&dense_gemma, 16, 4096, huge, 2048, 8192, &st_dense);
+    try testing.expectEqual(@as(u32, 4096), adaptivePrefillWidth(&dense_gemma, 16, 4096, huge, 2048, 8192, &st_dense));
+
+    // When memory lowers a non-target model, /props still reports prefill_chunk_override (8192),
+    // and the load log emits the memory-sized-down line (matching pre-change behavior).
+    dense_gemma.pinned_prefill_chunk = 1024;
+    try testing.expectEqual(@as(usize, 8192), reportedPrefillChunk(&dense_gemma));
+    const dense_low_log = prefillChunkLogFor(&dense_gemma);
+    try testing.expect(dense_low_log.emit);
+    try testing.expect(dense_low_log.lowered_by_memory);
+    try testing.expectEqual(@as(usize, 1024), dense_low_log.width);
+    try testing.expectEqual(@as(u32, 8192), dense_low_log.default_width);
+    // Env override does not move /props for non-target models either.
+    dense_gemma.pinned_prefill_chunk = 8192;
+    {
+        _ = setenv("LESTO_PREFILL_CHUNK", "4096", 1);
+        defer _ = unsetenv("LESTO_PREFILL_CHUNK");
+        try testing.expectEqual(@as(usize, 8192), reportedPrefillChunk(&dense_gemma));
+        try testing.expect(!prefillChunkLogFor(&dense_gemma).emit);
+    }
+
+    // 2. MoE without sliding layers: keeps 8192 sizer rung and 4096 fused-256 non-sliding MoE cap.
+    var nonsliding_moe = model_mod.ModelConfig{
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .num_attention_heads = 24,
+        .num_key_value_heads = 4,
+        .head_dim = 256,
+        .hidden_size = 2816,
+        .num_experts = 128,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 704,
+        .has_sliding_window = false,
+        .quant_bits = 4,
+    };
+    try testing.expectEqual(@as(u32, 8192), resolvePrefillChunk(&nonsliding_moe, 16, huge, 16 << 30, 0, PREFIX_CACHE_MEM_DEFAULT));
+    nonsliding_moe.pinned_prefill_chunk = 8192;
+    try testing.expectEqual(@as(usize, 8192), reportedPrefillChunk(&nonsliding_moe));
+    try testing.expect(!prefillChunkLogFor(&nonsliding_moe).emit);
+    try testing.expectEqual(@as(u64, 4096), prefillAdmissionBill(&nonsliding_moe, 16384, 256, null, null, .{}).chunk);
+    var st_moe = generate_mod.AdaptiveWidthState{};
+    _ = adaptivePrefillWidth(&nonsliding_moe, 16, 4096, huge, 2048, 4096, &st_moe);
+    try testing.expectEqual(@as(u32, 4096), adaptivePrefillWidth(&nonsliding_moe, 16, 4096, huge, 2048, 4096, &st_moe));
+
+    // 3. Head width 128 (both dense and MoE+sliding): keeps 8192 at every context.
+    var hd128_moe = testRing26BA4B();
+    hd128_moe.head_dim = 128;
+    try testing.expectEqual(@as(u32, 8192), resolvePrefillChunk(&hd128_moe, 16, huge, 16 << 30, 0, PREFIX_CACHE_MEM_DEFAULT));
+    hd128_moe.pinned_prefill_chunk = 8192;
+    try testing.expectEqual(@as(usize, 8192), reportedPrefillChunk(&hd128_moe));
+    try testing.expect(!prefillChunkLogFor(&hd128_moe).emit);
+    try testing.expectEqual(@as(u64, 8192), prefillAdmissionBill(&hd128_moe, 100_000, 256, null, null, .{}).chunk);
+
+    // 4. Model declaring a sliding window with only global layers keeps the sliding-window attention cap.
+    var all_global_moe = testRing26BA4B();
+    all_global_moe.sliding_window_pattern = 1;
+    all_global_moe.pinned_prefill_chunk = 8192;
+    try testing.expect(!all_global_moe.hasSlidingLayers());
+    try testing.expectEqual(@as(u64, 8192), prefillAdmissionBill(&all_global_moe, 16384, 256, null, null, .{}).chunk);
+    try testing.expectEqual(@as(u64, 1024), prefillAdmissionBill(&all_global_moe, 100_000, 256, null, null, .{}).chunk);
 }

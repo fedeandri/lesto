@@ -16,8 +16,8 @@ for (int k = int(lane) * 16; k < K; k += 512) {
   float wv[16];
   const uint words[4] = {q.x, q.y, q.z, q.w};
   for (int i = 0; i < 4; ++i) {
-    const float2 lo = mlxserve_e4m3x2(words[i]);
-    const float2 hi = mlxserve_e4m3x2(words[i] >> 8);
+    const float2 lo = lesto_e4m3x2(words[i]);
+    const float2 hi = lesto_e4m3x2(words[i] >> 8);
     wv[4 * i + 0] = lo.x;
     wv[4 * i + 1] = hi.x;
     wv[4 * i + 2] = lo.y;

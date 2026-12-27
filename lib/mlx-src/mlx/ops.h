@@ -1584,6 +1584,12 @@ MLX_API array quantized_matmul(
 MLX_API void set_quantized_matmul_row_exact(bool on);
 MLX_API bool quantized_matmul_row_exact();
 
+/** Lesto: capture a fixed K partition count in quantized matmuls built by
+ * this thread. Metal honors it for unbatched transposed products of 64+
+ * rows. One means unsplit; zero or an invalid split keeps stock dispatch. */
+MLX_API void set_quantized_matmul_split_k_pin(int pin);
+MLX_API int quantized_matmul_split_k_pin();
+
 /** Lesto (configuration C14): while on, the row-exact quantized matmuls the
  * calling thread builds run a bf16 4-bit group-64 product of 2 or 3 rows on
  * the measured load-once multi-row qmv kernel (rps 2 with the whole last

@@ -33,7 +33,7 @@ if [[ ! -x "$BINARY" ]]; then
     exit 1
 fi
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" >/dev/null 2>&1 || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" >/dev/null 2>&1 || true
 sleep 1
 
 LOG=$(mktemp)
@@ -76,7 +76,7 @@ assert_tool_call() {
     payload=$(SYS="$system" USR="$user" python3 -c '
 import json, os
 print(json.dumps({
-    "model": "mlx-serve",
+    "model": "lesto",
     "messages": [
         {"role": "system", "content": os.environ["SYS"]},
         {"role": "user",   "content": os.environ["USR"]},

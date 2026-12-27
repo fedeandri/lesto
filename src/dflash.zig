@@ -428,12 +428,6 @@ fn jsonFloat(v: std.json.Value) f32 {
     };
 }
 
-fn contractFloat(contract: Contract, key: []const u8) !f32 {
-    const v = contract.get(key) orelse return error.IncompleteDflashConfig;
-    if (v != .float and v != .integer) return error.InvalidDflashConfigValue;
-    return jsonFloat(v);
-}
-
 /// Every `target_layer_ids` entry must name an existing trunk layer — the
 /// capture seam retains `hidden_states[i+1]`, so `i` must be < trunk depth.
 /// Named error at load, not warmup death.
@@ -531,17 +525,17 @@ pub const DEFAULT_QUANT_BITS: u32 = 8;
 ///   trunk head:       57.8 tok/s, 2.37 accepted/round
 /// The lever was defaulted on at block 16, where the head was 10 ms of a
 /// 175 ms round; at block 5 it is under 2 ms of ~60 and the acceptance it
-/// costs is worth more than the bytes it saves. `MLX_SERVE_DFLASH_DRAFT_HEAD_BITS`
+/// costs is worth more than the bytes it saves. `LESTO_DFLASH_DRAFT_HEAD_BITS`
 /// still selects a width for the A/B.
 pub const DEFAULT_DRAFT_HEAD_BITS: u32 = 0;
 /// Preferred affine group size, narrowed to 32 when 64 does not divide the
 /// contraction dim, dense when neither does.
 pub const QUANT_GROUP: u32 = 64;
 
-/// `MLX_SERVE_DFLASH_QUANT_BITS`: absent → `DEFAULT_QUANT_BITS`, a supported
+/// `LESTO_DFLASH_QUANT_BITS`: absent → `DEFAULT_QUANT_BITS`, a supported
 /// affine width → that, anything else ("0", "off") → dense bf16.
 pub fn quantBitsFromEnv() u32 {
-    const p = std.c.getenv("MLX_SERVE_DFLASH_QUANT_BITS") orelse return defaultQuantBits(transformer_mod.verifyQmmNaxAvailable());
+    const p = std.c.getenv("LESTO_DFLASH_QUANT_BITS") orelse return defaultQuantBits(transformer_mod.verifyQmmNaxAvailable());
     const v = std.fmt.parseInt(u32, std.mem.span(p), 10) catch return 0;
     return switch (v) {
         2, 3, 4, 5, 6, 8 => v,
@@ -799,7 +793,7 @@ pub const DflashModel = struct {
     layers: []DflashLayer,
 
     /// Optional DRAFT-ONLY low-bit lm_head, requantized from the trunk's at
-    /// bind time (`MLX_SERVE_DFLASH_DRAFT_HEAD_BITS`, default 0 disables).
+    /// bind time (`LESTO_DFLASH_DRAFT_HEAD_BITS`, default 0 disables).
     /// Only the block's draft argmax projects through it — VERIFICATION is a
     /// trunk forward and never touches it, so the emitted distribution is
     /// untouched; drafts just read ~⅓ of the bytes of a full-vocab head.
@@ -911,10 +905,10 @@ pub const DflashModel = struct {
         try self.buildDraftHead(target, bits);
     }
 
-    /// `MLX_SERVE_DFLASH_DRAFT_HEAD_BITS`: absent → DEFAULT_DRAFT_HEAD_BITS,
+    /// `LESTO_DFLASH_DRAFT_HEAD_BITS`: absent → DEFAULT_DRAFT_HEAD_BITS,
     /// a supported affine width → that, anything else ("0", "off") → disabled.
     pub fn draftHeadBitsFromEnv() u32 {
-        const p = std.c.getenv("MLX_SERVE_DFLASH_DRAFT_HEAD_BITS") orelse return DEFAULT_DRAFT_HEAD_BITS;
+        const p = std.c.getenv("LESTO_DFLASH_DRAFT_HEAD_BITS") orelse return DEFAULT_DRAFT_HEAD_BITS;
         const v = std.fmt.parseInt(u32, std.mem.span(p), 10) catch return 0;
         return switch (v) {
             2, 3, 4, 6, 8 => v,
@@ -1850,15 +1844,11 @@ pub const SelectedPath = struct {
     /// density q over the candidate set (zero everywhere else). Null on the
     /// greedy trace.
     q: ?[]f32,
-    /// [m] the chosen candidate's share of its step's softmax (temperature 1, or the
-    /// sampling temperature): how sure the selector is, which `dflash_policy` calibrates.
-    conf: []f32,
 
     pub fn deinit(self: *SelectedPath, allocator: std.mem.Allocator) void {
         allocator.free(self.ids);
         allocator.free(self.chosen_idx);
         allocator.free(self.cand_ids);
-        allocator.free(self.conf);
         if (self.q) |qv| allocator.free(qv);
     }
 };
@@ -2314,15 +2304,6 @@ fn preorder(allocator: std.mem.Allocator, t: *DraftTree) !void {
     }
 }
 
-/// `scores[i]`'s share of the softmax over `scores`.
-fn softmaxShare(scores: []const f32, i: usize) f32 {
-    var mx: f32 = -std.math.inf(f32);
-    for (scores) |sc| mx = @max(mx, sc);
-    var total: f32 = 0;
-    for (scores) |sc| total += @exp(sc - mx);
-    return @exp(scores[i] - mx) / total;
-}
-
 /// Reference `CandidateSelector.select`: top-k candidates per position by
 /// draft logit; score adjacent pairs `S_t(a,b) = U_t(b) + <pred(a) ⊙ H(h_t),
 /// succ(b)>`; trace the best (or sampled) path from the anchor. All pairwise
@@ -2359,7 +2340,6 @@ pub fn selectPath(
         .chosen_idx = undefined,
         .cand_ids = undefined,
         .q = null,
-        .conf = undefined,
     };
     errdefer allocator.free(out.ids);
     out.chosen_idx = try allocator.alloc(u32, m);
@@ -2367,8 +2347,6 @@ pub fn selectPath(
     out.cand_ids = try allocator.alloc(i32, m * k);
     errdefer allocator.free(out.cand_ids);
     @memcpy(out.cand_ids, cand_data[0 .. m * k]);
-    out.conf = try allocator.alloc(f32, m);
-    errdefer allocator.free(out.conf);
     if (stochastic) out.q = try allocator.alloc(f32, m * k);
 
     var scores_buf: [64]f32 = undefined; // top_k is 16 on the real checkpoint
@@ -2411,7 +2389,6 @@ pub fn selectPath(
         }
         out.ids[t] = @intCast(cand_data[t * k + choice]);
         out.chosen_idx[t] = @intCast(choice);
-        out.conf[t] = if (stochastic) out.q.?[t * k + choice] else softmaxShare(scores, choice);
         prev_idx = choice;
     }
     return out;
@@ -4131,10 +4108,6 @@ test "dflash2: selectPath traces the pairwise-scored path, edges outvote unary l
     // token 1 → 5+1=6, token 6 → 4+6=10 — the EDGE flips the unary order.
     try testing.expectEqual(@as(u32, 6), path.ids[1]);
     try testing.expect(path.q == null);
-    // The selector's confidence in each step is the chosen candidate's softmax share:
-    // scores (12, 11) at position 0, (10, 6) at position 1.
-    try testing.expectApproxEqAbs(@as(f32, 0.7311), path.conf[0], 1e-3);
-    try testing.expectApproxEqAbs(@as(f32, 0.9820), path.conf[1], 1e-3);
 
     // Sampled arm: q is a proper distribution over each candidate row and
     // the drawn token's q is positive (the acceptance ratio's denominator).

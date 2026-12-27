@@ -8,7 +8,7 @@
 #
 # Trimming the K/V view is only correct if every consumer of that view derives
 # its query offset RELATIVELY. This test is the proof: greedy (temperature 0)
-# output with MLX_SERVE_SLIDING_BLOCK_TRIM=1 must be BYTE-IDENTICAL to the same
+# output with LESTO_SLIDING_BLOCK_TRIM=1 must be BYTE-IDENTICAL to the same
 # request with =0, at a context well past the window. A diff means that arch's
 # mask or bias reads absolute positions and is not view-relative — report it,
 # don't ship it.
@@ -33,7 +33,7 @@ PORT=${1:-8098}
 BASE="http://127.0.0.1:$PORT"
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; NC='\033[0m'
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found. Build with 'zig build -Doptimize=ReleaseFast'."
     exit 1
@@ -65,7 +65,7 @@ para = ("Section {i}. The survey team recorded the following observations at sta
 body = "".join(para.format(i=i, a=(i * 7) % 40, b=(i * 13) % 90, c=(i * 3) % 30) for i in range(1, sections + 1))
 tail = "\n\nUsing only the text above, state the vault code and the keeper's name, then repeat Section 3 verbatim."
 print(json.dumps({
-    "model": "mlx-serve",
+    "model": "lesto",
     "messages": [{"role": "user", "content": head + body + tail}],
     "max_tokens": max_tokens,
     "temperature": 0.0,
@@ -79,7 +79,7 @@ PY
 run_arm() {
     local model="$1" trim="$2" extra="$3" max_tokens="$4" sections="$5" out="$6"
     local logfile="$out.log"
-    MLX_SERVE_SLIDING_BLOCK_TRIM="$trim" "$BINARY" --model "$model" --serve --port "$PORT" \
+    LESTO_SLIDING_BLOCK_TRIM="$trim" "$BINARY" --model "$model" --serve --port "$PORT" \
         --prefix-cache-entries 0 $extra > "$logfile" 2>&1 &
     local pid=$!
     local up=0
@@ -119,15 +119,15 @@ check_arch() {
     RAN=$((RAN + 1))
     echo "== $label =="
     echo "  model: $model"
-    pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+    pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
     sleep 1
 
     local tmp; tmp=$(mktemp -d)
     local ptok_off ptok_on
-    echo "  arm A: MLX_SERVE_SLIDING_BLOCK_TRIM=0 (decode-width only)"
+    echo "  arm A: LESTO_SLIDING_BLOCK_TRIM=0 (decode-width only)"
     ptok_off=$(run_arm "$model" 0 "$extra" "$max_tokens" "$sections" "$tmp/off") || { FAILURES=$((FAILURES+1)); rm -rf "$tmp"; return 0; }
     sleep 3
-    echo "  arm B: MLX_SERVE_SLIDING_BLOCK_TRIM=1 (block-wide trim)"
+    echo "  arm B: LESTO_SLIDING_BLOCK_TRIM=1 (block-wide trim)"
     ptok_on=$(run_arm "$model" 1 "$extra" "$max_tokens" "$sections" "$tmp/on") || { FAILURES=$((FAILURES+1)); rm -rf "$tmp"; return 0; }
 
     echo "  prompt_tokens: off=$ptok_off on=$ptok_on"
@@ -166,7 +166,7 @@ echo
 # floor, so the band is NOT in-kernel and the trim applies.
 check_arch "gemma4-moe" "$GEMMA4_MOE" "--pld" 128 121
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 
 if [ "$RAN" = "0" ]; then
     echo -e "${YELLOW}SKIP${NC} no checkpoints available"

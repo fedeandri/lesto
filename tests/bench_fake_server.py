@@ -37,6 +37,7 @@ ap.add_argument("--log-line", action="append", default=[], help="a line printed 
 ap.add_argument("--differ-on", help="a reply differs from the usual one when the request's messages contain this text")
 ap.add_argument("--env-file", help="write the server's environment (JSON) here at start")
 ap.add_argument("--tokenize-record", help="append one line per /tokenize call")
+ap.add_argument("--spec-stats", type=int, help="print Lesto's drafter record with this attempts count for every measured request")
 args = ap.parse_args()
 if args.env_file:
     with open(args.env_file, "w") as f:
@@ -120,6 +121,8 @@ class Handler(BaseHTTPRequestHandler):
             for i in range(tokens):
                 self.send_event({"choices": [{"delta": {"content": f"word{i} "}}]})
                 time.sleep(args.delay)
+        if args.spec_stats is not None and measured:
+            print(f"  [spec-stats] mode=drafter attempts={args.spec_stats} accepts=1 avg_per_round=1.00 per_draft_pct=50.0% block_size=3 runtime_disabled=no", flush=True)
         if args.error_event and measured:
             self.send_event({"error": {"message": "out of memory"}})
         if not (args.no_finish and measured):

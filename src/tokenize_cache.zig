@@ -16,9 +16,7 @@
 //!     - enable_thinking flag
 //!     - reasoning_effort string (some templates render it)
 //!     - chat_template_kwargs (model's, request's merged over them)
-//! Image-bearing messages are intentionally excluded — the vision pipeline
-//! re-injects per-request token positions and any cache hit there would
-//! point at stale token IDs.
+//! Messages with media are excluded from this text cache.
 //!
 //! Thread safety: a single mutex guards entries. HTTP handlers each run
 //! on their own thread; lookups + inserts are short (memcpy + map ops),

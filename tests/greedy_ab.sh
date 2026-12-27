@@ -18,7 +18,7 @@ BIN="${BIN:-./zig-out/bin/lesto}"
 
 run_arm() {
   local val="$1" out="$2"
-  pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+  pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
   sleep 2
   if [ -n "$val" ]; then
     env "$VAR=$val" "$BIN" --model "$MODEL" --serve --port "$PORT" >/tmp/greedy-ab-$PORT.log 2>&1 &

@@ -5,7 +5,6 @@
 //! A contestant changes exactly two things: the BODY of `verifyAttnPass1Race` below (everything else in this file stays
 //! byte for byte as it is), and one new file, `src/verify_attn_race_kernel.zig`, which holds the new kernel's Metal source
 //! and any Zig helpers it needs (imported from inside the body: `const kern = @import("verify_attn_race_kernel.zig");`).
-//! `tools/vasrace_check.py` checks both on the laptop.
 const vr = @import("verify_attn_rows.zig");
 
 /// Pass 1 for one two-pass verify block, in place of `vr.pass1Current`.

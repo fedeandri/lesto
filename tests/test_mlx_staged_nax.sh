@@ -1,7 +1,7 @@
 #!/bin/bash
 # test_mlx_staged_nax.sh — static guard for the self-built, NAX-enabled MLX runtime.
 #
-# mlx-serve pins mlx + mlx-c as git submodules and builds them via
+# lesto pins mlx + mlx-c as git submodules and builds them via
 # scripts/build-mlx.sh with CMAKE_OSX_DEPLOYMENT_TARGET=26.2 so MLX's NAX
 # (M5 neural-accelerator) kernels are compiled in — the Homebrew bottle is
 # built at deployment target 26.0 and silently ships with MLX_METAL_NO_NAX
@@ -82,9 +82,9 @@ echo "== lesto binary linkage + min-OS (if built) =="
 BIN="zig-out/bin/lesto"
 if [ -f "$BIN" ]; then
   if otool -L "$BIN" | grep -Eq "/opt/homebrew/(opt|Cellar)/(mlx|mlx-c)/"; then
-    fail "mlx-serve still links Homebrew mlx/mlx-c:"$'\n'"$(otool -L "$BIN" | grep -E '/opt/homebrew/(opt|Cellar)/(mlx|mlx-c)/')"
+    fail "lesto still links Homebrew mlx/mlx-c:"$'\n'"$(otool -L "$BIN" | grep -E '/opt/homebrew/(opt|Cellar)/(mlx|mlx-c)/')"
   else
-    ok "mlx-serve links no Homebrew mlx/mlx-c"
+    ok "lesto links no Homebrew mlx/mlx-c"
   fi
   # The binary's own minos must state the honest floor (26.2, matching the
   # libmlx it links) — a 14.0-minos binary "loads" on old macOS only to die
@@ -93,17 +93,17 @@ if [ -f "$BIN" ]; then
   BMAJOR=${BIN_MINOS%%.*}
   BMINOR=$(echo "$BIN_MINOS" | cut -d. -f2)
   if [ -n "$BIN_MINOS" ] && { [ "$BMAJOR" -gt 26 ] || { [ "$BMAJOR" -eq 26 ] && [ "${BMINOR:-0}" -ge 2 ]; }; }; then
-    ok "mlx-serve minos is $BIN_MINOS"
+    ok "lesto minos is $BIN_MINOS"
   else
-    fail "mlx-serve minos is '$BIN_MINOS' — must be >= 26.2 (build.zig os_version_min must match the libmlx floor)"
+    fail "lesto minos is '$BIN_MINOS' — must be >= 26.2 (build.zig os_version_min must match the libmlx floor)"
   fi
   if otool -L "$BIN" | grep -q "@rpath/libmlx.dylib"; then
     RPATHS=$(otool -l "$BIN" | awk '/LC_RPATH/{f=1} f && / path /{print $2; f=0}')
     for want in "@executable_path/../Frameworks" "@executable_path/lib"; do
       if echo "$RPATHS" | grep -qx "$want"; then
-        ok "mlx-serve reaches libmlx through rpath $want"
+        ok "lesto reaches libmlx through rpath $want"
       else
-        fail "mlx-serve loads @rpath/libmlx.dylib but has no rpath $want (the app keeps it in Frameworks/, the CLI zip in lib/)"
+        fail "lesto loads @rpath/libmlx.dylib but has no rpath $want (the app keeps it in Frameworks/, the CLI zip in lib/)"
       fi
     done
   fi

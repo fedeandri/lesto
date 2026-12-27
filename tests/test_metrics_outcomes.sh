@@ -13,7 +13,7 @@
 
 set -u
 
-MODEL="${1:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}"
+MODEL="${1:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit}"
 PORT="${2:-11293}"
 BASE="http://127.0.0.1:$PORT"
 BINARY="${BINARY:-./zig-out/bin/lesto}"
@@ -39,7 +39,7 @@ if [ ! -d "$MODEL" ]; then
     exit 0
 fi
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 
 "$BINARY" --model "$MODEL" --serve --port "$PORT" --metrics --no-pld --ctx-size 1024 --log-level warn > "$LOG" 2>&1 &

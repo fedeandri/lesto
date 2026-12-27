@@ -1623,7 +1623,8 @@ class QuantizedMatmul : public UnaryPrimitive {
       bool transpose,
       bool row_exact = false,
       bool wide_rows = false,
-      bool served_rows = false)
+      bool served_rows = false,
+      int split_k_pin = 0)
       : UnaryPrimitive(stream),
         group_size_(group_size),
         bits_(bits),
@@ -1631,7 +1632,8 @@ class QuantizedMatmul : public UnaryPrimitive {
         transpose_(transpose),
         row_exact_(row_exact),
         wide_rows_(wide_rows),
-        served_rows_(served_rows) {}
+        served_rows_(served_rows),
+        split_k_pin_(split_k_pin) {}
 
   void eval_cpu(const std::vector<array>& inputs, array& out) override;
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
@@ -1643,7 +1645,7 @@ class QuantizedMatmul : public UnaryPrimitive {
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
   auto state() const {
     // Upstream's four fields only, so exported graphs keep upstream's layout;
-    // Lesto's three dispatch flags are not exported (Lesto never exports graphs).
+    // Lesto's dispatch settings are not exported (Lesto never exports graphs).
     return std::make_tuple(group_size_, bits_, mode_, transpose_);
   }
 
@@ -1661,12 +1663,14 @@ class QuantizedMatmul : public UnaryPrimitive {
   // sub-chunk sums, shuffle ladder) does not depend on the tile size, so every
   // row computes the same bits whatever M is.
   bool wide_rows_;
-  // Lesto (configuration C14, Lesto's MLX_SERVE_VERIFY_QMV_ROWS=1): with
+  // Lesto (configuration C14, Lesto's LESTO_VERIFY_QMV_ROWS=1): with
   // row_exact_, a bf16 4-bit group-64 product of 2 or 3 rows runs the
   // measured load-once multi-row qmv kernel (backend/metal/quantized.cpp
   // qmv_fast_rows) whatever the lab's environment values and test overrides
   // say; every row keeps the one-row qmv reduction.
   bool served_rows_;
+  // Captured at graph construction, not read from the evaluation thread.
+  int split_k_pin_;
 };
 
 class QQMatmul : public UnaryPrimitive {

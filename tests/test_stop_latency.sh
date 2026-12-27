@@ -34,14 +34,14 @@ if [ ! -d "$MODEL" ]; then
     exit 0
 fi
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found or not executable."
     exit 1
 fi
 
 LOGFILE=$(mktemp)
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 "$BINARY" --model "$MODEL" --serve --port "$PORT" > "$LOGFILE" 2>&1 &
 SERVER_PID=$!
@@ -76,7 +76,7 @@ kill_after = float(sys.argv[2])
 logfile = sys.argv[3]
 
 body = json.dumps({
-    "model": "mlx-serve",
+    "model": "lesto",
     "messages": [{"role": "user", "content": "Tell me a long story about a robot."}],
     "max_tokens": 2000,
     "temperature": 0.8,

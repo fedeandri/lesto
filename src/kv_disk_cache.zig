@@ -1731,7 +1731,7 @@ pub const DiskTier = struct {
 
     /// The resident entry whose leading chunk files a new entry for `tokens` may hard-link:
     /// same tool flag and kv-quant config, most whole chunks below the common prefix. Null on
-    /// a synchronous RAM-first tier or under `MLX_SERVE_SSD_CHUNK_SHARE=0`.
+    /// a synchronous RAM-first tier or under `LESTO_SSD_CHUNK_SHARE=0`.
     fn chunkShareDonor(self: *DiskTier, tokens: []const u32, kv_target: u32, has_tools: bool, config: kv_quant.KVQuantConfig, media: []const MediaSpan) ?ChunkDonor {
         if (!(self.ssd_first or self.writer != null) or !chunkShareEnabled()) return null;
         // `media` (v9): chunks may only be linked below the point where the two
@@ -2366,16 +2366,16 @@ pub fn modelFingerprintWithLayout(
     }
     if (model.getConfigOverrides()) |raw| h.update(raw);
     if (layout_namespace) |layout| {
-        h.update("\x00mlx-serve-kv-layout\x00");
+        h.update("\x00lesto-kv-layout\x00");
         h.update(layout);
     }
     return std.fmt.allocPrint(allocator, "{x:0>16}", .{h.final()});
 }
 
-/// Default persistence root: `~/.mlx-serve/kv-cache`.
+/// Default persistence root: `~/.lesto/kv-cache`.
 pub fn defaultBaseDir(allocator: std.mem.Allocator) ![]u8 {
     const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
-    return std.fmt.allocPrint(allocator, "{s}/.mlx-serve/kv-cache", .{home});
+    return std.fmt.allocPrint(allocator, "{s}/.lesto/kv-cache", .{home});
 }
 
 // ── Small fs helpers ──
@@ -2402,12 +2402,12 @@ pub fn commonPrefixLen(a: []const u32, b: []const u32) usize {
 var chunk_share_env_cached: ?bool = null;
 pub var chunk_share_override: ?bool = null;
 
-/// `MLX_SERVE_SSD_CHUNK_SHARE=0` restores the write-everything commit (SSD-first arm only).
+/// `LESTO_SSD_CHUNK_SHARE=0` restores the write-everything commit (SSD-first arm only).
 pub fn chunkShareEnabled() bool {
     if (chunk_share_override) |v| return v;
     if (chunk_share_env_cached) |v| return v;
     const v = blk: {
-        const raw = std.c.getenv("MLX_SERVE_SSD_CHUNK_SHARE") orelse break :blk true;
+        const raw = std.c.getenv("LESTO_SSD_CHUNK_SHARE") orelse break :blk true;
         break :blk !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0");
     };
     chunk_share_env_cached = v;
@@ -3109,6 +3109,38 @@ test "modelFingerprint: stable per path, rolls with config.json changes" {
 }
 
 // Bar: the model root rolls with --config-overrides, so a cache written under other overrides never restores.
+test "dense ne prefixes saved with the engine are never found without it" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    const with = try modelFingerprintWithLayout(testing.allocator, io, base, @import("dense_ne.zig").prefix_layout);
+    defer testing.allocator.free(with);
+    // What a start without the switch opens for this model.
+    const cfg = model.ModelConfig{ .model_type = "gemma4" };
+    const without = try modelFingerprintWithLayout(testing.allocator, io, base, cfg.cacheLayoutNamespace());
+    defer testing.allocator.free(without);
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try fillCache(&cache, s, 1, 600, 8, 0.0, .float32);
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, with, 0, 128);
+        defer tier.deinit();
+        _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, s);
+    }
+    var again = try DiskTier.init(testing.allocator, io, base, with, 0, 128);
+    defer again.deinit();
+    try testing.expect(again.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense, &.{}) != null);
+    var off = try DiskTier.init(testing.allocator, io, base, without, 0, 128);
+    defer off.deinit();
+    try testing.expect(off.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense, &.{}) == null);
+}
+
 test "modelFingerprint: rolls with --config-overrides" {
     defer model.setConfigOverrides(null);
     const io = std.testing.io;

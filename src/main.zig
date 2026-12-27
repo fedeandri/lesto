@@ -16,6 +16,8 @@ const scheduler_mod = @import("scheduler.zig");
 const status = @import("status.zig");
 const model_settings_mod = @import("model_settings.zig");
 const cli_mod = @import("cli.zig");
+const old_env_names = @import("old_env_names.zig");
+const dense_ne = @import("dense_ne.zig");
 const tune_cli = @import("tune_cli.zig");
 
 // codesign names an executable after its embedded Info.plist; without one it makes up a new name for
@@ -25,7 +27,7 @@ const info_plist = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" ++
     "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.lestoengine.lesto</string>" ++
     "<key>CFBundleName</key><string>lesto</string></dict></plist>\n").*;
 comptime {
-    if (@import("builtin").os.tag == .macos) @export(&info_plist, .{ .name = "mlx_serve_info_plist", .section = "__TEXT,__info_plist" });
+    if (@import("builtin").os.tag == .macos) @export(&info_plist, .{ .name = "lesto_info_plist", .section = "__TEXT,__info_plist" });
 }
 pub const log = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
@@ -49,11 +51,17 @@ fn printUsage(io: std.Io) void {
         \\       lesto [options]
         \\
         \\Commands:
-        \\  serve               Start the server over ~/.mlx-serve/models
+        \\  serve               Start the server over ~/.lesto/models
         \\                      (every model there loads on demand by name)
+        \\  clear-dense-ne      Remove Lesto's compiled dense models (~1.07 GB).
+        \\                      macOS may keep another ~1.09 GB per copy.
+        \\                      LESTO_DENSE_ON_NE=1 opts in for Gemma 4
+        \\                      26B-A4B 4-bit prefill (up to 2048 tokens per chunk).
+        \\                      Waits up to 5 min to install, 60 s on later loads.
+        \\                      Engine failure selects GPU until the server restarts.
         \\  tune                Find, while this Mac is idle, the fastest MoE kernel
         \\                      layouts that give bit-identical output on it, and
-        \\                      write them to ~/.mlx-serve/tune/kernel-plans.json
+        \\                      write them to ~/.lesto/tune/kernel-plans.json
         \\                      (read at the next serve start)
         \\    tune --background   Do it as a LaunchAgent instead of in this terminal
         \\    tune --show         Print the table, the layouts in use and the progress
@@ -137,7 +145,7 @@ fn printUsage(io: std.Io) void {
         \\                      one shipped inside the checkpoint (drafter/ subdir)
         \\  --int8-qk           Run the head-dim-256 prefill attention with int8
         \\                        Q/K (16-bit activations on NAX GPUs only, lossy,
-        \\                        wins from ~32k tokens). Also MLX_SERVE_INT8_QK=1.
+        \\                        wins from ~32k tokens). Also LESTO_INT8_QK=1.
         \\  --lm-head-mxfp8 / --no-lm-head-mxfp8
         \\                      Quantize a dense bf16 lm_head to MXFP8 at load, vLLM's
         \\                        VLLM_MXFP8_LM_HEAD bytes (lossy; half the head's bytes
@@ -149,21 +157,6 @@ fn printUsage(io: std.Io) void {
         \\                        (lossy, faster; 4-bit packs hold more memory, bf16
         \\                        packs half). On by default only on an M5-class
         \\                        GPU with 64 GiB of RAM; --w8a8 opts in below that.
-        \\  --decode-attn-quant / --no-decode-attn-quant
-        \\                      Serve decode from quantized side copies of
-        \\                      DENSE (bf16/f16) attention projection weights:
-        \\                      INT8 group-32 for most layers, NVFP4 for the
-        \\                      last 20% (late layers amplify quantization
-        \\                      error far less). Cuts their per-token weight
-        \\                      read by half or more on models that ship dense
-        \\                      attention (~-25% decode overall).
-        \\                      LOSSY: a real requantization, applied to
-        \\                      decode/verify steps only; prefill keeps the
-        \\                      dense weights. Default ON; --no-… restores
-        \\                      exact dense decode. Env tuning:
-        \\                      MLX_SERVE_DECODE_ATTN_QUANT_NVFP4_FROM=<layer>
-        \\                      moves the 4-bit boundary, =off keeps the whole
-        \\                      stack INT8.
         \\  --kv-quant <mode>   KV-cache quantization scheme:
         \\                        off (default), 4, 8     - affine group quant.
         \\                          Per-request override via the `kv_quant`
@@ -177,15 +170,17 @@ fn printUsage(io: std.Io) void {
         \\                        tokens. Only effective at --kv-quant 4 or 8;
         \\                        per-request `kv_attn_mode` field overrides.
         \\  --prefill-chunk <n> Max tokens forwarded per prefill chunk
-        \\                        (default: 8192). Auto-capped further per model
+        \\                        (default: 2048 on Gemma 4 26B-A4B, 8192 on
+        \\                        other models). Auto-capped further per model
         \\                        so one layer's attention scores stay within
         \\                        budget; this flag is the ceiling, not a floor.
-        \\                        Lower it if a long prompt spikes memory.
+        \\                        Pass 8192 to restore the wider chunk on 26B-A4B,
+        \\                        or lower it if a long prompt spikes memory.
         \\  --prefill-decode-share <s>
         \\                      Target fraction of wall time (0..0.9) the
         \\                        decoding streams keep while another request
         \\                        prefills; also narrows that prefill's chunks.
-        \\                        Default 0.25; 0 = the old schedule (env MLX_SERVE_PREFILL_DECODE_SHARE).
+        \\                        Default 0.25; 0 = the old schedule (env LESTO_PREFILL_DECODE_SHARE).
         \\  --prefix-cache-entries <n>
         \\                      Hot prefix cache LRU capacity in entries
         \\                        (default: 32). 0 disables all prefix reuse.
@@ -201,7 +196,7 @@ fn printUsage(io: std.Io) void {
         \\                      Pass 0/off to disable the byte budget.
         \\  --prefix-cache-disk <n>{{KB,MB,GB}}
         \\                      SSD tier for the prefix cache (default: off).
-        \\                      Seen prefixes persist under ~/.mlx-serve/kv-cache
+        \\                      Seen prefixes persist under ~/.lesto/kv-cache
         \\                        and are restored across restarts and RAM
         \\                        evictions instead of recomputed. Can use many
         \\                        GB of disk, so it's opt-in; e.g. 10GB. 0/off
@@ -260,7 +255,7 @@ fn printUsage(io: std.Io) void {
         \\                        world-readable). Unset/empty VAR = no auth.
         \\  --log-level <lvl>   Log level: error, warn, info, debug (default: info)
         \\  --log-file <path>   Persist the server log ("off" disables).
-        \\                      Default: ~/.mlx-serve/logs/mlx-serve-<port>.log
+        \\                      Default: ~/.lesto/logs/lesto-<port>.log
         \\  --version           Print version and exit
         \\  --help              Show this help
         \\
@@ -273,6 +268,15 @@ pub fn main(init: std.process.Init) !void {
     if (@import("builtin").os.tag == .macos) std.mem.doNotOptimizeAway(&info_plist);
     const allocator = init.gpa;
     const io = init.io;
+
+    if (!old_env_names.isInfoRequest(init.minimal.args.vector)) {
+        var buf: [1024]u8 = undefined;
+        var stderr = std.Io.File.stderr().writerStreaming(io, &buf);
+        if (!try old_env_names.check(init.environ_map.keys(), &stderr.interface)) {
+            try stderr.interface.flush();
+            std.process.exit(1);
+        }
+    }
 
     // Bound MLX's reclaimable buffer pool before anything can allocate. ONCE,
     // above every subcommand branch - a per-serve-path call is how
@@ -315,14 +319,25 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, cmd, "serve")) {
             arg_start = 2;
             use_default_models_root = true;
+        } else if (std.mem.eql(u8, cmd, cli_mod.clear_dense_ne)) {
+            if (args.len != 2) return error.UnexpectedArgument;
+            dense_ne.clear(io) catch |err| {
+                if (err == error.DenseCacheBusy)
+                    log.err("[dense-ne] cache in use; nothing removed. Stop active model users before removal.\n", .{})
+                else
+                    log.err("[dense-ne] removal failed ({s}); files may remain.\n", .{@errorName(err)});
+                return err;
+            };
+            return;
         } else if (std.mem.eql(u8, cmd, "tune")) {
             std.process.exit(tune_cli.run(allocator, io, args[2..]));
         } else {
-            log.err("unknown command '{s}' (expected serve or tune)\n", .{cmd});
+            log.err("unknown command '{s}' (expected serve, tune or clear-dense-ne)\n", .{cmd});
             std.process.exit(1);
         }
     }
 
+    dense_ne.configure();
     var model_dir: []const u8 = DEFAULT_MODEL_DIR;
     var models_root: ?[]const u8 = null; // --model-dir for plan 05 discovery
     // Additional `--model-dir` folders, scanned after the first. Fixed-size:
@@ -333,7 +348,7 @@ pub fn main(init: std.process.Init) !void {
     var port: u16 = 11234;
     var host: []const u8 = "0.0.0.0";
     var host_explicit = false;
-    // `--log-file <path|off>`. null = default (`~/.mlx-serve/logs/mlx-serve-<port>.log`).
+    // `--log-file <path|off>`. null = default (`~/.lesto/logs/lesto-<port>.log`).
     var log_file_arg: ?[]const u8 = null;
     var serve_mode = false;
     var stream_mode = false;
@@ -524,10 +539,6 @@ pub fn main(init: std.process.Init) !void {
             @import("transformer.zig").lm_head_mxfp8_cli = true;
         } else if (std.mem.eql(u8, args[i], "--no-lm-head-mxfp8")) {
             @import("transformer.zig").lm_head_mxfp8_cli = false;
-        } else if (std.mem.eql(u8, args[i], "--decode-attn-quant")) {
-            transformer_mod.decode_attn_quant_flag = true;
-        } else if (std.mem.eql(u8, args[i], "--no-decode-attn-quant")) {
-            transformer_mod.decode_attn_quant_flag = false;
         } else if (std.mem.eql(u8, args[i], "--reasoning-budget") and i + 1 < args.len) {
             i += 1;
             reasoning_budget = try std.fmt.parseInt(i32, args[i], 10);
@@ -543,9 +554,10 @@ pub fn main(init: std.process.Init) !void {
             warmup_eager = false;
         } else if (std.mem.eql(u8, args[i], "--prefill-chunk") and i + 1 < args.len) {
             i += 1;
-            // `explicit` disables the machine-sized pin, so only a real width
-            // earns it - a typo'd value keeps the defaults (flag-absent
-            // behavior), never a silent 8192 that also switches sizing off.
+            // `explicit` disables the machine-sized pin and per-model default,
+            // so only a real width earns it - a typo'd value keeps the defaults
+            // (flag-absent behavior), never a silent override that also switches
+            // sizing off.
             if (std.fmt.parseInt(usize, args[i], 10)) |v| {
                 if (v > 0) {
                     generate_mod.prefill_chunk_override = v;
@@ -692,14 +704,14 @@ pub fn main(init: std.process.Init) !void {
     }
     generate_mod.machine_prefill_chunk_cap = server_mod.autoPrefillChunkCap();
 
-    const decode_share_env: ?[]const u8 = if (std.c.getenv("MLX_SERVE_PREFILL_DECODE_SHARE")) |r| std.mem.sliceTo(r, 0) else null;
+    const decode_share_env: ?[]const u8 = if (std.c.getenv("LESTO_PREFILL_DECODE_SHARE")) |r| std.mem.sliceTo(r, 0) else null;
     scheduler_mod.prefill_decode_share = scheduler_mod.resolveDecodeShare(decode_share_flag, decode_share_env) catch {
-        log.err("--prefill-decode-share / MLX_SERVE_PREFILL_DECODE_SHARE: expected a number >= 0 (above 0.9 clamps to 0.9), got '{s}'\n", .{decode_share_flag orelse decode_share_env.?});
+        log.err("--prefill-decode-share / LESTO_PREFILL_DECODE_SHARE: expected a number >= 0 (above 0.9 clamps to 0.9), got '{s}'\n", .{decode_share_flag orelse decode_share_env.?});
         std.process.exit(1);
     };
 
     // Subcommand plumbing: `serve` defaults the discovery root to
-    // ~/.mlx-serve/models so every model there is loadable by name.
+    // ~/.lesto/models so every model there is loadable by name.
     var default_models_root_storage: ?[]u8 = null;
     defer if (default_models_root_storage) |r| allocator.free(r);
     if (use_default_models_root) serve_mode = true;
@@ -855,6 +867,9 @@ pub fn main(init: std.process.Init) !void {
         .affine => log.info("[args] kv-quant: affine {d}-bit (group={d})\n", .{ kv_quant_config.bits, kv_quant_config.group_size }),
     }
     log.info("[args] kv-attn-mode: {s}\n", .{@tagName(kv_attn_mode)});
+
+    // Report the disk default even on headless starts. An explicit 1 waits for model load.
+    transformer_mod.logSlidingRingNotice(server_mod.prefix_cache_disk_bytes, null);
 
     // Set GPU as default
     var metal_avail: bool = false;
@@ -1067,7 +1082,7 @@ pub fn main(init: std.process.Init) !void {
         model_mod.resolveWeightPrefix(config, &weights);
         try model_mod.narrowHadamardPackTables(config, &weights, mlx.gpuStream());
 
-        var xfm = try transformer_mod.Transformer.init(io, allocator, config.*, &weights);
+        var xfm = try transformer_mod.Transformer.initWithPrefixCacheDisk(io, allocator, config.*, &weights, server_mod.prefix_cache_disk_bytes);
         defer xfm.deinit();
 
         xfm.round_cost.layout = round_cost_mod.layoutFor(config);

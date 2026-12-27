@@ -1,7 +1,7 @@
 #!/bin/bash
 # test_phase2_forward_equivalence.sh — Phase 2 of performance-plan.md.
 #
-# Pins the first N greedy temp=0 tokens of mlx-serve's forward pass against
+# Pins the first N greedy temp=0 tokens of lesto's forward pass against
 # a baseline captured on main. Any change to the forward path (compileForward
 # wiring, op-fusion, kernel rework, dtype tweak, ...) must keep this test
 # byte-identical. The test is a TRIPWIRE — its own first run records the
@@ -19,7 +19,7 @@
 #   PORT               Server port. Default 19099.
 #   PHASE2_REBASELINE  If set to "1", overwrite the fixture instead of
 #                      comparing. Use after an intentional behavior change.
-#   BINARY             Path to mlx-serve. Default ./zig-out/bin/lesto.
+#   BINARY             Path to lesto. Default ./zig-out/bin/lesto.
 #
 # Exit codes:
 #   0  all pinned cases byte-identical (or skipped because model missing)
@@ -39,21 +39,21 @@ BASE="http://127.0.0.1:$PORT"
 FIXDIR="tests/fixtures/phase2_forward_equivalence"
 mkdir -p "$FIXDIR"
 
-[ -x "$BIN" ] || { echo "fail: build mlx-serve first ($BIN)"; exit 1; }
+[ -x "$BIN" ] || { echo "fail: build lesto first ($BIN)"; exit 1; }
 command -v jq >/dev/null || { echo "needs jq"; exit 1; }
 
 SERVER_PID=""
 LOG="$(mktemp)"
 cleanup() {
     [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
-    pkill -9 -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+    pkill -9 -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
     rm -f "$LOG"
 }
 trap cleanup EXIT INT TERM
 
 start_server() {
     local model="$1"
-    pkill -9 -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null
+    pkill -9 -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null
     sleep 1
     "$BIN" --model "$model" --serve --port "$PORT" --ctx-size 8192 \
         --prefix-cache-entries 4 --log-level warn > "$LOG" 2>&1 &
@@ -94,7 +94,7 @@ PY
 # Run one (model, prompt) → write tokens csv to stdout. We hit the OAI chat
 # API in non-streaming mode and decode the text + token id list. The token
 # IDs come from `usage.completion_tokens_details` if the server emits them;
-# otherwise we re-tokenize via the /v1/models tokenizer route. For mlx-serve
+# otherwise we re-tokenize via the /v1/models tokenizer route. For lesto
 # we use the response text as the comparable artifact — it is the
 # user-visible output and is what the byte-equivalence pin must hold.
 run_case() {

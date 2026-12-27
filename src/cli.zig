@@ -1,8 +1,10 @@
 //! Command-line helpers for main.zig: classification of an argument the flag
-//! loop could not consume, and the default models root of `mlx-serve serve`.
+//! loop could not consume, and the default models root of `lesto serve`.
 //! Pure functions, hermetically tested here.
 
 const std = @import("std");
+
+pub const clear_dense_ne = "clear-dense-ne";
 
 // ── Unparsed-argument reporting ─────────────────────────────────────────
 
@@ -44,13 +46,13 @@ pub fn classifyUnparsedArg(arg: []const u8, is_last: bool) ArgReject {
 }
 
 pub fn modelsRootPath(allocator: std.mem.Allocator, home: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/.mlx-serve/models", .{home});
+    return std.fmt.allocPrint(allocator, "{s}/.lesto/models", .{home});
 }
 
 /// Inputs to "which models should this boot discover?", see
 /// `shouldDefaultModelsRoot`.
 pub const RootDefaulting = struct {
-    /// Invoked as `mlx-serve serve` rather than flags.
+    /// Invoked as `lesto serve` rather than flags.
     subcommand: bool,
     /// The process will serve HTTP (subcommand, or the `--serve` flag).
     serve_mode: bool,
@@ -58,12 +60,12 @@ pub const RootDefaulting = struct {
     has_explicit_model: bool,
 };
 
-/// Should an unspecified `--model-dir` fall back to `~/.mlx-serve/models`?
+/// Should an unspecified `--model-dir` fall back to `~/.lesto/models`?
 ///
 /// That path is already the single source of truth everywhere else (the app's
 /// DownloadManager and both resolvers agree on it), so a server told to serve,
 /// but given neither a model nor a directory, has exactly one sensible place to
-/// look. Without this a bare `mlx-serve --serve` discovered nothing and
+/// look. Without this a bare `lesto --serve` discovered nothing and
 /// answered 503 to everything.
 ///
 /// The one case that must NOT default: `--model <path> --serve`, which asked
@@ -80,8 +82,8 @@ pub fn shouldDefaultModelsRoot(in: RootDefaulting) bool {
 const testing = std.testing;
 
 test "cli: a serving boot with no model named falls back to the shared models root" {
-    // `mlx-serve serve` already defaults the discovery root; the `--serve`
-    // FLAG form did not, so a bare `mlx-serve --serve` booted a server that
+    // `lesto serve` already defaults the discovery root; the `--serve`
+    // FLAG form did not, so a bare `lesto --serve` booted a server that
     // had discovered nothing and could only answer 503, never what anyone
     // meant by "serve".
     try testing.expect(shouldDefaultModelsRoot(.{ .subcommand = true, .serve_mode = true, .has_explicit_model = false }));

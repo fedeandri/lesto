@@ -30,7 +30,7 @@ PORT=${1:-8135}
 BASE="http://127.0.0.1:$PORT"
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; NC='\033[0m'
 
-MODELS_ROOT="$HOME/.mlx-serve/models"
+MODELS_ROOT="$HOME/.lesto/models"
 CHAT_A="${STRESS_CHAT_A:-$MODELS_ROOT/mlx-community/gemma-4-e4b-it-4bit}"
 CHAT_B="${STRESS_CHAT_B:-$MODELS_ROOT/mlx-community/gemma-4-e2b-it-4bit}"
 N_AGENTS=${N_AGENTS:-3}
@@ -40,7 +40,7 @@ MAX_TOKENS=${MAX_TOKENS:-200}
 ROUNDS=${ROUNDS:-1}
 export STRESS_THINK="${STRESS_THINK:-0}"
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 [ -x "$BINARY" ] || { echo -e "${RED}FAIL${NC} $BINARY not found (zig build -Doptimize=ReleaseFast)"; exit 1; }
 [ -d "$CHAT_A" ] || { echo -e "${YELLOW}SKIP${NC} chat model A not found: $CHAT_A (set STRESS_CHAT_A)"; exit 0; }
 [ -d "$CHAT_B" ] || { echo -e "${YELLOW}SKIP${NC} chat model B not found: $CHAT_B (set STRESS_CHAT_B)"; exit 0; }

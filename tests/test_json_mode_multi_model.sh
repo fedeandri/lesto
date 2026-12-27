@@ -13,11 +13,11 @@
 
 set -u
 
-MODEL_A=${1:-~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}
-MODEL_B=${2:-~/.mlx-serve/models/mlx-community/gemma-4-e2b-it-4bit}
+MODEL_A=${1:-~/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}
+MODEL_B=${2:-~/.lesto/models/mlx-community/gemma-4-e2b-it-4bit}
 PORT=${3:-8121}
 BASE="http://127.0.0.1:$PORT"
-LOG=/tmp/mlx-serve-json-multi-model.log
+LOG=/tmp/lesto-json-multi-model.log
 PASS=0
 FAIL=0
 TOTAL=0

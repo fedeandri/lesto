@@ -2,7 +2,7 @@
 # Integration test for Unsloth UD MoE models — verifies the loader handles
 # bf16 router/shared_expert_gate (the v26.5.x UD MoE fix).
 # Usage: UD_MOE_MODEL=/path/to/model PORT=8090 ./tests/test_ud_moe.sh
-# Defaults to ~/.mlx-serve/models/unsloth/Qwen3.6-27B-UD-MLX-4bit/ if present
+# Defaults to ~/.lesto/models/unsloth/Qwen3.6-27B-UD-MLX-4bit/ if present
 # (the UD MoE fix is independent of the specific size - any
 # Unsloth Dynamic-quantization MoE checkpoint exercises the bf16
 # router/shared_expert_gate path).
@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-MODEL="${UD_MOE_MODEL:-$HOME/.mlx-serve/models/unsloth/Qwen3.6-27B-UD-MLX-4bit}"
+MODEL="${UD_MOE_MODEL:-$HOME/.lesto/models/unsloth/Qwen3.6-27B-UD-MLX-4bit}"
 PORT="${PORT:-8090}"
 HOST="127.0.0.1"
 

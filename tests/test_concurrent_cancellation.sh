@@ -32,12 +32,12 @@ GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 
-MODEL="${CANCEL_TEST_MODEL:-${PLD_TEST_MODEL:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}}"
+MODEL="${CANCEL_TEST_MODEL:-${PLD_TEST_MODEL:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit}}"
 
 if [ ! -d "$MODEL" ]; then
     echo -e "${YELLOW}SKIP${NC} test_concurrent_cancellation: model directory not found."
     echo "  Set CANCEL_TEST_MODEL or place an MLX checkpoint at"
-    echo "  ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit."
+    echo "  ~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit."
     exit 0
 fi
 
@@ -46,7 +46,7 @@ if [ ! -f "$MODEL/config.json" ]; then
     exit 1
 fi
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found or not executable."
     exit 1
@@ -60,7 +60,7 @@ PROMPT='Write a 500-word story about a robot that learns to paint.'
 JSON_PAYLOAD=$(python3 -c "
 import json
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': '''$PROMPT'''}],
     'max_tokens': 400,
     'temperature': 0.0,
@@ -73,7 +73,7 @@ print(json.dumps({
 FINAL_PAYLOAD=$(python3 -c "
 import json
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': 'Reply with just the word OK.'}],
     'max_tokens': 8,
     'temperature': 0.0,
@@ -86,7 +86,7 @@ echo "  model: $MODEL"
 echo "  cycles: $CYCLES"
 echo
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 
 LOGFILE=$(mktemp)
@@ -123,7 +123,7 @@ for cycle in $(seq 1 "$CYCLES"); do
     SALTED=$(python3 -c "
 import json
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': '[c $cycle] $PROMPT'}],
     'max_tokens': 400,
     'temperature': 0.0,

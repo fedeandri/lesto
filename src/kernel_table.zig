@@ -733,7 +733,7 @@ pub fn writeAtomic(alloc: std.mem.Allocator, io: std.Io, target: []const u8, byt
 // ---------------------------------------------------------------------------------------------------------------
 // Where the table lives (spec 3.2)
 
-/// `MLX_SERVE_KERNEL_TABLE`: unset, `off` (or empty: the same), or a path.
+/// `LESTO_KERNEL_TABLE`: unset, `off` (or empty: the same), or a path.
 pub const TableSwitch = union(enum) { unset, off, empty, path: []const u8 };
 
 pub fn tableSwitchFromEnv(raw: ?[]const u8) TableSwitch {
@@ -743,11 +743,11 @@ pub fn tableSwitchFromEnv(raw: ?[]const u8) TableSwitch {
     return .{ .path = v };
 }
 
-/// `<home>/.mlx-serve/tune`, null when `home` is null: the one place the default folder is derived.
+/// `<home>/.lesto/tune`, null when `home` is null: the one place the default folder is derived.
 pub fn tuneRoot(alloc: std.mem.Allocator, home: ?[]const u8) !?[]u8 {
     const h = home orelse return null;
-    if (h.len == 0) return null; // an empty HOME names no folder: it would read as /.mlx-serve/tune
-    return try std.fmt.allocPrint(alloc, "{s}/.mlx-serve/tune", .{h});
+    if (h.len == 0) return null; // an empty HOME names no folder: it would read as /.lesto/tune
+    return try std.fmt.allocPrint(alloc, "{s}/.lesto/tune", .{h});
 }
 
 /// The table path every `lesto tune` command and the engine use: the custom path for `.path`, else
@@ -1571,7 +1571,7 @@ test "kernel_table: the table switch" {
     try testing.expectEqual(@as(?[]u8, null), try tuneRoot(a, "")); // an empty HOME is no HOME
     const root = (try tuneRoot(a, "/Users/x")).?;
     defer a.free(root);
-    try testing.expectEqualStrings("/Users/x/.mlx-serve/tune", root);
+    try testing.expectEqualStrings("/Users/x/.lesto/tune", root);
     try testing.expectEqual(@as(?[]u8, null), try tablePath(a, null, .unset));
     const custom = (try tablePath(a, null, .{ .path = "/t/p.json" })).?;
     defer a.free(custom);
@@ -1580,6 +1580,6 @@ test "kernel_table: the table switch" {
     defer a.free(def);
     try testing.expectEqualStrings("/r/kernel-plans.json", def);
     var buf: [128]u8 = undefined;
-    try testing.expectEqualStrings("~/.mlx-serve/tune/kernel-plans.json", printablePath(&buf, "/Users/x", "/Users/x/.mlx-serve/tune/kernel-plans.json"));
+    try testing.expectEqualStrings("~/.lesto/tune/kernel-plans.json", printablePath(&buf, "/Users/x", "/Users/x/.lesto/tune/kernel-plans.json"));
     try testing.expectEqualStrings("/other/p.json", printablePath(&buf, "/Users/x", "/other/p.json"));
 }

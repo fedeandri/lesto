@@ -10,6 +10,8 @@
 
 #include <Metal/Metal.hpp>
 
+#include "mlx/api.h"
+
 namespace mlx::core::metal {
 
 // Keeps allocations GPU-resident, up to the wired limit set by
@@ -37,6 +39,9 @@ class ResidencySets {
   void erase(MTL::Allocation* buf);
 
   void resize(size_t size);
+
+  // Renew all sets and report the bytes covered by this request.
+  MLX_API size_t request_residency();
 
   bool enabled() const {
     return enabled_;

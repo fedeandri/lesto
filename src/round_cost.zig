@@ -145,7 +145,7 @@ pub const Table = struct {
     cells: [MAX_WIDTH + 1][N_BUCKETS]Cell = @splat(@splat(.{})),
     /// Measured ms per plain serial decode token, per bucket (`tok` is 1 per sample).
     serial: [N_BUCKETS]Cell = @splat(.{}),
-    /// Measured ms of a prompt-lookup round (`ngram_lookup`) per draft count and bucket. Its
+    /// Measured ms of a prompt-lookup round per draft count and bucket. Its
     /// own row so lookup rounds never reach the width grid, and runtime only: a stored row
     /// would bump STORE_VERSION and boot every existing table cold.
     lookup: [MAX_WIDTH + 1][N_BUCKETS]Cell = @splat(@splat(.{})),
@@ -830,10 +830,10 @@ pub const WidthChooser = struct {
 //
 // Knowledge is per (chip, model, quant, OS build, engine build): the same
 // binary across boots shares a table, a different binary never does.
-// Stored under ~/.mlx-serve/round-cost/<key>.txt, restored at load, written
+// Stored under ~/.lesto/round-cost/<key>.txt, restored at load, written
 // at request end unless a barrier diagnostic is armed. Stale version or
 // unreadable content is a QUIET miss (the kv_disk_cache discipline).
-// `MLX_SERVE_ROUND_COST_PERSIST=0` disables both directions.
+// `LESTO_ROUND_COST_PERSIST=0` disables both directions.
 
 /// v2 added the `serial` row; v3 split the top bucket (edges 64k/128k/256k). Bucket indices
 /// are the file's only spelling of "which context", so a stale version is a quiet miss.
@@ -859,7 +859,7 @@ pub fn persistEnabledFrom(raw: ?[]const u8) bool {
 }
 
 pub fn persistEnabled() bool {
-    const raw = std.c.getenv("MLX_SERVE_ROUND_COST_PERSIST");
+    const raw = std.c.getenv("LESTO_ROUND_COST_PERSIST");
     return persistEnabledFrom(if (raw) |r| std.mem.span(r) else null);
 }
 
@@ -872,7 +872,7 @@ pub fn persistDiagArmedFrom(raws: []const ?[*:0]const u8) bool {
 
 pub fn persistDiagArmed() bool {
     return persistDiagArmedFrom(&.{
-        std.c.getenv("MLX_SERVE_MTP_TRACE"),
+        std.c.getenv("LESTO_MTP_TRACE"),
     });
 }
 
@@ -1090,7 +1090,7 @@ fn homeDir() []const u8 {
 }
 
 fn cachePath(buf: []u8, key: []const u8) ?[]const u8 {
-    return std.fmt.bufPrint(buf, "{s}/.mlx-serve/round-cost/{s}.txt", .{ homeDir(), key }) catch null;
+    return std.fmt.bufPrint(buf, "{s}/.lesto/round-cost/{s}.txt", .{ homeDir(), key }) catch null;
 }
 
 /// Read one table file at `key`, parsed under `layout`. Null on anything at all.
@@ -1139,7 +1139,7 @@ pub fn loadCached(allocator: std.mem.Allocator, io: std.Io, key: []const u8, lay
 pub fn storeCached(io: std.Io, key: []const u8, t: *const Table) void {
     if (!storeShouldWrite(persistEnabled(), persistDiagArmed(), key.len)) return;
     var dir_buf: [512]u8 = undefined;
-    const dir = std.fmt.bufPrint(&dir_buf, "{s}/.mlx-serve/round-cost", .{homeDir()}) catch return;
+    const dir = std.fmt.bufPrint(&dir_buf, "{s}/.lesto/round-cost", .{homeDir()}) catch return;
     std.Io.Dir.cwd().createDirPath(io, dir) catch return;
     var path_buf: [512]u8 = undefined;
     const path = cachePath(&path_buf, key) orelse return;

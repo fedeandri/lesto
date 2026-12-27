@@ -5,7 +5,7 @@
 //! A contestant changes exactly three things: the BODY of `gateupRowsRace` and the BODY of `ideasUsed` below (everything
 //! else in this file stays byte for byte as it is), and one new file, `src/moe_gateup_race_kernel.zig`, which holds the
 //! new kernel's Metal source and any Zig helpers it needs (imported from inside a body:
-//! `const kern = @import("moe_gateup_race_kernel.zig");`). `tools/gurace_check.py` checks all three on the laptop.
+//! `const kern = @import("moe_gateup_race_kernel.zig");`).
 //!
 //! The three ideas (`moe_affine4.RaceIdeas`), each a change against the current kernel (`GATEUP_ROWS_SOURCE` on the grid
 //! `gateupRowsCurrent` picks):
@@ -33,7 +33,7 @@ const ma = @import("moe_affine4.zig");
 /// Output: a new [nt * topk, inter] array in `in.dt`. For every row t and slot e < ks_host[t], row t * topk + e holds row
 /// t's activations for expert inds[t, e], equal BIT FOR BIT to what `ma.gateupRowsCurrent` writes there: per output, the
 /// same 16 values of x accumulated by each of the 32 lanes of its simd_sum in the same order (ascending k, the
-/// `mlxserve_a4_dot16` products and partial sums, scale times dot plus bias times the 16-value sum, in float32), then
+/// `lesto_a4_dot16` products and partial sums, scale times dot plus bias times the 16-value sum, in float32), then
 /// the simd_sum, the rounding to `in.dt`, the table lookup and the product with the rounded up value. Slots at or past
 /// ks_host[t] are never read and may hold anything.
 ///

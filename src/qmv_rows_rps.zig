@@ -111,7 +111,7 @@ const Arm = enum {
     lanes1,
     /// The 3-row verify on the split-K tile (C9's verify).
     lanes3,
-    /// The 3-row verify, lanes off, one qmv threadgroup grid row per input row (C9 with MLX_SERVE_DECODE_LANES=0 today).
+    /// The 3-row verify, lanes off, one qmv threadgroup grid row per input row (C9 with LESTO_DECODE_LANES=0 today).
     grid3,
     /// The 3-row verify, lanes off, on the multi-row qmv kernel at 4, 2 or 1 results per simdgroup.
     rx3_r4,
@@ -200,7 +200,7 @@ fn dispatched() [3]u64 {
 /// dispatches (lab row lrx2) on the plain kernel (index 0) and the fast kernel (index 1), which the rps counters do not include.
 /// `lok[kind][path]`: lab row lrx2k's per-kind load-once counters (kind 0 is also `lo`).
 /// `sf`: of `stock`, the qmv_fast dispatches (lab row lrx2k: the one-row reference's path is checked too).
-/// `served`: C14's served multi-row dispatches (MLX_SERVE_VERIFY_QMV_ROWS) by path, each also counted in `lok`.
+/// `served`: C14's served multi-row dispatches (LESTO_VERIFY_QMV_ROWS) by path, each also counted in `lok`.
 /// `kp1`: of `splitk`, the launches at one K part (lab row lrx2r). `lok[4]`: lrx2r's rps 4 whole-last-block kind.
 const LO_KINDS = 5;
 const Counts = struct { rows: [3]u64, splitk: u64, kp1: u64, stock: u64, sf: u64, lo: [2]u64, lok: [LO_KINDS][2]u64, served: [2]u64 };
@@ -276,14 +276,14 @@ fn armTook(a: Arm, m: Counts, calls: u64, fast: bool) bool {
         },
     }
     // The other split-K arms run at two or four K parts (vqmmKParts' default for every shape here), at one only when the
-    // environment's MLX_SERVE_VQMM_KPARTS is 1; read independently of the selector and its test override (Codex rounds 1 to 3).
+    // environment's LESTO_VQMM_KPARTS is 1; read independently of the selector and its test override (Codex rounds 1 to 3).
     if (a == .lanes1 or a == .lanes3) want.kp1 = if (envKParts1()) calls else 0;
     return std.meta.eql(want, m);
 }
 
-/// Whether the environment pins the split-K tile at one K part (MLX_SERVE_VQMM_KPARTS=1), read here without the selector.
+/// Whether the environment pins the split-K tile at one K part (LESTO_VQMM_KPARTS=1), read here without the selector.
 fn envKParts1() bool {
-    const v = std.c.getenv("MLX_SERVE_VQMM_KPARTS") orelse return false;
+    const v = std.c.getenv("LESTO_VQMM_KPARTS") orelse return false;
     return std.mem.eql(u8, std.mem.span(v), "1");
 }
 
@@ -363,7 +363,7 @@ test "qmv rows rps: each row of a 2- and 3-row multi-row qmv at 1, 2 and 4 resul
     };
 }
 
-/// C15's served kernel for a JOINED shape (MLX_SERVE_VERIFY_QMV_ROWS on row/c14s2, quantized.cpp qmv_fast_rows), lab row
+/// C15's served kernel for a JOINED shape (LESTO_VERIFY_QMV_ROWS on row/c14s2, quantized.cpp qmv_fast_rows), lab row
 /// lrx2r's per-path pick: on the fast path rps 2 with the whole last block through the load-once body (load-once kind 2),
 /// on the plain path rps 4 with it (kind 4; on down, K 2112, the last block is partial and the kernel runs as kind 3 did).
 fn servedKind(n: c_int, k: c_int) usize {
@@ -395,7 +395,7 @@ fn printMoved(tag: []const u8, n: c_int, k: c_int, m: c_int, mv: Counts) void {
 }
 
 // Filter `qmv rows rps: each row` runs this test and the identity test above.
-test "qmv rows rps: each row of C14's served verify (MLX_SERVE_VERIFY_QMV_ROWS=1) on the six joined shapes takes the chosen load-once kernel, no split-K, and equals one-row decode bit for bit; switch off keeps the old dispatch" {
+test "qmv rows rps: each row of C14's served verify (LESTO_VERIFY_QMV_ROWS=1) on the six joined shapes takes the chosen load-once kernel, no split-K, and equals one-row decode bit for bit; switch off keeps the old dispatch" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     defer clearArm();
@@ -406,7 +406,7 @@ test "qmv rows rps: each row of C14's served verify (MLX_SERVE_VERIFY_QMV_ROWS=1
     // so a drafting request there takes no decode lanes, and leaves it off for any other target and outside a MoE verify
     // (this test runs with no verify, `row_exact_verify_moe` false); exactly "1" turns it on everywhere.
     xfm.verify_qmv_rows_override = null;
-    if (std.c.getenv("MLX_SERVE_VERIFY_QMV_ROWS")) |raw| {
+    if (std.c.getenv("LESTO_VERIFY_QMV_ROWS")) |raw| {
         const one = std.mem.eql(u8, std.mem.span(raw), "1");
         try std.testing.expectEqual(one, xfm.verifyQmvRows());
         try std.testing.expectEqual(one, xfm.verifyQmvRowsSwitch(true));
@@ -415,7 +415,7 @@ test "qmv rows rps: each row of C14's served verify (MLX_SERVE_VERIFY_QMV_ROWS=1
         try std.testing.expect(xfm.verifyQmvRowsSwitch(true));
         try std.testing.expect(!xfm.verifyQmvRowsSwitch(false));
         try std.testing.expect(!xfm.decodeLanesSwitch(true));
-        if (std.c.getenv("MLX_SERVE_DECODE_LANES") == null) try std.testing.expect(!xfm.decodeLanesSwitch(false));
+        if (std.c.getenv("LESTO_DECODE_LANES") == null) try std.testing.expect(!xfm.decodeLanesSwitch(false));
     }
     // The switch turns the decode lanes off for a drafting request on the MoE target.
     xfm.verify_qmv_rows_override = true;
@@ -500,7 +500,7 @@ test "qmv rows rps: each row of C14's served verify (MLX_SERVE_VERIFY_QMV_ROWS=1
             for ([_]Arm{ .grid3, .lanes3 }) |a| {
                 setArm(a);
                 // C4 and C9 with the switch unset: the environment's value, not the override setArm puts.
-                if (std.c.getenv("MLX_SERVE_VERIFY_QMV_ROWS") == null) {
+                if (std.c.getenv("LESTO_VERIFY_QMV_ROWS") == null) {
                     xfm.verify_qmv_rows_override = null;
                     try std.testing.expect(!xfm.verifyQmvRows());
                 }
@@ -519,7 +519,7 @@ test "qmv rows rps: each row of C14's served verify (MLX_SERVE_VERIFY_QMV_ROWS=1
             // The switch is read from the environment here (no override); a run with it set exports it on purpose.
             clearArm();
             xfm.decode_lanes_override = false;
-            const env_unset = std.c.getenv("MLX_SERVE_VERIFY_QMV_ROWS") == null;
+            const env_unset = std.c.getenv("LESTO_VERIFY_QMV_ROWS") == null;
             if (env_unset) try std.testing.expect(!xfm.verifyQmvRows()) else xfm.verify_qmv_rows_override = false;
             const c0_before = counts();
             const c0_y = try project(x, b, s);
@@ -716,5 +716,810 @@ test "qmv rows rps ubench: verify projections at 3 rows, split-K lanes against t
     }
     std.debug.print("[qmv-rows-rps] done rounds={d} checks_failed={d}\n", .{ rounds, failed });
     try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+// ------------------------------------------------------------------------------------------------- word head read-once
+
+const HEAD_K: c_int = xfm.VERIFY_HEAD_K;
+const HEAD_VOCAB: c_int = xfm.VERIFY_HEAD_NS[0];
+const HEAD_SHAPES = [_]struct { n: c_int, latin: bool }{
+    .{ .n = xfm.VERIFY_HEAD_NS[0], .latin = false },
+    .{ .n = xfm.VERIFY_HEAD_NS[1], .latin = true },
+};
+
+const HeadTestState = struct {
+    verify_row_qmm: ?bool,
+    row_exact_verify: bool,
+    row_exact_verify_moe: bool,
+    decode_lanes: ?bool,
+    verify_qmv_rows: ?bool,
+    verify_head_read_once: ?bool,
+    verify_row_head: ?bool,
+    head_wide_rows: ?bool,
+    vqmm_kparts: c_int,
+
+    fn save() HeadTestState {
+        return .{
+            .verify_row_qmm = xfm.verify_row_qmm_override,
+            .row_exact_verify = xfm.row_exact_verify,
+            .row_exact_verify_moe = xfm.row_exact_verify_moe,
+            .decode_lanes = xfm.decode_lanes_override,
+            .verify_qmv_rows = xfm.verify_qmv_rows_override,
+            .verify_head_read_once = xfm.verify_head_read_once_override,
+            .verify_row_head = xfm.verify_row_head_override,
+            .head_wide_rows = xfm.head_wide_rows_override,
+            .vqmm_kparts = xfm.vqmm_kparts_test_override,
+        };
+    }
+
+    fn restore(self: HeadTestState) void {
+        xfm.verify_row_qmm_override = self.verify_row_qmm;
+        xfm.row_exact_verify = self.row_exact_verify;
+        xfm.row_exact_verify_moe = self.row_exact_verify_moe;
+        xfm.decode_lanes_override = self.decode_lanes;
+        xfm.verify_qmv_rows_override = self.verify_qmv_rows;
+        xfm.verify_head_read_once_override = self.verify_head_read_once;
+        xfm.verify_row_head_override = self.verify_row_head;
+        xfm.head_wide_rows_override = self.head_wide_rows;
+        xfm.vqmm_kparts_test_override = self.vqmm_kparts;
+        _ = mlx.mlx_lesto_qmv_rows_override(-1, 0);
+        _ = mlx.mlx_lesto_qmv_rows_load_once_override(-1);
+    }
+};
+
+fn setHeadServed(head_on: bool, adverse: bool) void {
+    setServed(true, adverse);
+    xfm.row_exact_verify_moe = true;
+    xfm.verify_head_read_once_override = head_on;
+}
+
+fn disableManualMultiRowOverrides() void {
+    _ = mlx.mlx_lesto_qmv_rows_override(0, 0);
+    _ = mlx.mlx_lesto_qmv_rows_load_once_override(0);
+}
+
+fn noMultiRowRan(mv: Counts) bool {
+    if (mv.rows[0] != 0 or mv.rows[1] != 0 or mv.rows[2] != 0) return false;
+    if (mv.lo[0] != 0 or mv.lo[1] != 0) return false;
+    if (mv.served[0] != 0 or mv.served[1] != 0) return false;
+    for (mv.lok) |row| {
+        if (row[0] != 0 or row[1] != 0) return false;
+    }
+    return true;
+}
+
+fn bankWith(rnd: std.Random, n: c_int, k: c_int, bits: u32, gs: u32, s: mlx.mlx_stream) !Bank {
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, rnd.int(u64)));
+    const ws = [_]c_int{ n, @divExact(k * @as(c_int, @intCast(bits)), 32) };
+    var w = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_random_bits(&w, &ws, 2, 4, key, s));
+    const gs_shape = [_]c_int{ n, @divExact(k, @as(c_int, @intCast(gs))) };
+    const sc = try randBf16(rnd, &gs_shape, 0.01, 0.06, s);
+    errdefer _ = mlx.mlx_array_free(sc);
+    const bi = try randBf16(rnd, &gs_shape, -0.5, 0.5, s);
+    errdefer _ = mlx.mlx_array_free(bi);
+    try evalAll(&[_]mlx.mlx_array{ w, sc, bi });
+    return .{ .w = w, .sc = sc, .bi = bi };
+}
+
+fn headKeepIdx(alloc: std.mem.Allocator, n: c_int) !mlx.mlx_array {
+    const len: usize = @intCast(n);
+    const ids = try alloc.alloc(u32, len);
+    defer alloc.free(ids);
+    for (ids, 0..) |*v, i| v.* = @intCast(i + i / 2);
+    const shape = [_]c_int{n};
+    const arr = mlx.mlx_array_new_data(ids.ptr, &shape, 1, .uint32);
+    if (arr.ctx == null) return error.MlxError;
+    errdefer _ = mlx.mlx_array_free(arr);
+    try mlx.check(mlx.mlx_array_eval(arr));
+    return arr;
+}
+
+fn headTransformer(s: mlx.mlx_stream, b: Bank, bits: u32, gs: u32, latin_idx: mlx.mlx_array) xfm.Transformer {
+    var t: xfm.Transformer = undefined;
+    t.s = s;
+    t.config = .{
+        .model_type = "gemma4",
+        .vocab_size = @intCast(HEAD_VOCAB),
+        .hidden_size = @intCast(HEAD_K),
+        .num_experts = 128,
+        .quant_mode = .affine,
+        .quant_bits = bits,
+        .quant_group_size = gs,
+    };
+    t.bits_cache = .{};
+    t.rht = null;
+    t.ternary_2bit = false;
+    t.head_shortlist_w = .{};
+    t.head_shortlist_s = .{};
+    t.head_shortlist_b = .{};
+    t.head_shortlist_topk = 64;
+    t.head_shortlist_bits = 0;
+    t.head_shortlist_gs = 0;
+    t.softcap_scalar = null;
+    t.compiled_softcap = null;
+    t.lm_head_w = b.w;
+    t.lm_head_s = b.sc;
+    t.lm_head_b = b.bi;
+    t.latin_head_idx = latin_idx;
+    if (latin_idx.ctx != null) {
+        t.latin_head_w = b.w;
+        t.latin_head_s = b.sc;
+        t.latin_head_b = b.bi;
+    } else {
+        t.latin_head_w = .{};
+        t.latin_head_s = .{};
+        t.latin_head_b = .{};
+    }
+    return t;
+}
+
+fn sliceRow3(x: mlx.mlx_array, r: c_int, cols: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    var row = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row);
+    try mlx.check(mlx.mlx_slice(&row, x, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, cols }, 3, &.{ 1, 1, 1 }, 3, s));
+    var c = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_contiguous(&c, row, false, s));
+    return c;
+}
+
+fn takeContig0(a: mlx.mlx_array, idx: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    var taken = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(taken);
+    try mlx.check(mlx.mlx_take_axis(&taken, a, idx, 0, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_contiguous(&out, taken, false, s));
+    return out;
+}
+
+fn takeLastAxis(row: mlx.mlx_array, idx: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_take_axis(&out, row, idx, 2, s));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+fn concatAxis1(parts: []const mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    const vec = mlx.mlx_vector_array_new_data(parts.ptr, parts.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 1, s));
+    var c = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_contiguous(&c, out, false, s));
+    try mlx.check(mlx.mlx_array_eval(c));
+    return c;
+}
+
+fn expectArrayEqual(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !void {
+    var eq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, a, b, false, s));
+    try mlx.check(mlx.mlx_array_eval(eq));
+    var same: bool = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    try std.testing.expect(same);
+}
+
+fn argmaxWord(row_logits: mlx.mlx_array, s: mlx.mlx_stream) !u32 {
+    var am = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(am);
+    try mlx.check(mlx.mlx_argmax_axis(&am, row_logits, -1, false, s));
+    var am32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(am32);
+    try mlx.check(mlx.mlx_astype(&am32, am, .int32, s));
+    try mlx.check(mlx.mlx_array_eval(am32));
+    const p = mlx.mlx_array_data_int32(am32) orelse return error.TestUnexpectedResult;
+    if (p[0] < 0) return error.TestUnexpectedResult;
+    return @intCast(p[0]);
+}
+
+fn bf16Order(u: u16) i32 {
+    return if ((u & 0x8000) == 0) @as(i32, u) else -@as(i32, u & 0x7fff);
+}
+
+const TopTwo = struct { best_id: u32, gap: i32 };
+
+fn topTwoOf(row_logits: mlx.mlx_array) !TopTwo {
+    try mlx.check(mlx.mlx_array_eval(row_logits));
+    const n = mlx.mlx_array_size(row_logits);
+    if (n < 2) return error.TestUnexpectedResult;
+    const data = (mlx.mlx_array_data_bfloat16(row_logits) orelse return error.TestUnexpectedResult)[0..n];
+    var best1: i32 = std.math.minInt(i32);
+    var best2: i32 = std.math.minInt(i32);
+    var best_id: u32 = 0;
+    for (data, 0..) |bits, i| {
+        if ((bits & 0x7f80) == 0x7f80 and (bits & 0x007f) != 0) return error.TestUnexpectedResult;
+        const ord = bf16Order(bits);
+        if (ord > best1) {
+            best2 = best1;
+            best1 = ord;
+            best_id = @intCast(i);
+        } else if (ord > best2) {
+            best2 = ord;
+        }
+    }
+    return .{ .best_id = best_id, .gap = best1 - best2 };
+}
+
+/// Builds three [1, 1, HEAD_K] bf16 input rows whose two best words in `b` are `row_a` and `row_b`:
+/// row 0 puts `row_b` ahead by one bf16 step, row 1 ties them exactly, and row 2 puts `row_a` ahead by one bf16 step.
+fn makeNearTieRows(b: Bank, row_a: c_int, row_b: c_int, s: mlx.mlx_stream) ![3]mlx.mlx_array {
+    const ids = [_]u32{ @intCast(row_a), @intCast(row_b), 0, 1, 2, 3, 4, 5 };
+    const id_shape = [_]c_int{8};
+    const idx = mlx.mlx_array_new_data(&ids, &id_shape, 1, .uint32);
+    if (idx.ctx == null) return error.MlxError;
+    defer _ = mlx.mlx_array_free(idx);
+    const w8 = try takeContig0(b.w, idx, s);
+    defer _ = mlx.mlx_array_free(w8);
+    const s8 = try takeContig0(b.sc, idx, s);
+    defer _ = mlx.mlx_array_free(s8);
+    const b8 = try takeContig0(b.bi, idx, s);
+    defer _ = mlx.mlx_array_free(b8);
+    try evalAll(&[_]mlx.mlx_array{ w8, s8, b8 });
+
+    var deq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(deq);
+    try mlx.check(mlx.mlx_dequantize(
+        &deq,
+        w8,
+        s8,
+        b8,
+        mlx.mlx_optional_int.some(@intCast(GS)),
+        mlx.mlx_optional_int.some(4),
+        "affine",
+        .{ .ctx = null },
+        .{ .value = .float32, .has_value = true },
+        s,
+    ));
+    try mlx.check(mlx.mlx_array_eval(deq));
+    const wf = mlx.mlx_array_data_float32(deq) orelse return error.TestUnexpectedResult;
+    const k_usize: usize = @intCast(HEAD_K);
+    const gs_usize: usize = @intCast(GS);
+    const wa = wf[0..k_usize];
+    const wb = wf[k_usize .. 2 * k_usize];
+
+    var base: [k_usize]f32 = undefined;
+    var diff: [k_usize]f32 = undefined;
+    var max_abs: f32 = 0.0;
+    var g: usize = 0;
+    while (g < k_usize) : (g += gs_usize) {
+        var ma: f32 = 0.0;
+        var mb: f32 = 0.0;
+        for (0..gs_usize) |j| {
+            ma += wa[g + j];
+            mb += wb[g + j];
+        }
+        ma /= @as(f32, @floatFromInt(GS));
+        mb /= @as(f32, @floatFromInt(GS));
+        for (0..gs_usize) |j| {
+            const ca = wa[g + j] - ma;
+            const cb = wb[g + j] - mb;
+            base[g + j] = ca + cb;
+            diff[g + j] = ca - cb;
+            max_abs = @max(max_abs, @abs(base[g + j]));
+        }
+    }
+    const scale: f32 = if (max_abs > 0.0) 0.08 / max_abs else 1.0;
+
+    const PairEval = struct {
+        const Bracket = struct { lo: f32, hi: f32 };
+        base: *const [k_usize]f32,
+        diff: *const [k_usize]f32,
+        scale: f32,
+        w8: mlx.mlx_array,
+        s8: mlx.mlx_array,
+        b8: mlx.mlx_array,
+        s: mlx.mlx_stream,
+
+        fn buildX(self: @This(), t: f32) !mlx.mlx_array {
+            var buf: [k_usize]f32 = undefined;
+            for (&buf, 0..) |*v, i| v.* = (self.base[i] + t * self.diff[i]) * self.scale;
+            const shape = [_]c_int{ 1, 1, HEAD_K };
+            const xf = mlx.mlx_array_new_data(&buf, &shape, 3, .float32);
+            if (xf.ctx == null) return error.MlxError;
+            defer _ = mlx.mlx_array_free(xf);
+            var xb = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(xb);
+            try mlx.check(mlx.mlx_astype(&xb, xf, .bfloat16, self.s));
+            try mlx.check(mlx.mlx_array_eval(xb));
+            return xb;
+        }
+
+        fn delta(self: @This(), t: f32) !i32 {
+            const xb = try self.buildX(t);
+            defer _ = mlx.mlx_array_free(xb);
+            var y = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(y);
+            try mlx.check(mlx.mlx_quantized_matmul(
+                &y,
+                xb,
+                self.w8,
+                self.s8,
+                self.b8,
+                true,
+                mlx.mlx_optional_int.some(@intCast(GS)),
+                mlx.mlx_optional_int.some(4),
+                "affine",
+                self.s,
+            ));
+            try mlx.check(mlx.mlx_array_eval(y));
+            const d = mlx.mlx_array_data_bfloat16(y) orelse return error.TestUnexpectedResult;
+            return bf16Order(d[0]) - bf16Order(d[1]);
+        }
+
+        fn bsearch(self: @This(), target: i32) !Bracket {
+            var lo: f32 = -0.5;
+            var hi: f32 = 0.5;
+            for (0..28) |_| {
+                const mid = 0.5 * (lo + hi);
+                if (try self.delta(mid) < target) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return .{ .lo = lo, .hi = hi };
+        }
+        fn findDelta(self: @This(), center: f32, want: i32) !f32 {
+            if (try self.delta(center) == want) return center;
+            for ([_]f32{ 1e-5, 5e-5, 2e-4, 1e-3, 5e-3 }) |step| {
+                var k: i32 = -16;
+                while (k <= 16) : (k += 1) {
+                    const t = center + @as(f32, @floatFromInt(k)) * step;
+                    if (try self.delta(t) == want) return t;
+                }
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+
+    const pe = PairEval{ .base = &base, .diff = &diff, .scale = scale, .w8 = w8, .s8 = s8, .b8 = b8, .s = s };
+    const b0 = try pe.bsearch(0);
+    const b1 = try pe.bsearch(1);
+    const t_neg = try pe.findDelta(b0.lo, -1);
+    const t_eq = try pe.findDelta(if (try pe.delta(b0.hi) == 0) b0.hi else b1.lo, 0);
+    const t_pos = try pe.findDelta(b1.hi, 1);
+
+    var rows: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
+    errdefer for (rows) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    rows[0] = try pe.buildX(t_neg);
+    rows[1] = try pe.buildX(t_eq);
+    rows[2] = try pe.buildX(t_pos);
+    return rows;
+}
+
+fn evalHead(model: *xfm.Transformer, x: mlx.mlx_array) !mlx.mlx_array {
+    return model.lmHeadForDraft(x);
+}
+
+fn checkHeadBlock(
+    model: *xfm.Transformer,
+    x: mlx.mlx_array,
+    m: c_int,
+    n_words: c_int,
+    latin_idx: mlx.mlx_array,
+    tally: *bit_identity.Bf16Tally,
+    adverse: bool,
+    s: mlx.mlx_stream,
+    expected_gaps: ?[]const i32,
+) !void {
+    setHeadServed(true, adverse);
+    const before = counts();
+    const got = try model.lmHeadForDraft(x);
+    defer _ = mlx.mlx_array_free(got);
+    try evalAll(&[_]mlx.mlx_array{got});
+    const mv = moved(before, counts());
+    if (!std.meta.eql(servedWant(n_words, HEAD_K), mv)) {
+        printMoved("head-read-once", n_words, HEAD_K, m, mv);
+        return error.TestUnexpectedResult;
+    }
+
+    setHeadServed(true, false);
+    var r: c_int = 0;
+    while (r < m) : (r += 1) {
+        const xr = try sliceRow3(x, r, HEAD_K, s);
+        defer _ = mlx.mlx_array_free(xr);
+        try evalAll(&[_]mlx.mlx_array{xr});
+        const rb = counts();
+        const ref = try model.lmHeadForDraft(xr);
+        defer _ = mlx.mlx_array_free(ref);
+        try evalAll(&[_]mlx.mlx_array{ref});
+        const rm = moved(rb, counts());
+        var stock_want = zeroCounts();
+        stock_want.stock = 1;
+        if (!std.meta.eql(stock_want, rm)) {
+            printMoved("head-read-once one-row ref", n_words, HEAD_K, 1, rm);
+            return error.TestUnexpectedResult;
+        }
+
+        const gr = try sliceRow3(got, r, HEAD_VOCAB, s);
+        defer _ = mlx.mlx_array_free(gr);
+        const pick_got = try argmaxWord(gr, s);
+        const pick_ref = try argmaxWord(ref, s);
+        try std.testing.expectEqual(pick_ref, pick_got);
+        if (expected_gaps) |gaps| {
+            const tt = try topTwoOf(ref);
+            try std.testing.expectEqual(gaps[@intCast(r)], tt.gap);
+            try std.testing.expectEqual(tt.best_id, pick_ref);
+        }
+
+        if (latin_idx.ctx != null) {
+            try expectArrayEqual(gr, ref, s);
+            const gk = try takeLastAxis(gr, latin_idx, s);
+            defer _ = mlx.mlx_array_free(gk);
+            const rk = try takeLastAxis(ref, latin_idx, s);
+            defer _ = mlx.mlx_array_free(rk);
+            try tally.add(gk, rk, s);
+        } else {
+            try tally.add(gr, ref, s);
+        }
+    }
+}
+
+test "head read once: both word-head shapes at 2 and 3 rows match one-row decode bit for bit through the engine head, including near-tie and equal top words" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = std.testing.allocator;
+    const saved = HeadTestState.save();
+    defer saved.restore();
+    var prng = std.Random.DefaultPrng.init(0x4EAD1);
+    const rnd = prng.random();
+
+    for (HEAD_SHAPES) |sh| {
+        const latin_idx: mlx.mlx_array = if (sh.latin) try headKeepIdx(alloc, sh.n) else .{};
+        defer if (latin_idx.ctx != null) {
+            _ = mlx.mlx_array_free(latin_idx);
+        };
+
+        for ([_]c_int{ 2, 3 }) |m| {
+            var b = try bankWith(rnd, sh.n, HEAD_K, 4, GS, s);
+            defer freeBank(b);
+            var model = headTransformer(s, b, 4, GS, latin_idx);
+
+            // Two distinct words, including the last word of the head (the partial pull-back tile for 162,489).
+            const tie_rows = try makeNearTieRows(b, 17, sh.n - 1, s);
+            defer for (tie_rows) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+
+            var tally = bit_identity.Bf16Tally{};
+            if (m == 3) {
+                const tie3 = try concatAxis1(&[_]mlx.mlx_array{ tie_rows[0], tie_rows[1], tie_rows[2] }, s);
+                defer _ = mlx.mlx_array_free(tie3);
+                try checkHeadBlock(&model, tie3, 3, sh.n, latin_idx, &tally, false, s, &[_]i32{ 1, 0, 1 });
+            } else {
+                const tie2a = try concatAxis1(&[_]mlx.mlx_array{ tie_rows[0], tie_rows[1] }, s);
+                defer _ = mlx.mlx_array_free(tie2a);
+                const tie2b = try concatAxis1(&[_]mlx.mlx_array{ tie_rows[1], tie_rows[2] }, s);
+                defer _ = mlx.mlx_array_free(tie2b);
+                try checkHeadBlock(&model, tie2a, 2, sh.n, latin_idx, &tally, false, s, &[_]i32{ 1, 0 });
+                try checkHeadBlock(&model, tie2b, 2, sh.n, latin_idx, &tally, true, s, &[_]i32{ 0, 1 });
+            }
+
+            var call_i: usize = 0;
+            while (call_i < 2 or tally.elements < bit_identity.MIN_ELEMENTS) : (call_i += 1) {
+                if (call_i == 1) {
+                    const nb = try bankWith(rnd, sh.n, HEAD_K, 4, GS, s);
+                    freeBank(b);
+                    b = nb;
+                    model = headTransformer(s, b, 4, GS, latin_idx);
+                }
+                const x = try randBf16(rnd, &[_]c_int{ 1, m, HEAD_K }, -1.0, 1.0, s);
+                defer _ = mlx.mlx_array_free(x);
+                try evalAll(&[_]mlx.mlx_array{x});
+                try checkHeadBlock(&model, x, m, sh.n, latin_idx, &tally, call_i % 2 == 1, s, null);
+            }
+            var label_buf: [64]u8 = undefined;
+            const label = try std.fmt.bufPrint(&label_buf, "head read once n={d} k={d} rows={d}", .{ sh.n, HEAD_K, m });
+            try tally.expectIdentical(label);
+        }
+    }
+}
+
+test "head read once: switch off, one row, four rows, other group sizes, other bit widths, non-verify, non-MoE, decode lanes, and shortlist do not run the read-once kernel" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = std.testing.allocator;
+    const saved = HeadTestState.save();
+    defer saved.restore();
+    var prng = std.Random.DefaultPrng.init(0x4EAD2);
+    const rnd = prng.random();
+
+    const x1 = try randBf16(rnd, &[_]c_int{ 1, 1, HEAD_K }, -1.0, 1.0, s);
+    defer _ = mlx.mlx_array_free(x1);
+    const x2 = try randBf16(rnd, &[_]c_int{ 1, 2, HEAD_K }, -1.0, 1.0, s);
+    defer _ = mlx.mlx_array_free(x2);
+    const x3 = try randBf16(rnd, &[_]c_int{ 1, 3, HEAD_K }, -1.0, 1.0, s);
+    defer _ = mlx.mlx_array_free(x3);
+    const x4 = try randBf16(rnd, &[_]c_int{ 1, 4, HEAD_K }, -1.0, 1.0, s);
+    defer _ = mlx.mlx_array_free(x4);
+    try evalAll(&[_]mlx.mlx_array{ x1, x2, x3, x4 });
+
+    var stock_want = zeroCounts();
+    stock_want.stock = 1;
+
+    // A trunk projection stays on the served multi-row kernel when only the head switch is off.
+    const trunk_b = try bankWith(rnd, 8192, HEAD_K, 4, GS, s);
+    defer freeBank(trunk_b);
+    setHeadServed(false, false);
+    disableManualMultiRowOverrides();
+    {
+        const before = counts();
+        const y = try project(x3, trunk_b, s);
+        defer _ = mlx.mlx_array_free(y);
+        try evalAll(&[_]mlx.mlx_array{y});
+        const mv = moved(before, counts());
+        if (!std.meta.eql(servedWant(8192, HEAD_K), mv)) {
+            printMoved("head-off trunk", 8192, HEAD_K, 3, mv);
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    for (HEAD_SHAPES) |sh| {
+        const latin_idx: mlx.mlx_array = if (sh.latin) try headKeepIdx(alloc, sh.n) else .{};
+        defer if (latin_idx.ctx != null) {
+            _ = mlx.mlx_array_free(latin_idx);
+        };
+        const b = try bankWith(rnd, sh.n, HEAD_K, 4, GS, s);
+        defer freeBank(b);
+        var model = headTransformer(s, b, 4, GS, latin_idx);
+
+        // Switch off: 2 and 3 rows stay on stock qmv.
+        setHeadServed(false, false);
+        disableManualMultiRowOverrides();
+        for ([_]mlx.mlx_array{ x2, x3 }) |x| {
+            const before = counts();
+            const y = try evalHead(&model, x);
+            defer _ = mlx.mlx_array_free(y);
+            try evalAll(&[_]mlx.mlx_array{y});
+            const mv = moved(before, counts());
+            if (!std.meta.eql(stock_want, mv)) {
+                printMoved("switch off", sh.n, HEAD_K, mlx.getShape(x)[1], mv);
+                return error.TestUnexpectedResult;
+            }
+        }
+
+        // One row and four rows with the switch on: stock qmv, no read-once kernel.
+        setHeadServed(true, false);
+        disableManualMultiRowOverrides();
+        for ([_]mlx.mlx_array{ x1, x4 }) |x| {
+            const before = counts();
+            const y = try evalHead(&model, x);
+            defer _ = mlx.mlx_array_free(y);
+            try evalAll(&[_]mlx.mlx_array{y});
+            const mv = moved(before, counts());
+            if (!std.meta.eql(stock_want, mv)) {
+                printMoved("1 or 4 rows", sh.n, HEAD_K, mlx.getShape(x)[1], mv);
+                return error.TestUnexpectedResult;
+            }
+        }
+
+        // Plain forward (no drafter verify / prompt reading): no multi-row qmv dispatch.
+        setHeadServed(true, false);
+        disableManualMultiRowOverrides();
+        xfm.row_exact_verify = false;
+        {
+            const before = counts();
+            const y = try evalHead(&model, x3);
+            defer _ = mlx.mlx_array_free(y);
+            try evalAll(&[_]mlx.mlx_array{y});
+            const mv = moved(before, counts());
+            if (!noMultiRowRan(mv)) {
+                printMoved("non-verify", sh.n, HEAD_K, 3, mv);
+                return error.TestUnexpectedResult;
+            }
+        }
+
+        // Non-MoE target with default switches: no multi-row qmv dispatch.
+        if (std.c.getenv("LESTO_VERIFY_QMV_ROWS") == null and std.c.getenv("LESTO_VERIFY_ROW_QMM") == null) {
+            xfm.row_exact_verify = true;
+            xfm.row_exact_verify_moe = false;
+            xfm.verify_qmv_rows_override = null;
+            xfm.verify_row_qmm_override = null;
+            xfm.decode_lanes_override = false;
+            xfm.verify_head_read_once_override = true;
+            disableManualMultiRowOverrides();
+            const before = counts();
+            const y = try evalHead(&model, x3);
+            defer _ = mlx.mlx_array_free(y);
+            try evalAll(&[_]mlx.mlx_array{y});
+            const mv = moved(before, counts());
+            if (!noMultiRowRan(mv)) {
+                printMoved("non-MoE", sh.n, HEAD_K, 3, mv);
+                return error.TestUnexpectedResult;
+            }
+        }
+
+        // Decode-lanes setting: must not serve the head at 1 row or 3 rows.
+        xfm.verify_row_qmm_override = true;
+        xfm.row_exact_verify = true;
+        xfm.row_exact_verify_moe = true;
+        xfm.decode_lanes_override = true;
+        xfm.verify_qmv_rows_override = false;
+        xfm.verify_head_read_once_override = true;
+        disableManualMultiRowOverrides();
+        for ([_]mlx.mlx_array{ x1, x3 }) |x| {
+            const before = counts();
+            const y = try evalHead(&model, x);
+            defer _ = mlx.mlx_array_free(y);
+            try evalAll(&[_]mlx.mlx_array{y});
+            const mv = moved(before, counts());
+            if (!std.meta.eql(stock_want, mv)) {
+                printMoved("decode-lanes", sh.n, HEAD_K, mlx.getShape(x)[1], mv);
+                return error.TestUnexpectedResult;
+            }
+        }
+
+        // 2-bit shortlist active on the Latin-script head: the shortlist stays on its own path, no read-once dispatch.
+        if (sh.latin) {
+            const b2 = try bankWith(rnd, sh.n, HEAD_K, 2, GS, s);
+            defer freeBank(b2);
+            model.head_shortlist_w = b2.w;
+            model.head_shortlist_s = b2.sc;
+            model.head_shortlist_b = b2.bi;
+            model.head_shortlist_topk = 64;
+            model.head_shortlist_bits = 4;
+            model.head_shortlist_gs = GS;
+            for ([_]bool{ true, false }) |wide_on| {
+                setHeadServed(true, false);
+                disableManualMultiRowOverrides();
+                xfm.verify_row_head_override = true;
+                xfm.head_wide_rows_override = wide_on;
+                const before = counts();
+                const y = try evalHead(&model, x3);
+                defer _ = mlx.mlx_array_free(y);
+                try evalAll(&[_]mlx.mlx_array{y});
+                const mv = moved(before, counts());
+                if (!noMultiRowRan(mv)) {
+                    printMoved("shortlist", sh.n, HEAD_K, 3, mv);
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
+
+    // Other group sizes (32 and 128 at 4 bits) and other bit widths (2 and 8 at group 64): no read-once kernel.
+    const latin_n = xfm.VERIFY_HEAD_NS[1];
+    const latin_idx = try headKeepIdx(alloc, latin_n);
+    defer _ = mlx.mlx_array_free(latin_idx);
+    const other_quants = [_]struct { bits: u32, gs: u32 }{
+        .{ .bits = 4, .gs = 32 },
+        .{ .bits = 4, .gs = 128 },
+        .{ .bits = 2, .gs = 64 },
+        .{ .bits = 8, .gs = 64 },
+    };
+    for (other_quants) |oq| {
+        const b = try bankWith(rnd, latin_n, HEAD_K, oq.bits, oq.gs, s);
+        defer freeBank(b);
+        var model = headTransformer(s, b, oq.bits, oq.gs, latin_idx);
+        setHeadServed(true, false);
+        disableManualMultiRowOverrides();
+        for ([_]mlx.mlx_array{ x2, x3 }) |x| {
+            const before = counts();
+            const y = try evalHead(&model, x);
+            defer _ = mlx.mlx_array_free(y);
+            try evalAll(&[_]mlx.mlx_array{y});
+            const mv = moved(before, counts());
+            if (!std.meta.eql(stock_want, mv)) {
+                printMoved("other quant", latin_n, HEAD_K, mlx.getShape(x)[1], mv);
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "head read once real data: every group of three neighbouring input rows matches one-row decode bit for bit (HEAD_READ_ONCE_REAL)" {
+    const dir_raw = std.c.getenv("HEAD_READ_ONCE_REAL") orelse {
+        std.debug.print("skipped: HEAD_READ_ONCE_REAL is unset\n", .{});
+        return error.SkipZigTest;
+    };
+    const dir_path = std.mem.span(dir_raw);
+    if (dir_path.len == 0) {
+        std.debug.print("skipped: HEAD_READ_ONCE_REAL is unset\n", .{});
+        return error.SkipZigTest;
+    }
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const io = std.testing.io;
+    const file_alloc = std.heap.c_allocator;
+    const saved = HeadTestState.save();
+    defer saved.restore();
+
+    const dir = if (std.fs.path.isAbsolute(dir_path))
+        try std.Io.Dir.openDirAbsolute(io, dir_path, .{})
+    else
+        try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+
+    const w_cols: c_int = @divExact(HEAD_K * 4, 32);
+    const w_row_bytes: usize = @as(usize, @intCast(w_cols)) * @sizeOf(u32);
+    const sb_cols: c_int = @divExact(HEAD_K, @as(c_int, GS));
+    const in_row_bytes: usize = @as(usize, @intCast(HEAD_K)) * @sizeOf(u16);
+
+    var n_words_usize: usize = 0;
+    const w = blk: {
+        const w_bytes = try dir.readFileAlloc(io, "weight.bin", file_alloc, .unlimited);
+        defer file_alloc.free(w_bytes);
+        if (w_bytes.len == 0 or w_bytes.len % w_row_bytes != 0) return error.InvalidHeadWeightSize;
+        n_words_usize = w_bytes.len / w_row_bytes;
+        const arr = mlx.mlx_array_new_data(w_bytes.ptr, &[_]c_int{ @intCast(n_words_usize), w_cols }, 2, .uint32);
+        if (arr.ctx == null) return error.MlxError;
+        break :blk arr;
+    };
+    defer _ = mlx.mlx_array_free(w);
+    const n_words: c_int = @intCast(n_words_usize);
+
+    const sb_expected = n_words_usize * @as(usize, @intCast(sb_cols)) * @sizeOf(u16);
+    const sc = blk: {
+        const sc_bytes = try dir.readFileAlloc(io, "scales.bin", file_alloc, .unlimited);
+        defer file_alloc.free(sc_bytes);
+        if (sc_bytes.len != sb_expected) return error.InvalidHeadScalesSize;
+        const arr = mlx.mlx_array_new_data(sc_bytes.ptr, &[_]c_int{ n_words, sb_cols }, 2, .bfloat16);
+        if (arr.ctx == null) return error.MlxError;
+        break :blk arr;
+    };
+    defer _ = mlx.mlx_array_free(sc);
+
+    const bi = blk: {
+        const bi_bytes = try dir.readFileAlloc(io, "biases.bin", file_alloc, .unlimited);
+        defer file_alloc.free(bi_bytes);
+        if (bi_bytes.len != sb_expected) return error.InvalidHeadBiasesSize;
+        const arr = mlx.mlx_array_new_data(bi_bytes.ptr, &[_]c_int{ n_words, sb_cols }, 2, .bfloat16);
+        if (arr.ctx == null) return error.MlxError;
+        break :blk arr;
+    };
+    defer _ = mlx.mlx_array_free(bi);
+
+    var n_rows: c_int = 0;
+    const inputs = blk: {
+        const in_bytes = try dir.readFileAlloc(io, "inputs.bin", file_alloc, .unlimited);
+        defer file_alloc.free(in_bytes);
+        if (in_bytes.len == 0 or in_bytes.len % in_row_bytes != 0) return error.InvalidHeadInputsSize;
+        n_rows = @intCast(in_bytes.len / in_row_bytes);
+        if (n_rows < 3) return error.TooFewHeadInputRows;
+        const arr = mlx.mlx_array_new_data(in_bytes.ptr, &[_]c_int{ 1, n_rows, HEAD_K }, 3, .bfloat16);
+        if (arr.ctx == null) return error.MlxError;
+        break :blk arr;
+    };
+    defer _ = mlx.mlx_array_free(inputs);
+
+    try evalAll(&[_]mlx.mlx_array{ w, sc, bi, inputs });
+
+    const latin_idx: mlx.mlx_array = if (n_words == xfm.VERIFY_HEAD_NS[0])
+        .{}
+    else if (n_words == xfm.VERIFY_HEAD_NS[1])
+        try headKeepIdx(std.testing.allocator, n_words)
+    else
+        return error.UnsupportedHeadShape;
+    defer if (latin_idx.ctx != null) {
+        _ = mlx.mlx_array_free(latin_idx);
+    };
+
+    var model = headTransformer(s, .{ .w = w, .sc = sc, .bi = bi }, 4, GS, latin_idx);
+    var tally = bit_identity.Bf16Tally{};
+    var r: c_int = 0;
+    while (r + 3 <= n_rows) : (r += 1) {
+        var sl = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sl);
+        try mlx.check(mlx.mlx_slice(&sl, inputs, &.{ 0, r, 0 }, 3, &.{ 1, r + 3, HEAD_K }, 3, &.{ 1, 1, 1 }, 3, s));
+        var x3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x3);
+        try mlx.check(mlx.mlx_contiguous(&x3, sl, false, s));
+        try evalAll(&[_]mlx.mlx_array{x3});
+        try checkHeadBlock(&model, x3, 3, n_words, latin_idx, &tally, false, s, null);
+    }
+    var label_buf: [96]u8 = undefined;
+    const label = try std.fmt.bufPrint(&label_buf, "head read once real n={d} k={d} rows={d}", .{ n_words, HEAD_K, n_rows });
+    try tally.expectIdentical(label);
 }
 

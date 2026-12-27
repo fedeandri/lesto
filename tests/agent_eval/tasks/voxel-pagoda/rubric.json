@@ -51,7 +51,7 @@
       "id": "sign_text",
       "label": "sign legible",
       "weight": 2,
-      "text": "A sign in the scene (not a HUD or UI overlay) shows the full string 'MLX-Serve 26.9.7' in order, legible in at least one frame. Letter case does not matter. Misspelled, partly hidden, cut off by the frame, mirrored, or unreadable text fails."
+      "text": "A sign in the scene (not a HUD or UI overlay) shows the full string 'Lesto 26.9.7' in order, legible in at least one frame. Letter case does not matter. Misspelled, partly hidden, cut off by the frame, mirrored, or unreadable text fails."
     },
     {
       "id": "sign_big",

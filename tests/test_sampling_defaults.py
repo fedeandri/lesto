@@ -21,7 +21,7 @@ import time
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MODEL = Path.home() / ".mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit"
+DEFAULT_MODEL = Path.home() / ".lesto/models/mlx-community/gemma-4-e4b-it-4bit"
 MODEL = Path(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("SAMPLING_MODEL", DEFAULT_MODEL))
 PORT = int(sys.argv[2] if len(sys.argv) > 2 else os.environ.get("SAMPLING_PORT", "11384"))
 BINARY = Path(os.environ.get("BINARY", ROOT / "zig-out/bin/lesto"))
@@ -92,11 +92,11 @@ def main():
     if not MODEL.is_dir():
         sys.exit(f"FAIL: model dir not found: {MODEL}")
     if not BINARY.is_file():
-        sys.exit(f"FAIL: {BINARY} missing; build mlx-serve first")
+        sys.exit(f"FAIL: {BINARY} missing; build lesto first")
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", PORT))
-    with tempfile.TemporaryDirectory(prefix="mlx-serve-sampling-") as temp:
+    with tempfile.TemporaryDirectory(prefix="lesto-sampling-") as temp:
         scratch = Path(temp) / "model"
         scratch.mkdir()
         for item in MODEL.resolve().iterdir():

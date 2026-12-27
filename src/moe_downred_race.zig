@@ -5,7 +5,7 @@
 //! A contestant changes exactly three things: the BODY of `downredRowsRace` and the BODY of `ideasUsed` below (everything
 //! else in this file stays byte for byte as it is), and one new file, `src/moe_downred_race_kernel.zig`, which holds the
 //! new kernel's Metal source and any Zig helpers it needs (imported from inside a body:
-//! `const kern = @import("moe_downred_race_kernel.zig");`). `tools/drrace_check.py` checks all three on the laptop.
+//! `const kern = @import("moe_downred_race_kernel.zig");`).
 //!
 //! The three ideas (`moe_affine4.DownRaceIdeas`), each a change against the current kernel (`DOWNRED_ROWS_SOURCE` as
 //! `downredRowsCurrent` launches it: 4 output rows of `hidden` a simdgroup, one verify row per grid z, every slot of that

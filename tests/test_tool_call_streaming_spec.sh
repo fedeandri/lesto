@@ -23,8 +23,8 @@ GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 
-MODEL="${TOOL_STREAM_TEST_MODEL:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}"
-DRAFTER="${TOOL_STREAM_TEST_DRAFTER:-$HOME/.mlx-serve/models/mlx-community/gemma-4-E4B-it-assistant-bf16}"
+MODEL="${TOOL_STREAM_TEST_MODEL:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit}"
+DRAFTER="${TOOL_STREAM_TEST_DRAFTER:-$HOME/.lesto/models/mlx-community/gemma-4-E4B-it-assistant-bf16}"
 
 if [ ! -d "$MODEL" ]; then
     echo -e "${YELLOW}SKIP${NC} test_tool_call_streaming_spec: model directory not found ($MODEL)."
@@ -34,7 +34,7 @@ if [ ! -f "$MODEL/config.json" ]; then
     echo -e "${RED}FAIL${NC} $MODEL/config.json missing."
     exit 1
 fi
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found. Build first."
     exit 1
@@ -57,7 +57,7 @@ echo "  model:   $MODEL  (model_type=$TARGET_TYPE)"
 echo "  drafter: $([ "$USE_DRAFTER" = "1" ] && echo "$DRAFTER" || echo "(none)")"
 echo
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 
 LOGFILE=$(mktemp)
@@ -95,7 +95,7 @@ run_stream_toolcall() {
 import json
 extra = json.loads('''$extra_flags_json''')
 body = {
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [
         {'role': 'system', 'content': 'You are a helpful assistant. Use tools to answer factual questions about system state.'},
         {'role': 'user', 'content': 'Run \"date\" using the shell tool.'}

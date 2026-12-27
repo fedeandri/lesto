@@ -30,7 +30,7 @@
 #
 # Requires:
 #   - A built lesto binary (zig build -Doptimize=ReleaseFast)
-#   - KEEPALIVE_TEST_MODEL or ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit
+#   - KEEPALIVE_TEST_MODEL or ~/.lesto/models/mlx-community/gemma-4-e4b-it-4bit
 #
 # Usage: ./tests/test_stream_keepalive.sh [port]
 
@@ -48,7 +48,7 @@ if [ ! -d "$MODEL" ]; then
     echo -e "${YELLOW}SKIP${NC} test_stream_keepalive: model directory not found ($MODEL)."
     exit 0
 fi
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found. Build with 'zig build -Doptimize=ReleaseFast'."
     exit 1

@@ -26,14 +26,14 @@ const ROWS: c_int = 1;
 const SGS: c_int = 2;
 
 /// The down kernel at 4 output rows a simdgroup (one activation load serves four rows;
-/// bit-exact, each row keeps its own sum order). Gate-up stays at ROWS. MLX_SERVE_MOE_DOWN_ROWS4_OFF=1 restores ROWS for down.
+/// bit-exact, each row keeps its own sum order). Gate-up stays at ROWS. LESTO_MOE_DOWN_ROWS4_OFF=1 restores ROWS for down.
 const MOE_DOWN_ROWS: c_int = 4;
 var moe_down_rows4_off: ?bool = null;
 var moe_down_rows4_logged = false;
 
 fn moeDownRows4Off() bool {
     if (moe_down_rows4_off) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_MOE_DOWN_ROWS4_OFF");
+    const raw = std.c.getenv("LESTO_MOE_DOWN_ROWS4_OFF");
     moe_down_rows4_off = raw != null and raw.?[0] == '1';
     return moe_down_rows4_off.?;
 }
@@ -43,7 +43,7 @@ fn moeDownRows4Off() bool {
 /// (token, slot) from changes; every thread's arithmetic and sum order are GATEUP_ROWS_SOURCE's, so the output is
 /// bit-identical (lab rows 175dr3vgu3, 175dr3vgs: -4.9% of the kernel's time at 3 tokens x top 8 on the M4 Pro).
 /// On by default since lab row c19rel (its only callers are the multi-token MoE kernels of the row-exact verify, and the
-/// output is the served grid's bit for bit); MLX_SERVE_GATEUP_ROWS_SWAP=0 keeps the served grid.
+/// output is the served grid's bit for bit); LESTO_GATEUP_ROWS_SWAP=0 keeps the served grid.
 const GATEUP_ROWS_SWAP_SGS: c_int = 4;
 var gateup_rows_swap_on: ?bool = null;
 pub var gateup_rows_swap_override: ?bool = null;
@@ -52,7 +52,7 @@ var gateup_rows_swap_logged = false;
 fn gateupRowsSwapOn() bool {
     if (gateup_rows_swap_override) |v| return v;
     if (gateup_rows_swap_on) |v| return v;
-    gateup_rows_swap_on = gateupRowsSwapValue(std.c.getenv("MLX_SERVE_GATEUP_ROWS_SWAP"));
+    gateup_rows_swap_on = gateupRowsSwapValue(std.c.getenv("LESTO_GATEUP_ROWS_SWAP"));
     return gateup_rows_swap_on.?;
 }
 
@@ -61,17 +61,17 @@ fn gateupRowsSwapValue(raw: ?[*:0]const u8) bool {
     return raw == null or raw.?[0] == '1';
 }
 
-test "MLX_SERVE_GATEUP_ROWS_SWAP: on when unset or 1, off when empty or 0" {
+test "LESTO_GATEUP_ROWS_SWAP: on when unset or 1, off when empty or 0" {
     try testing.expect(gateupRowsSwapValue("1"));
     try testing.expect(gateupRowsSwapValue(null));
     try testing.expect(!gateupRowsSwapValue(""));
     try testing.expect(!gateupRowsSwapValue("0"));
 }
 
-/// Serving's switch for the row-exact gate-up's union grid (MLX_SERVE_GATEUP_ROWS_UNION, on by default: unset or exactly
+/// Serving's switch for the row-exact gate-up's union grid (LESTO_GATEUP_ROWS_UNION, on by default: unset or exactly
 /// "1" is on; empty, "0" or anything else is off), read once. Its only caller is the row-exact MoE verify
 /// (`decodeRowsAct`), and the output is the current kernel's bit for bit, so the default changes no reply;
-/// MLX_SERVE_GATEUP_ROWS_UNION=0 keeps the current kernel. While on, `gateupRowsRun` offers each call to the race hook's
+/// LESTO_GATEUP_ROWS_UNION=0 keeps the current kernel. While on, `gateupRowsRun` offers each call to the race hook's
 /// kernel (`moe_gateup_race_kernel.zig`) with the union grid alone: an expert two rows picked is streamed once and
 /// computed for both rows, each output bit-identical to `gateupRowsCurrent`; the kernel declines every shape but 2 and 3
 /// rows at top 8 of Gemma 4 26B-A4B's gate-up in bf16 with the activation table, and those calls run the current kernel.
@@ -84,7 +84,7 @@ pub var gateup_rows_union_taken: u64 = 0;
 fn gateupRowsUnionOn() bool {
     if (gateup_rows_union_override) |v| return v;
     if (gateup_rows_union_on) |v| return v;
-    gateup_rows_union_on = gateupRowsUnionValue(std.c.getenv("MLX_SERVE_GATEUP_ROWS_UNION"));
+    gateup_rows_union_on = gateupRowsUnionValue(std.c.getenv("LESTO_GATEUP_ROWS_UNION"));
     return gateup_rows_union_on.?;
 }
 
@@ -94,13 +94,13 @@ fn gateupRowsUnionValue(raw: ?[*:0]const u8) bool {
     return std.mem.eql(u8, std.mem.span(v), "1");
 }
 
-test "MLX_SERVE_GATEUP_ROWS_UNION: on when unset or exactly 1, off when empty, 0 or anything else" {
+test "LESTO_GATEUP_ROWS_UNION: on when unset or exactly 1, off when empty, 0 or anything else" {
     try testing.expect(gateupRowsUnionValue("1"));
     try testing.expect(gateupRowsUnionValue(null));
     for ([_][*:0]const u8{ "", "0", "10", "true", " 1", "1 " }) |v| try testing.expect(!gateupRowsUnionValue(v));
     // the reader resolves through this function (whole line pinned)
     const src = @embedFile("moe_affine4.zig");
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    gateup_rows_union_on = gateupRowsUnionValue(std.c.getenv(\"MLX_SERVE_GATEUP_ROWS_UNION\"));\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    gateup_rows_union_on = gateupRowsUnionValue(std.c.getenv(\"LESTO_GATEUP_ROWS_UNION\"));\n"));
 }
 
 /// One template argument of a custom kernel: its name and value.
@@ -127,7 +127,7 @@ fn swapRowsGrid(comptime src: []const u8) [:0]const u8 {
 
 /// The header `makeKernel` puts before every kernel's source: the 16-value dot product of one lane's 8 bytes of weights.
 pub const DOT16 =
-    \\inline float mlxserve_a4_dot16(uint2 w, thread const float* x) {
+    \\inline float lesto_a4_dot16(uint2 w, thread const float* x) {
     \\  float a = 0.0f, b = 0.0f;
     \\  for (int j = 0; j < 8; ++j) {
     \\    a += x[j] * float((w.x >> (4 * j)) & 0xFu);
@@ -165,8 +165,8 @@ const GATEUP_SOURCE =
     \\    const int gi = kk / GS;
     \\    for (int r = 0; r < ROWS; ++r) {
     \\      const size_t sg = (row + r) * KG + gi;
-    \\      ag[r] += float(gsc[sg]) * mlxserve_a4_dot16(gw[r * KW2 + k / 16], xr) + float(gbi[sg]) * xs;
-    \\      au[r] += float(usc[sg]) * mlxserve_a4_dot16(uw[r * KW2 + k / 16], xr) + float(ubi[sg]) * xs;
+    \\      ag[r] += float(gsc[sg]) * lesto_a4_dot16(gw[r * KW2 + k / 16], xr) + float(gbi[sg]) * xs;
+    \\      au[r] += float(usc[sg]) * lesto_a4_dot16(uw[r * KW2 + k / 16], xr) + float(ubi[sg]) * xs;
     \\    }
     \\  }
     \\}
@@ -205,7 +205,7 @@ const DOWNRED_SOURCE =
     \\      const int gi = kk / GS;
     \\      for (int r = 0; r < ROWS; ++r) {
     \\        const size_t sg = (row + r) * KG + gi;
-    \\        acc[r] += sc * (float(d_scales[sg]) * mlxserve_a4_dot16(dw[r * KW2 + k / 16], xr) + float(d_biases[sg]) * xs);
+    \\        acc[r] += sc * (float(d_scales[sg]) * lesto_a4_dot16(dw[r * KW2 + k / 16], xr) + float(d_biases[sg]) * xs);
     \\      }
     \\    }
     \\  }
@@ -223,7 +223,7 @@ const DOWNRED_SOURCE =
     \\      const int gi = kk / GS;
     \\      for (int r = 0; r < ROWS; ++r) {
     \\        const size_t sg = size_t(row0 + r) * SG + gi;
-    \\        acc[r] += float(sd_scales[sg]) * mlxserve_a4_dot16(sw[r * SW2 + k / 16], xr) + float(sd_biases[sg]) * xs;
+    \\        acc[r] += float(sd_scales[sg]) * lesto_a4_dot16(sw[r * SW2 + k / 16], xr) + float(sd_biases[sg]) * xs;
     \\      }
     \\    }
     \\  }
@@ -273,8 +273,8 @@ const GATEUP_ROWS_SOURCE =
     \\    const int gi = kk / GS;
     \\    for (int r = 0; r < ROWS; ++r) {
     \\      const size_t sg = (row + r) * KG + gi;
-    \\      ag[r] += float(g_scales[sg]) * mlxserve_a4_dot16(gw[r * KW2 + k / 16], xr) + float(g_biases[sg]) * xs;
-    \\      au[r] += float(u_scales[sg]) * mlxserve_a4_dot16(uw[r * KW2 + k / 16], xr) + float(u_biases[sg]) * xs;
+    \\      ag[r] += float(g_scales[sg]) * lesto_a4_dot16(gw[r * KW2 + k / 16], xr) + float(g_biases[sg]) * xs;
+    \\      au[r] += float(u_scales[sg]) * lesto_a4_dot16(uw[r * KW2 + k / 16], xr) + float(u_biases[sg]) * xs;
     \\    }
     \\  }
     \\}
@@ -313,7 +313,7 @@ const DOWNRED_ROWS_SOURCE =
     \\      const int gi = kk / GS;
     \\      for (int r = 0; r < ROWS; ++r) {
     \\        const size_t sg = (row + r) * KG + gi;
-    \\        acc[r] += sc * (float(d_scales[sg]) * mlxserve_a4_dot16(dw[r * KW2 + k / 16], xr) + float(d_biases[sg]) * xs);
+    \\        acc[r] += sc * (float(d_scales[sg]) * lesto_a4_dot16(dw[r * KW2 + k / 16], xr) + float(d_biases[sg]) * xs);
     \\      }
     \\    }
     \\  }
@@ -349,15 +349,15 @@ var gateup_rows_swap_dispatches: u64 = 0;
 
 /// The row-exact gate-up activations [NT*TOPK, inter] in one dispatch, on the served grid or, with `swap`, the swapped
 /// one (the caller checks NT*TOPK % GATEUP_ROWS_SWAP_SGS == 0). Slots past a token's count are left unwritten.
-fn gateupRowsAct(s: mlx.mlx_stream, x: mlx.mlx_array, bound: Views, inds: mlx.mlx_array, ks: mlx.mlx_array, sigtab: mlx.mlx_array, nt: c_int, topk: c_int, inter: c_int, hidden: c_int, gs: c_int, act_table: bool, dt: mlx.mlx_dtype, swap: bool) !mlx.mlx_array {
+fn gateupRowsAct(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, inds: mlx.mlx_array, ks: mlx.mlx_array, sigtab: mlx.mlx_array, nt: c_int, topk: c_int, inter: c_int, hidden: c_int, gs: c_int, act_table: bool, dt: mlx.mlx_dtype, swap: bool) !mlx.mlx_array {
     const ins = [_][*:0]const u8{ "x", "wg_q", "g_scales", "g_biases", "wu_q", "u_scales", "u_biases", "inds", "ks", "sigtab" };
-    const gu_in = [_]mlx.mlx_array{ x, bound.gate.w, bound.gate.s, bound.gate.b, bound.up.w, bound.up.s, bound.up.b, inds, ks, sigtab };
+    const gu_in = [_]mlx.mlx_array{ x, gate.w, gate.s, gate.b, up.w, up.s, up.b, inds, ks, sigtab };
     const gu_tmpl = [_]TmplArg{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "ACT_TABLE", @intFromBool(act_table) } };
     if (!swap) {
-        if (gateup_rows_kernel == null) gateup_rows_kernel = try makeKernel("mlxserve_moe_a4_gateup_rows", &ins, GATEUP_ROWS_SOURCE);
+        if (gateup_rows_kernel == null) gateup_rows_kernel = try makeKernel("lesto_moe_a4_gateup_rows", &ins, GATEUP_ROWS_SOURCE);
         return apply(gateup_rows_kernel.?, &gu_in, &.{ nt * topk, inter }, dt, .{ 32, @divExact(inter, ROWS), nt * topk }, ROWS, &gu_tmpl, s);
     }
-    if (gateup_rows_swap_kernel == null) gateup_rows_swap_kernel = try makeKernel("mlxserve_moe_a4_gateup_rows_swap", &ins, GATEUP_ROWS_SWAP_SOURCE);
+    if (gateup_rows_swap_kernel == null) gateup_rows_swap_kernel = try makeKernel("lesto_moe_a4_gateup_rows_swap", &ins, GATEUP_ROWS_SWAP_SOURCE);
     const a = try applyTg(gateup_rows_swap_kernel.?, &gu_in, &.{ nt * topk, inter }, dt, .{ 32, nt * topk, @divExact(inter, ROWS) }, GATEUP_ROWS_SWAP_SGS, ROWS, &gu_tmpl, s);
     gateup_rows_swap_dispatches += 1;
     if (!gateup_rows_swap_logged) {
@@ -377,8 +377,7 @@ pub const GateupRowsIn = struct {
     /// [nt, hidden] in `dt`, the rows' expert inputs (row t is token t).
     x: mlx.mlx_array,
     /// Gate and up banks: `w` [E, inter, hidden / 8] uint32 (4-bit, 8 values a word, low nibble first), `s` and `b`
-    /// [E, inter, hidden / gs] in `dt`. A bank may be a one-expert view whose buffer is the whole bank (`bindViews`):
-    /// expert e's rows are addressed from the buffer pointer, never bounded by the array's shape.
+    /// [E, inter, hidden / gs] in `dt`.
     gate: Bank,
     up: Bank,
     /// [nt, topk] uint32: row t's experts in slots 0 .. ks_host[t] - 1, distinct within a row; slots at or past ks_host[t]
@@ -404,9 +403,7 @@ pub const GateupRowsIn = struct {
 /// e activations, the other slots are left unwritten.
 pub fn gateupRowsCurrent(in: *const GateupRowsIn) !mlx.mlx_array {
     const swap = gateupRowsSwapOn() and @rem(in.nt * in.topk, GATEUP_ROWS_SWAP_SGS) == 0;
-    // gateupRowsAct reads only the gate and up banks of its views
-    const bound = Views{ .gate = in.gate, .up = in.up, .down = in.gate };
-    return gateupRowsAct(in.s, in.x, bound, in.inds, in.ks, in.sigtab, in.nt, in.topk, in.inter, in.hidden, in.gs, in.act_table, in.dt, swap);
+    return gateupRowsAct(in.s, in.x, in.gate, in.up, in.inds, in.ks, in.sigtab, in.nt, in.topk, in.inter, in.hidden, in.gs, in.act_table, in.dt, swap);
 }
 
 /// Test switch for the gate-up race: while on, `gateupRowsRun` offers each call to `race.gateupRowsRace` with the ideas in
@@ -418,7 +415,7 @@ pub var race_taken: u64 = 0;
 pub var race_declined: u64 = 0;
 
 /// The gate-up dispatch of `decodeRowsAct`: the race hook when the test switch is on and it takes the call (with the
-/// test's ideas), else the race hook's kernel with the union grid alone when serving's MLX_SERVE_GATEUP_ROWS_UNION is on
+/// test's ideas), else the race hook's kernel with the union grid alone when serving's LESTO_GATEUP_ROWS_UNION is on
 /// and it takes the call, else `gateupRowsCurrent`.
 pub fn gateupRowsRun(in: *const GateupRowsIn) !mlx.mlx_array {
     if (race_override) {
@@ -432,7 +429,7 @@ pub fn gateupRowsRun(in: *const GateupRowsIn) !mlx.mlx_array {
             gateup_rows_union_taken += 1;
             if (!gateup_rows_union_logged) {
                 gateup_rows_union_logged = true;
-                log.info("[gateup-rows-union] a {d}-row block's MoE gate-up runs the union grid (MLX_SERVE_GATEUP_ROWS_UNION=0 restores the current kernel)\n", .{in.nt});
+                log.info("[gateup-rows-union] a {d}-row block's MoE gate-up runs the union grid (LESTO_GATEUP_ROWS_UNION=0 restores the current kernel)\n", .{in.nt});
             }
             return a;
         }
@@ -451,8 +448,7 @@ pub const DownredRowsIn = struct {
     /// hold anything and are never read.
     act: mlx.mlx_array,
     /// Down bank: `w` [E, hidden, inter / 8] uint32 (4-bit, 8 values a word, low nibble first), `s` and `b`
-    /// [E, hidden, inter / gs] in `dt`. It may be a one-expert view whose buffer is the whole bank (`bindViews`): expert
-    /// e's rows are addressed from the buffer pointer, never bounded by the array's shape.
+    /// [E, hidden, inter / gs] in `dt`.
     down: Bank,
     /// [nt, topk] uint32: row t's experts in slots 0 .. ks_host[t] - 1, distinct within a row; slots at or past ks_host[t]
     /// hold anything (an index past the bank included) and are never read.
@@ -480,7 +476,7 @@ pub const DownredRowsIn = struct {
 pub fn downredRowsCurrent(in: *const DownredRowsIn) !mlx.mlx_array {
     if (downred_rows_kernel == null) {
         const ins = [_][*:0]const u8{ "act", "wd_q", "d_scales", "d_biases", "inds", "ks", "scores", "pes", "sdown", "glog" };
-        downred_rows_kernel = try makeKernel("mlxserve_moe_a4_downred_rows", &ins, DOWNRED_ROWS_SOURCE);
+        downred_rows_kernel = try makeKernel("lesto_moe_a4_downred_rows", &ins, DOWNRED_ROWS_SOURCE);
     }
     const dr: c_int = if (!moeDownRows4Off() and @rem(in.hidden, MOE_DOWN_ROWS * SGS) == 0) MOE_DOWN_ROWS else ROWS;
     const sh = in.shared orelse SharedRows{ .down = in.scores, .logit = in.scores };
@@ -496,10 +492,10 @@ pub var drrace_ideas: DownRaceIdeas = .{};
 pub var drrace_taken: u64 = 0;
 pub var drrace_declined: u64 = 0;
 
-/// Serving's switch for the row-exact down's split slots (MLX_SERVE_DOWNRED_ROWS_SPLIT, on by default: unset or exactly
+/// Serving's switch for the row-exact down's split slots (LESTO_DOWNRED_ROWS_SPLIT, on by default: unset or exactly
 /// "1" is on; empty, "0" or anything else is off), read once. Its only caller is the row-exact MoE verify
 /// (`decodeRowsAct`), and the output is the current kernel's bit for bit, so the default changes no reply;
-/// MLX_SERVE_DOWNRED_ROWS_SPLIT=0 keeps the current kernel. While on, `downredRowsRun` offers each call to the down race
+/// LESTO_DOWNRED_ROWS_SPLIT=0 keeps the current kernel. While on, `downredRowsRun` offers each call to the down race
 /// hook's kernel (`moe_downred_race_kernel.zig`) with split_slots alone: a row's 8 slots spread over 11 simdgroups of
 /// one threadgroup, their products added in slot order, each output bit-identical to `downredRowsCurrent`; the kernel
 /// declines every shape but full top-8 rows at 2 and 3 rows of Gemma 4 26B-A4B's down in bf16 with the per-expert scale
@@ -513,7 +509,7 @@ pub var downred_rows_split_taken: u64 = 0;
 fn downredRowsSplitOn() bool {
     if (downred_rows_split_override) |v| return v;
     if (downred_rows_split_on) |v| return v;
-    downred_rows_split_on = downredRowsSplitValue(std.c.getenv("MLX_SERVE_DOWNRED_ROWS_SPLIT"));
+    downred_rows_split_on = downredRowsSplitValue(std.c.getenv("LESTO_DOWNRED_ROWS_SPLIT"));
     return downred_rows_split_on.?;
 }
 
@@ -523,17 +519,17 @@ fn downredRowsSplitValue(raw: ?[*:0]const u8) bool {
     return std.mem.eql(u8, std.mem.span(v), "1");
 }
 
-test "MLX_SERVE_DOWNRED_ROWS_SPLIT: on when unset or exactly 1, off when empty, 0 or anything else" {
+test "LESTO_DOWNRED_ROWS_SPLIT: on when unset or exactly 1, off when empty, 0 or anything else" {
     try testing.expect(downredRowsSplitValue("1"));
     try testing.expect(downredRowsSplitValue(null));
     for ([_][*:0]const u8{ "", "0", "10", "true", " 1", "1 " }) |v| try testing.expect(!downredRowsSplitValue(v));
     // the reader resolves through this function (whole line pinned)
     const src = @embedFile("moe_affine4.zig");
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    downred_rows_split_on = downredRowsSplitValue(std.c.getenv(\"MLX_SERVE_DOWNRED_ROWS_SPLIT\"));\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    downred_rows_split_on = downredRowsSplitValue(std.c.getenv(\"LESTO_DOWNRED_ROWS_SPLIT\"));\n"));
 }
 
 /// The down dispatch of `decodeRowsAct`: the race hook when the test switch is on and it takes the call (with the test's
-/// ideas), else the race hook's kernel with split_slots alone when serving's MLX_SERVE_DOWNRED_ROWS_SPLIT is on and it
+/// ideas), else the race hook's kernel with split_slots alone when serving's LESTO_DOWNRED_ROWS_SPLIT is on and it
 /// takes the call, else `downredRowsCurrent`.
 pub fn downredRowsRun(in: *const DownredRowsIn) !mlx.mlx_array {
     if (drrace_override) {
@@ -547,7 +543,7 @@ pub fn downredRowsRun(in: *const DownredRowsIn) !mlx.mlx_array {
             downred_rows_split_taken += 1;
             if (!downred_rows_split_logged) {
                 downred_rows_split_logged = true;
-                log.info("[downred-rows-split] a {d}-row block's MoE down runs the split-slots kernel (MLX_SERVE_DOWNRED_ROWS_SPLIT=0 restores the current kernel)\n", .{in.nt});
+                log.info("[downred-rows-split] a {d}-row block's MoE down runs the split-slots kernel (LESTO_DOWNRED_ROWS_SPLIT=0 restores the current kernel)\n", .{in.nt});
             }
             return a;
         }
@@ -559,7 +555,7 @@ pub fn downredRowsRun(in: *const DownredRowsIn) !mlx.mlx_array {
 /// (row t valid in its first `ks[t]` slots; the rest is never read), `ks` [NT] u32. Returns [NT, hidden], row t
 /// bit-identical to `decodeAct` on token t alone with its first ks[t] slots. Null outside the kernels' set; the
 /// ungated shared expert is not served here.
-pub fn decodeRowsAct(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, views: ?Views, shared: ?SharedRows, inds: mlx.mlx_array, scores: mlx.mlx_array, ks_host: []const u32, sigtab: mlx.mlx_array, group_size: u32, act_table: bool, pes: ?mlx.mlx_array) !?mlx.mlx_array {
+pub fn decodeRowsAct(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, shared: ?SharedRows, inds: mlx.mlx_array, scores: mlx.mlx_array, ks_host: []const u32, sigtab: mlx.mlx_array, group_size: u32, act_table: bool, pes: ?mlx.mlx_array) !?mlx.mlx_array {
     if (!enabled() or !mlx.streamIsGpu(s)) return null;
     if (group_size < 16 or group_size % 16 != 0) return null;
     const dt = mlx.mlx_array_dtype(x);
@@ -603,14 +599,13 @@ pub fn decodeRowsAct(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, 
     }
     const ks = mlx.mlx_array_new_data(ks_host.ptr, &[_]c_int{nt}, 1, .uint32);
     defer _ = mlx.mlx_array_free(ks);
-    const bound = views orelse Views{ .gate = gate, .up = up, .down = down };
     // The swapped grid tiles NT*TOPK by GATEUP_ROWS_SWAP_SGS; any other count keeps the served grid (gateupRowsCurrent).
-    const gin = GateupRowsIn{ .s = s, .x = x, .gate = bound.gate, .up = bound.up, .inds = inds, .ks = ks, .ks_host = ks_host, .sigtab = sigtab, .nt = nt, .topk = topk, .inter = inter, .hidden = hidden, .gs = gs, .act_table = act_table, .dt = dt };
+    const gin = GateupRowsIn{ .s = s, .x = x, .gate = gate, .up = up, .inds = inds, .ks = ks, .ks_host = ks_host, .sigtab = sigtab, .nt = nt, .topk = topk, .inter = inter, .hidden = hidden, .gs = gs, .act_table = act_table, .dt = dt };
     const act = try gateupRowsRun(&gin);
     defer _ = mlx.mlx_array_free(act);
     // The down dispatch (downredRowsCurrent, the race hook under its test switch, or the split-slots kernel while
-    // MLX_SERVE_DOWNRED_ROWS_SPLIT is on, its default).
-    const din = DownredRowsIn{ .s = s, .act = act, .down = bound.down, .inds = inds, .ks = ks, .ks_host = ks_host, .scores = scores, .pes = pes, .shared = shared, .nt = nt, .topk = topk, .inter = inter, .hidden = hidden, .gs = gs, .dt = dt };
+    // LESTO_DOWNRED_ROWS_SPLIT is on, its default).
+    const din = DownredRowsIn{ .s = s, .act = act, .down = down, .inds = inds, .ks = ks, .ks_host = ks_host, .scores = scores, .pes = pes, .shared = shared, .nt = nt, .topk = topk, .inter = inter, .hidden = hidden, .gs = gs, .dt = dt };
     const y = try downredRowsRun(&din);
     if (!rows_engaged) {
         rows_engaged = true;
@@ -625,11 +620,11 @@ var engaged = false;
 var env_enabled: ?bool = null;
 pub var override: ?bool = null;
 
-/// `MLX_SERVE_MOE_AFFINE4=0` keeps the per-slot gather kernels.
+/// `LESTO_MOE_AFFINE4=0` keeps the per-slot gather kernels.
 fn enabled() bool {
     if (override) |v| return v;
     if (env_enabled) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_MOE_AFFINE4");
+    const raw = std.c.getenv("LESTO_MOE_AFFINE4");
     env_enabled = raw == null or raw.?[0] != '0';
     return env_enabled.?;
 }
@@ -674,45 +669,6 @@ pub fn applyTg(kernel: mlx.mlx_fast_metal_kernel, inputs: []const mlx.mlx_array,
 
 pub const Bank = struct { w: mlx.mlx_array, s: mlx.mlx_array, b: mlx.mlx_array };
 
-/// One-expert views of a layer's banks, bound in place of them: MLX bills a command buffer for the
-/// `data_size` of every array a kernel binds, and a whole bank (419 MB) forced a commit per kernel.
-/// The kernels address experts from the buffer pointer, so the view only changes the billing.
-pub const Views = struct { gate: Bank, up: Bank, down: Bank };
-
-var views_enabled: ?bool = null;
-
-/// `MLX_SERVE_MOE_BANK_VIEWS=0` binds the whole banks.
-fn viewsOn() bool {
-    if (views_enabled) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_MOE_BANK_VIEWS");
-    views_enabled = raw == null or raw.?[0] != '0';
-    return views_enabled.?;
-}
-
-fn oneExpert(a: mlx.mlx_array, owned: *std.ArrayList(mlx.mlx_array), allocator: std.mem.Allocator, s: mlx.mlx_stream) !mlx.mlx_array {
-    const sh = mlx.getShape(a);
-    if (sh.len != 3) return a;
-    var v = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(v);
-    try mlx.check(mlx.mlx_slice(&v, a, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, sh[1], sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-    try owned.append(allocator, v);
-    return v;
-}
-
-/// Views for quantized banks (null for dense ones); fp banks carry no biases and their views none.
-/// The caller keeps `owned` alive as long as the banks.
-pub fn bindViews(gate: Bank, up: Bank, down: Bank, owned: *std.ArrayList(mlx.mlx_array), allocator: std.mem.Allocator, s: mlx.mlx_stream) !?Views {
-    if (!viewsOn()) return null;
-    inline for (.{ gate, up, down }) |bk| {
-        if (bk.s.ctx == null) return null;
-    }
-    var out: Views = undefined;
-    inline for (.{ "gate", "up", "down" }, .{ gate, up, down }) |name, bk| {
-        @field(out, name) = .{ .w = try oneExpert(bk.w, owned, allocator, s), .s = try oneExpert(bk.s, owned, allocator, s), .b = if (bk.b.ctx == null) bk.b else try oneExpert(bk.b, owned, allocator, s) };
-    }
-    return out;
-}
-
 /// The shared expert's down output [hidden] and its gate logit [1], both in x's dtype: the down
 /// kernel adds `sigmoid(logit) * down` to the routed sum.
 pub const Shared = struct { down: mlx.mlx_array, logit: mlx.mlx_array };
@@ -724,15 +680,15 @@ pub const Ungated = struct { gate: Bank, up: Bank, down: Bank };
 /// y [hidden] = sum_k scores[k] * down_k(silu(gate_k(x)) * up_k(x)) for ONE token. `x` [hidden]
 /// bf16/f16, banks [E, out, in/8] u32 with scales and biases [E, out, in/GS] in x's dtype,
 /// `inds` [TOPK] u32, `scores` [TOPK] in x's dtype, `sigtab` the SwiGLU table. Null outside
-/// the kernels' set (caller keeps its path). `views` (of the same banks) are what the kernels bind.
-pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, views: ?Views, shared: ?Shared, ungated: ?Ungated, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32) !?mlx.mlx_array {
-    return decodeAct(s, x, gate, up, down, views, shared, ungated, inds, scores, sigtab, group_size, false, null);
+/// the kernels' set (caller keeps its path).
+pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, shared: ?Shared, ungated: ?Ungated, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32) !?mlx.mlx_array {
+    return decodeAct(s, x, gate, up, down, shared, ungated, inds, scores, sigtab, group_size, false, null);
 }
 
 /// `decode` with the activation chosen by the table: `act_table` false reads `table` as SwiGLU's
 /// sigmoid (silu(g) = g * table[g]), true as the activation itself (act(g) = table[g], the
 /// GELU-tanh table of `Transformer.geluTanhTable`), so y = down(act(gate x) * up x) per expert.
-pub fn decodeAct(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, views: ?Views, shared: ?Shared, ungated: ?Ungated, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32, act_table: bool, pes: ?mlx.mlx_array) !?mlx.mlx_array {
+pub fn decodeAct(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, shared: ?Shared, ungated: ?Ungated, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32, act_table: bool, pes: ?mlx.mlx_array) !?mlx.mlx_array {
     if (!enabled() or !mlx.streamIsGpu(s)) return null;
     if (group_size < 16 or group_size % 16 != 0) return null;
     const dt = mlx.mlx_array_dtype(x);
@@ -783,27 +739,26 @@ pub fn decodeAct(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down
 
     if (gateup_kernel == null) {
         const ins = [_][*:0]const u8{ "x", "wg_q", "g_scales", "g_biases", "wu_q", "u_scales", "u_biases", "inds", "sigtab", "sg_q", "sg_scales", "sg_biases", "su_q", "su_scales", "su_biases" };
-        gateup_kernel = try makeKernel("mlxserve_moe_a4_gateup", &ins, GATEUP_SOURCE);
+        gateup_kernel = try makeKernel("lesto_moe_a4_gateup", &ins, GATEUP_SOURCE);
     }
     if (downred_kernel == null) {
         const ins = [_][*:0]const u8{ "act", "wd_q", "d_scales", "d_biases", "inds", "scores", "pes", "sdown", "glog", "sd_q", "sd_scales", "sd_biases" };
-        downred_kernel = try makeKernel("mlxserve_moe_a4_downred", &ins, DOWNRED_SOURCE);
+        downred_kernel = try makeKernel("lesto_moe_a4_downred", &ins, DOWNRED_SOURCE);
     }
-    const bound = views orelse Views{ .gate = gate, .up = up, .down = down };
     // Without a shared expert its operands are never read; any array of the right type binds.
-    const ug = ungated orelse Ungated{ .gate = bound.gate, .up = bound.up, .down = bound.down };
+    const ug = ungated orelse Ungated{ .gate = gate, .up = up, .down = down };
     const se = @divExact(si, inter);
-    const act = try apply(gateup_kernel.?, &.{ x, bound.gate.w, bound.gate.s, bound.gate.b, bound.up.w, bound.up.s, bound.up.b, inds, sigtab, ug.gate.w, ug.gate.s, ug.gate.b, ug.up.w, ug.up.s, ug.up.b }, &.{ topk + se, inter }, dt, .{ 32, @divExact(inter, ROWS), topk + se }, ROWS, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "ACT_TABLE", @intFromBool(act_table) } }, s);
+    const act = try apply(gateup_kernel.?, &.{ x, gate.w, gate.s, gate.b, up.w, up.s, up.b, inds, sigtab, ug.gate.w, ug.gate.s, ug.gate.b, ug.up.w, ug.up.s, ug.up.b }, &.{ topk + se, inter }, dt, .{ 32, @divExact(inter, ROWS), topk + se }, ROWS, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "ACT_TABLE", @intFromBool(act_table) } }, s);
     defer _ = mlx.mlx_array_free(act);
     const sh = shared orelse Shared{ .down = scores, .logit = scores };
-    const y = try apply(downred_kernel.?, &.{ act, bound.down.w, bound.down.s, bound.down.b, inds, scores, pes orelse scores, sh.down, sh.logit, ug.down.w, ug.down.s, ug.down.b }, &.{hidden}, dt, .{ 32, @divExact(hidden, dr), 1 }, dr, &.{ .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SHARED", @intFromBool(shared != null) }, .{ "SI", si }, .{ "PES", @intFromBool(pes != null) } }, s);
+    const y = try apply(downred_kernel.?, &.{ act, down.w, down.s, down.b, inds, scores, pes orelse scores, sh.down, sh.logit, ug.down.w, ug.down.s, ug.down.b }, &.{hidden}, dt, .{ 32, @divExact(hidden, dr), 1 }, dr, &.{ .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SHARED", @intFromBool(shared != null) }, .{ "SI", si }, .{ "PES", @intFromBool(pes != null) } }, s);
     if (dr == MOE_DOWN_ROWS and !moe_down_rows4_logged) {
         moe_down_rows4_logged = true;
-        log.info("[moe-down-rows4] MoE down at ROWS=4: hidden={d} threadgroups={d} gate-up at ROWS={d} (MLX_SERVE_MOE_DOWN_ROWS4_OFF=1 restores ROWS=1)\n", .{ hidden, @divExact(hidden, dr * SGS), ROWS });
+        log.info("[moe-down-rows4] MoE down at ROWS=4: hidden={d} threadgroups={d} gate-up at ROWS={d} (LESTO_MOE_DOWN_ROWS4_OFF=1 restores ROWS=1)\n", .{ hidden, @divExact(hidden, dr * SGS), ROWS });
     }
     if (!engaged) {
         engaged = true;
-        log.info("[moe] affine-4 decode kernels engaged: topk={d} inter={d} hidden={d} gs={d} ungated_shared={d} act_table={d} (MLX_SERVE_MOE_AFFINE4=0 restores the per-slot gather kernels)\n", .{ topk, inter, hidden, gs, si, @intFromBool(act_table) });
+        log.info("[moe] affine-4 decode kernels engaged: topk={d} inter={d} hidden={d} gs={d} ungated_shared={d} act_table={d} (LESTO_MOE_AFFINE4=0 restores the per-slot gather kernels)\n", .{ topk, inter, hidden, gs, si, @intFromBool(act_table) });
     }
     return y;
 }
@@ -903,7 +858,7 @@ test "moe affine-4 decode: no worse than the per-slot gather kernels against the
     try mlx.check(mlx.mlx_astype(&scores, sc32, .bfloat16, s));
     const sigtab = try xfm.swigluSigTable(s, .bfloat16, std.heap.c_allocator);
 
-    const ours = (try decode(s, x, g.b, u.b, d.b, null, null, null, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
+    const ours = (try decode(s, x, g.b, u.b, d.b, null, null, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
     defer _ = mlx.mlx_array_free(ours);
     // The shipped per-slot kernels on the same inputs.
     const act = (try xfm.gatherQmvGateUp(s, x, g.b.w, g.b.s, g.b.b, u.b.w, u.b.s, u.b.b, inds, 4, 64, .affine, 0)) orelse return error.GatherDeclined;
@@ -965,7 +920,7 @@ test "moe affine-4 decode: no worse than the per-slot gather kernels against the
     defer _ = mlx.mlx_array_free(sd);
     const logit = try randBf16(rnd, &.{1}, 4.0, s);
     defer _ = mlx.mlx_array_free(logit);
-    const joined = (try decode(s, x, g.b, u.b, d.b, null, .{ .down = sd, .logit = logit }, null, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
+    const joined = (try decode(s, x, g.b, u.b, d.b, .{ .down = sd, .logit = logit }, null, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
     defer _ = mlx.mlx_array_free(joined);
     var sig = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sig);
@@ -981,28 +936,6 @@ test "moe affine-4 decode: no worse than the per-slot gather kernels against the
     const hw = try readF32(want, s);
     defer testing.allocator.free(hw);
     try testing.expectEqualSlices(f32, hw, hj);
-
-    // The views production binds: one expert wide, the banks' own buffers, the same bits out.
-    var owned: std.ArrayList(mlx.mlx_array) = .empty;
-    defer {
-        for (owned.items) |a| _ = mlx.mlx_array_free(a);
-        owned.deinit(testing.allocator);
-    }
-    const views = (try bindViews(g.b, u.b, d.b, &owned, testing.allocator, s)) orelse return error.NoViews;
-    for (owned.items) |a| try mlx.check(mlx.mlx_array_eval(a));
-    inline for (.{ .{ views.gate, g.b }, .{ views.up, u.b }, .{ views.down, d.b } }) |pair| {
-        inline for (.{ "w", "s", "b" }) |f| {
-            const v = @field(pair[0], f);
-            const bank = @field(pair[1], f);
-            try testing.expectEqual(mlx.mlx_array_size(bank) / @as(usize, @intCast(E)), mlx.mlx_array_size(v));
-            try testing.expectEqual(@intFromPtr(mlx.mlx_array_data_uint32(bank)), @intFromPtr(mlx.mlx_array_data_uint32(v)));
-        }
-    }
-    const viewed = (try decode(s, x, g.b, u.b, d.b, views, null, null, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
-    defer _ = mlx.mlx_array_free(viewed);
-    const hv = try readF32(viewed, s);
-    defer testing.allocator.free(hv);
-    try testing.expectEqualSlices(f32, ho, hv);
 }
 
 test "moe affine-4 decode: an ungated shared expert folded into both kernels is no worse than the separate chain against the f32 truth (three real geometries)" {
@@ -1056,10 +989,10 @@ fn ungatedFoldCase(comptime H: c_int, comptime I: c_int, comptime SI: c_int, com
     try mlx.check(mlx.mlx_astype(&scores, sc32, .bfloat16, s));
     const sigtab = try xfm.swigluSigTable(s, .bfloat16, std.heap.c_allocator);
 
-    const folded = (try decode(s, x, banks[0].b, banks[1].b, banks[2].b, null, null, .{ .gate = shared[0].b, .up = shared[1].b, .down = shared[2].b }, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
+    const folded = (try decode(s, x, banks[0].b, banks[1].b, banks[2].b, null, .{ .gate = shared[0].b, .up = shared[1].b, .down = shared[2].b }, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
     defer _ = mlx.mlx_array_free(folded);
     // Today's arm: the routed kernels, then the shared expert as MLX's quantized matmuls in bf16.
-    const routed = (try decode(s, x, banks[0].b, banks[1].b, banks[2].b, null, null, null, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
+    const routed = (try decode(s, x, banks[0].b, banks[1].b, banks[2].b, null, null, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
     defer _ = mlx.mlx_array_free(routed);
     var gu: [2]mlx.mlx_array = undefined;
     for (&gu, shared[0..2]) |*o, bk| {
@@ -1197,7 +1130,7 @@ test "moe affine-4 decode, GELU-tanh table (Gemma 4 26B-A4B geometry): matches t
     defer _ = mlx.mlx_array_free(table);
     try mlx.check(mlx.mlx_astype(&table, t32, .bfloat16, s));
 
-    const ours = (try decodeAct(s, x, g.b, u.b, d.b, null, null, null, inds, scores, table, 64, true, null)) orelse return error.KernelDeclined;
+    const ours = (try decodeAct(s, x, g.b, u.b, d.b, null, null, inds, scores, table, 64, true, null)) orelse return error.KernelDeclined;
     defer _ = mlx.mlx_array_free(ours);
 
     const xh = try readF32(x, s);
@@ -1258,9 +1191,9 @@ test "moe affine-4 decode, GELU-tanh table (Gemma 4 26B-A4B geometry): matches t
     var scaled = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(scaled);
     try mlx.check(mlx.mlx_multiply(&scaled, scores, sel, s));
-    const first = (try decodeAct(s, x, g.b, u.b, d.b, null, null, null, inds, scaled, table, 64, true, null)) orelse return error.KernelDeclined;
+    const first = (try decodeAct(s, x, g.b, u.b, d.b, null, null, inds, scaled, table, 64, true, null)) orelse return error.KernelDeclined;
     defer _ = mlx.mlx_array_free(first);
-    const folded = (try decodeAct(s, x, g.b, u.b, d.b, null, null, null, inds, scores, table, 64, true, pes)) orelse return error.KernelDeclined;
+    const folded = (try decodeAct(s, x, g.b, u.b, d.b, null, null, inds, scores, table, 64, true, pes)) orelse return error.KernelDeclined;
     defer _ = mlx.mlx_array_free(folded);
     const hf = try readF32(first, s);
     defer testing.allocator.free(hf);
@@ -1332,7 +1265,7 @@ test "moe affine-4 rows: each token of a 3-token dispatch equals its one-token d
     const xfm = @import("transformer.zig");
     const table = try xfm.swigluSigTable(s, .bfloat16, std.heap.c_allocator);
     for ([_]bool{ false, true }) |use_pes| {
-        const rows_out = (try decodeRowsAct(s, x, g.b, u.b, d.b, null, .{ .down = sdown, .logit = glog }, inds, scores, &ksv, table, 64, false, if (use_pes) pes else null)) orelse return error.KernelDeclined;
+        const rows_out = (try decodeRowsAct(s, x, g.b, u.b, d.b, .{ .down = sdown, .logit = glog }, inds, scores, &ksv, table, 64, false, if (use_pes) pes else null)) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(rows_out);
         var t: c_int = 0;
         while (t < NTOK) : (t += 1) {
@@ -1348,7 +1281,7 @@ test "moe affine-4 rows: each token of a 3-token dispatch equals its one-token d
             var lt = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(lt);
             try mlx.check(mlx.mlx_slice(&lt, glog, &[_]c_int{t}, 1, &[_]c_int{t + 1}, 1, &[_]c_int{1}, 1, s));
-            const one = (try decodeAct(s, xt, g.b, u.b, d.b, null, .{ .down = sdt, .logit = lt }, null, it, st, table, 64, false, if (use_pes) pes else null)) orelse return error.KernelDeclined;
+            const one = (try decodeAct(s, xt, g.b, u.b, d.b, .{ .down = sdt, .logit = lt }, null, it, st, table, 64, false, if (use_pes) pes else null)) orelse return error.KernelDeclined;
             defer _ = mlx.mlx_array_free(one);
             const got = try sliceRow(rows_out, t, H, s);
             defer _ = mlx.mlx_array_free(got);
@@ -1390,7 +1323,7 @@ fn testActTable(s: mlx.mlx_stream, identity: bool) !mlx.mlx_array {
     return table;
 }
 
-test "moe affine-4 rows: the swapped gate-up grid (MLX_SERVE_GATEUP_ROWS_SWAP) equals the served grid bit for bit (Gemma 4 geometry, 2 to 8 tokens, over a million outputs)" {
+test "moe affine-4 rows: the swapped gate-up grid (LESTO_GATEUP_ROWS_SWAP) equals the served grid bit for bit (Gemma 4 geometry, 2 to 8 tokens, over a million outputs)" {
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x175D3);
     const rnd = prng.random();
@@ -1439,7 +1372,6 @@ test "moe affine-4 rows: the swapped gate-up grid (MLX_SERVE_GATEUP_ROWS_SWAP) e
     defer _ = mlx.mlx_array_free(gelu);
     const ident = try testActTable(s, true);
     defer _ = mlx.mlx_array_free(ident);
-    const bound = Views{ .gate = g.b, .up = u.b, .down = d.b };
     // `acts`: the gate-up activations themselves, every slot active; `outs`: decodeRowsAct end to end, own counts per token.
     var acts = bit_identity.Bf16Tally{};
     var outs = bit_identity.Bf16Tally{};
@@ -1473,10 +1405,10 @@ test "moe affine-4 rows: the swapped gate-up grid (MLX_SERVE_GATEUP_ROWS_SWAP) e
         const ks8 = mlx.mlx_array_new_data(&k8, &[_]c_int{nt}, 1, .uint32);
         defer _ = mlx.mlx_array_free(ks8);
         const d0 = gateup_rows_swap_dispatches;
-        const a_ref = try gateupRowsAct(s, x, bound, inds_full, ks8, table, nt, KMAX, I, H, 64, true, .bfloat16, false);
+        const a_ref = try gateupRowsAct(s, x, g.b, u.b, inds_full, ks8, table, nt, KMAX, I, H, 64, true, .bfloat16, false);
         defer _ = mlx.mlx_array_free(a_ref);
         try testing.expectEqual(d0, gateup_rows_swap_dispatches);
-        const a_got = try gateupRowsAct(s, x, bound, inds_full, ks8, table, nt, KMAX, I, H, 64, true, .bfloat16, true);
+        const a_got = try gateupRowsAct(s, x, g.b, u.b, inds_full, ks8, table, nt, KMAX, I, H, 64, true, .bfloat16, true);
         defer _ = mlx.mlx_array_free(a_got);
         try testing.expectEqual(d0 + 1, gateup_rows_swap_dispatches);
         try acts.add(a_got, a_ref, s);
@@ -1486,11 +1418,11 @@ test "moe affine-4 rows: the swapped gate-up grid (MLX_SERVE_GATEUP_ROWS_SWAP) e
         defer _ = mlx.mlx_array_free(inds);
         gateup_rows_swap_override = false;
         const d1 = gateup_rows_swap_dispatches;
-        const ref = (try decodeRowsAct(s, x, g.b, u.b, d.b, null, null, inds, scores, ksv[0..@intCast(nt)], table, 64, true, null)) orelse return error.KernelDeclined;
+        const ref = (try decodeRowsAct(s, x, g.b, u.b, d.b, null, inds, scores, ksv[0..@intCast(nt)], table, 64, true, null)) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(ref);
         try testing.expectEqual(d1, gateup_rows_swap_dispatches);
         gateup_rows_swap_override = true;
-        const got = (try decodeRowsAct(s, x, g.b, u.b, d.b, null, null, inds, scores, ksv[0..@intCast(nt)], table, 64, true, null)) orelse return error.KernelDeclined;
+        const got = (try decodeRowsAct(s, x, g.b, u.b, d.b, null, inds, scores, ksv[0..@intCast(nt)], table, 64, true, null)) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(got);
         try testing.expectEqual(d1 + 1, gateup_rows_swap_dispatches);
         try outs.add(got, ref, s);

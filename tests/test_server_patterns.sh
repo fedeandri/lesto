@@ -1,10 +1,10 @@
 #!/bin/bash
 # The pkill/pgrep pattern the test scripts use to find their own server: it must match the server's command line
-# (lesto or the shipped mlx-serve binary) and must not match a test script that merely lives under a path holding
+# (lesto) and must not match a test script that merely lives under a path holding
 # the repository name. Runs without a server or a model.
 PORT=11299
-PAT_TEXT='^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)'   # the pattern as the scripts spell it, port variable unexpanded
-PAT="^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)"
+PAT_TEXT='^([^ ]*/)?lesto .*--port $PORT( |$)'   # the pattern as the scripts spell it, port variable unexpanded
+PAT="^([^ ]*/)?lesto .*--port $PORT( |$)"
 fail=0
 check() {  # $1 = want (match|nomatch), $2 = command line
     if printf '%s\n' "$2" | grep -E -q -- "$PAT"; then got=match; else got=nomatch; fi
@@ -13,7 +13,7 @@ check() {  # $1 = want (match|nomatch), $2 = command line
 check match   "./zig-out/bin/lesto --serve --port $PORT --model m"
 check match   "./zig-out/bin/lesto --serve --model m --port $PORT"
 check match   "/Users/x/lesto/zig-out/bin/lesto serve --port $PORT"
-check match   "/Applications/MLX-Serve.app/Contents/MacOS/mlx-serve --serve --port $PORT"
+check match   "/Applications/Lesto.app/Contents/MacOS/lesto --serve --port $PORT"
 check nomatch "bash /Users/x/lesto/tests/test_tokenizer_hf_parity.sh --port $PORT"
 check nomatch "python3 /Users/x/lesto/tests/foo.py --port $PORT"
 check nomatch "./zig-out/bin/lesto --serve --port 11300"
@@ -26,10 +26,10 @@ check match   "lesto --serve --port $PORT"
 variants=$(python3 - "$(dirname "$0")" "$PAT_TEXT" <<'PY'
 import glob, os, re, sys
 d, own = sys.argv[1], sys.argv[2]
-rx = re.compile(r"\^\(\[\^ \]\*/\)\?\(lesto\|mlx-serve\) [^\"']*")
+rx = re.compile(r"\^\(\[\^ \]\*/\)\?lesto [^\"']*")
 norm = lambda x: re.sub(r"\$\{?[A-Za-z_]+\}?", "$P", x)
 seen = {}
-pk = re.compile(r"p(?:kill|grep)\s+(?:-\S+\s+)*[\"']([^\"']*(?:lesto|mlx-serve)[^\"']*)[\"']")
+pk = re.compile(r"p(?:kill|grep)\s+(?:-\S+\s+)*[\"']([^\"']*lesto[^\"']*)[\"']")
 for f in sorted(glob.glob(os.path.join(d, "*.sh")) + glob.glob(os.path.join(d, "*.py")) + glob.glob(os.path.join(d, "*.mjs"))):
     if os.path.basename(f) == "test_server_patterns.sh":
         continue

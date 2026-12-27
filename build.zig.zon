@@ -1,7 +1,7 @@
 .{
-    .name = .mlx_serve,
+    .name = .lesto,
     .version = "0.1.0",
-    .fingerprint = 0x4f7c897092edeafd,
+    .fingerprint = 0x56f17c5292edeafd,
     .minimum_zig_version = "0.17.0",
     .paths = .{
         "build.zig",

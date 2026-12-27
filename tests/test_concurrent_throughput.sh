@@ -17,7 +17,7 @@
 # Requires:
 #   - A built lesto binary
 #   - Either CONCURRENT_TEST_MODEL set or default at
-#     ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit
+#     ~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit
 #
 # Usage:
 #   CONCURRENT_TEST_MODEL=/path/to/model ./tests/test_concurrent_throughput.sh [port]
@@ -31,7 +31,7 @@ GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 
-MODEL="${CONCURRENT_TEST_MODEL:-${PLD_TEST_MODEL:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}}"
+MODEL="${CONCURRENT_TEST_MODEL:-${PLD_TEST_MODEL:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-8bit}}"
 MAX_TOKENS=${MAX_TOKENS:-200}
 SPEEDUP_THRESHOLD=${SPEEDUP_THRESHOLD:-1.6}
 N_PARALLEL=${N_PARALLEL:-4}
@@ -39,7 +39,7 @@ N_PARALLEL=${N_PARALLEL:-4}
 if [ ! -d "$MODEL" ]; then
     echo -e "${YELLOW}SKIP${NC} test_concurrent_throughput: model directory not found."
     echo "  Set CONCURRENT_TEST_MODEL or place an MLX checkpoint at"
-    echo "  ~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit."
+    echo "  ~/.lesto/models/mlx-community/gemma-4-e4b-it-8bit."
     exit 0
 fi
 
@@ -48,7 +48,7 @@ if [ ! -f "$MODEL/config.json" ]; then
     exit 1
 fi
 
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -x "$BINARY" ]; then
     echo -e "${RED}FAIL${NC} $BINARY not found or not executable."
     exit 1
@@ -64,7 +64,7 @@ PROMPT='Write a detailed essay about quantum computing'
 JSON_PAYLOAD=$(python3 -c "
 import json
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': '''$PROMPT'''}],
     'max_tokens': $MAX_TOKENS,
     'temperature': 0.0,
@@ -77,7 +77,7 @@ echo "  model: $MODEL"
 echo "  max_tokens: $MAX_TOKENS, parallel: $N_PARALLEL, threshold: ${SPEEDUP_THRESHOLD}× speedup"
 echo
 
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null || true
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null || true
 sleep 1
 
 LOGFILE=$(mktemp)
@@ -138,7 +138,7 @@ for i in $(seq 1 "$N_PARALLEL"); do
         SALTED=$(python3 -c "
 import json
 print(json.dumps({
-    'model': 'mlx-serve',
+    'model': 'lesto',
     'messages': [{'role': 'user', 'content': '[req $i] $PROMPT'}],
     'max_tokens': $MAX_TOKENS,
     'temperature': 0.0,

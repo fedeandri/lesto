@@ -17,7 +17,7 @@
 //!        raw generated text before tool parse (NNNb): <text>
 //!    (two sites in src/server.zig — streaming and non-streaming). The inline
 //!    dump caps at 4KB; for mega-tool-calls also set
-//!    MLX_SERVE_RAW_DUMP_FILE=<abs path> to write the FULL pre-parse buffer
+//!    LESTO_RAW_DUMP_FILE=<abs path> to write the FULL pre-parse buffer
 //!    of the last streamed tools request (how the 2026-07-03 timeout-guillotine
 //!    class was captured).
 //! 2. Grep the server log for that line (or for the misbehaving output).
@@ -822,7 +822,7 @@ const corpus = [_]Expect{
     // the universal declared-type invariant below. Reverting the coercion turns
     // both entries red.
     .{
-        // VERBATIM capture, 2026-07-09 (~/.mlx-serve/logs/mlx-serve-11234.log:109471):
+        // VERBATIM capture, 2026-07-09 (~/.lesto/logs/lesto-11234.log:109471):
         // Via Claude Code.
         // The model writes Python's `False` for a boolean param. isJsonLiteral
         // only knows lowercase `false`, so the arg shipped as the STRING

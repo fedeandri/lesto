@@ -1,4 +1,5 @@
 const std = @import("std");
+const dense_ne = @import("dense_ne.zig");
 const crt = @import("crt.zig");
 const builtin = @import("builtin");
 const mlx = @import("mlx.zig");
@@ -11,6 +12,7 @@ const simd_qmm = @import("simd_qmm.zig");
 const topk_select = @import("topk_select.zig");
 const row_attn = @import("row_attn.zig");
 const verify_attn_rows = @import("verify_attn_rows.zig");
+const decode_attn_onerow = @import("decode_attn_onerow_served.zig");
 const modelopt_pack = @import("modelopt_pack.zig");
 const qmv_nax2 = @import("qmv_nax2.zig");
 const gather_qmm_nax = @import("gather_qmm_nax.zig");
@@ -19,7 +21,7 @@ const add_norm = @import("add_norm.zig");
 const kv_quant = @import("kv_quant.zig");
 const os_mutex = @import("os_mutex.zig");
 const kernel_table = @import("kernel_table.zig");
-const row_probe = @import("row_probe.zig"); // MLX_SERVE_ROW_PROBE=1 diagnostic; `keep` returns at once while it is off
+const row_probe = @import("row_probe.zig"); // LESTO_ROW_PROBE=1 diagnostic; `keep` returns at once while it is off
 
 pub const KVQuantConfig = kv_quant.KVQuantConfig;
 pub const KVQuantScheme = kv_quant.Scheme;
@@ -59,7 +61,7 @@ fn structFields(comptime T: type) []const WeightField {
 // else falls through to stock qmm. Numerics: fp32 accumulate in a different
 // order than stock → bf16 tail-ULP class differences (same accepted class
 // as every fused kernel here); parity pinned by the verifyQmm test.
-// Kill switch: MLX_SERVE_VERIFY_QMM=0.
+// Kill switch: LESTO_VERIFY_QMM=0.
 //
 // NAX lane (M5-class machines): on "applegpu_g17" GPUs under macOS >= 26.2
 // a fixed 16x32x16 tensor-ops tile (MetalPerformancePrimitives matmul2d on
@@ -73,10 +75,10 @@ fn structFields(comptime T: type) []const WeightField {
 // availability probes) → us (plan: todo-m5-nax.md). The kernel object is
 // NEVER built — not just never dispatched — where the probe is false:
 // matmul2d<.., execution_simdgroup> pipeline creation can fail on non-G17
-// hardware. Switches: MLX_SERVE_VERIFY_QMM_NAX=0 kills the lane;
-// MLX_SERVE_FORCE_GPU_FAMILY_
+// hardware. Switches: LESTO_VERIFY_QMM_NAX=0 kills the lane;
+// LESTO_FORCE_GPU_FAMILY_
 // FALLBACK=1 pretends the units are absent (QA rehearsal of the exact
-// M1-M4 path on an M5); MLX_SERVE_VERIFY_QMM_NAX_MIN_M lowers the NAX
+// M1-M4 path on an M5); LESTO_VERIFY_QMM_NAX_MIN_M lowers the NAX
 // takeover width (default 8) for the M5-day A/B of routing M 5..7 to NAX
 // (their dispatcher keeps plain SIMD through M=6; our SIMD lanes differ —
 // measure, don't inherit).
@@ -348,8 +350,8 @@ const VQMM_MSG_SOURCES = blk: {
     };
 };
 const VQMM_MSG_NAMES = [6][*:0]const u8{
-    "mlxserve_vqmm_msg_m2", "mlxserve_vqmm_msg_m3", "mlxserve_vqmm_msg_m4",
-    "mlxserve_vqmm_msg_m5", "mlxserve_vqmm_msg_m6", "mlxserve_vqmm_msg_m7",
+    "lesto_vqmm_msg_m2", "lesto_vqmm_msg_m3", "lesto_vqmm_msg_m4",
+    "lesto_vqmm_msg_m5", "lesto_vqmm_msg_m6", "lesto_vqmm_msg_m7",
 };
 
 var vqmm_msg_kernels: [6]?mlx.mlx_fast_metal_kernel = @splat(null);
@@ -482,7 +484,7 @@ const VQMM_XR_SOURCES = blk: {
     @setEvalBranchQuota(20_000_000);
     break :blk [2][:0]const u8{ verifyQmmCrossrowSource(8), verifyQmmCrossrowSource(9) };
 };
-const VQMM_XR_NAMES = [2][*:0]const u8{ "mlxserve_vqmm_xr_m8", "mlxserve_vqmm_xr_m9" };
+const VQMM_XR_NAMES = [2][*:0]const u8{ "lesto_vqmm_xr_m8", "lesto_vqmm_xr_m9" };
 
 var vqmm_xr_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 
@@ -567,7 +569,7 @@ fn runVerifyQmmCrossrow(
 /// divisibility by bn. Measured per (M, bn) by the width-sweep µbench.
 pub const VQMM_BN_CHOICES = [_]c_int{ 2, 4, 8 };
 
-/// Forced column tile for A/Bs (`MLX_SERVE_VQMM_BN`), 0 = per-M default.
+/// Forced column tile for A/Bs (`LESTO_VQMM_BN`), 0 = per-M default.
 /// Test seam: the parity test drives every tile without touching the env.
 pub var vqmm_bn_test_override: ?c_int = null;
 var vqmm_bn_override_cache: ?c_int = null;
@@ -580,7 +582,7 @@ fn vqmmBnOverride() c_int {
     if (vqmm_bn_test_override) |v| return v;
     if (vqmm_bn_override_cache) |v| return v;
     var v: c_int = 0;
-    if (std.c.getenv("MLX_SERVE_VQMM_BN")) |p| {
+    if (std.c.getenv("LESTO_VQMM_BN")) |p| {
         const parsed = std.fmt.parseInt(c_int, std.mem.span(p), 10) catch 0;
         for (VQMM_BN_CHOICES) |c| {
             if (c == parsed) v = parsed;
@@ -600,7 +602,7 @@ fn vqmmBnOverride() c_int {
 /// 4-bit trunk shapes it is 5-8% SLOWER at every width (M=5: 45.9 ms vs 43.0
 /// whole-forward, same direction at M 2/3/4). The x rows are 66 KB and stay
 /// cache-resident, so the "traffic" was never leaving the cache — the extra
-/// accumulators just cost occupancy. `MLX_SERVE_VQMM_BN` keeps the sweep
+/// accumulators just cost occupancy. `LESTO_VQMM_BN` keeps the sweep
 /// available for other shapes; the ceiling below admits the 8-column tile
 /// only under that override.
 pub const VQMM_MAX_ACC: c_int = 40;
@@ -609,7 +611,7 @@ pub const VQMM_MAX_ACC: c_int = 40;
 /// already emit N/bn threadgroups, so the grid does not need more
 /// parallelism there — 2 keeps the reduction cheap, and the sweep agrees:
 /// on the trunk shapes at M=5 the whole-forward estimate is 42.4 ms at
-/// 2, 42.5 at 1, 44.5 at 4, 49.0 at 8. `MLX_SERVE_VQMM_KPARTS` (1..8) forces
+/// 2, 42.5 at 1, 44.5 at 4, 49.0 at 8. `LESTO_VQMM_KPARTS` (1..8) forces
 /// a value for that sweep.
 var vqmm_kparts_override_cache: ?c_int = null;
 /// Lab row lrx2r: a test's K-part count for the split-K tile (1..8), ahead of the env; 0 leaves the choice as served.
@@ -618,7 +620,7 @@ fn vqmmKParts(N: c_int) c_int {
     if (vqmm_kparts_test_override >= 1 and vqmm_kparts_test_override <= 8) return vqmm_kparts_test_override;
     const forced = vqmm_kparts_override_cache orelse blk: {
         var v: c_int = 0;
-        if (std.c.getenv("MLX_SERVE_VQMM_KPARTS")) |p| {
+        if (std.c.getenv("LESTO_VQMM_KPARTS")) |p| {
             const parsed = std.fmt.parseInt(c_int, std.mem.span(p), 10) catch 0;
             if (parsed >= 1 and parsed <= 8) v = parsed;
         }
@@ -664,7 +666,7 @@ const VQMM_NAMES = blk: {
     for (2..8) |m| {
         for (VQMM_BN_CHOICES, 0..) |bn, bi| {
             out[(m - 2) * VQMM_BN_CHOICES.len + bi] =
-                std.fmt.comptimePrint("mlxserve_vqmm_ks_m{d}_n{d}", .{ m, bn });
+                std.fmt.comptimePrint("lesto_vqmm_ks_m{d}_n{d}", .{ m, bn });
         }
     }
     break :blk out;
@@ -672,7 +674,7 @@ const VQMM_NAMES = blk: {
 
 var vqmm_kernels: [VQMM_N_KERNELS]?mlx.mlx_fast_metal_kernel = @splat(null);
 
-// The one-row tiles (MLX_SERVE_DECODE_LANES): verifyQmmSource at m 1, one per column tile.
+// The one-row tiles (LESTO_DECODE_LANES): verifyQmmSource at m 1, one per column tile.
 const VQMM1_SOURCES = blk: {
     @setEvalBranchQuota(20_000_000);
     var out: [VQMM_BN_CHOICES.len][:0]const u8 = undefined;
@@ -681,7 +683,7 @@ const VQMM1_SOURCES = blk: {
 };
 const VQMM1_NAMES = blk: {
     var out: [VQMM_BN_CHOICES.len][*:0]const u8 = undefined;
-    for (VQMM_BN_CHOICES, 0..) |bn, bi| out[bi] = std.fmt.comptimePrint("mlxserve_vqmm_ks_m1_n{d}", .{bn});
+    for (VQMM_BN_CHOICES, 0..) |bn, bi| out[bi] = std.fmt.comptimePrint("lesto_vqmm_ks_m1_n{d}", .{bn});
     break :blk out;
 };
 var vqmm1_kernels: [VQMM_BN_CHOICES.len]?mlx.mlx_fast_metal_kernel = @splat(null);
@@ -880,7 +882,7 @@ pub fn verifyQmmEnabled() bool {
     if (verify_qmm_override) |v| return v;
     if (verify_qmm_enabled_cache) |v| return v;
     var on = true;
-    if (std.c.getenv("MLX_SERVE_VERIFY_QMM")) |p| {
+    if (std.c.getenv("LESTO_VERIFY_QMM")) |p| {
         const val = std.mem.span(p);
         if (val.len > 0 and val[0] == '0') on = false;
     }
@@ -891,7 +893,7 @@ pub fn verifyQmmEnabled() bool {
 pub const VqmmLane = enum { none, splitk, msg, nax, crossrow };
 
 /// Crossrow M 8-9 lane (plain-SIMD machines, 4-bit g64 only): OPT-IN via
-/// MLX_SERVE_VERIFY_QMM_CROSSROW=1 until its A/B wins. Port of the
+/// LESTO_VERIFY_QMM_CROSSROW=1 until its A/B wins. Port of the
 /// qwen-3.8-mtp-challenge `qmv_fast_crossrow_affine4_g64` (see NOTICE):
 /// one weight read serves TWO input rows, so the M 8/9 widths that
 /// stack-spill the split-K tile (the measured register cliff) ride a
@@ -902,7 +904,7 @@ fn crossrowEnvEnabled() bool {
     if (vqmm_crossrow_override) |v| return v;
     if (vqmm_crossrow_env_cached) |v| return v;
     const v = blk: {
-        const raw = std.c.getenv("MLX_SERVE_VERIFY_QMM_CROSSROW") orelse break :blk false;
+        const raw = std.c.getenv("LESTO_VERIFY_QMM_CROSSROW") orelse break :blk false;
         break :blk std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1");
     };
     vqmm_crossrow_env_cached = v;
@@ -932,7 +934,7 @@ fn mixedNaxShapeEnabled(bits: u32, group_size: u32, n: c_int, m: c_int) bool {
 /// the byte-addressed unpack does strictly more ALU per value than the 4-bit
 /// nibble path, so the shapes where it beats stock differ from the NAX tile's
 /// (`mixedNaxShapeEnabled` exists because that tile LOSES on the 1024-wide K/V
-/// projections). `MLX_SERVE_VERIFY_QMM_MIXED_PLAIN=0|1` forces the A/B arms.
+/// projections). `LESTO_VERIFY_QMM_MIXED_PLAIN=0|1` forces the A/B arms.
 ///
 /// MEASURED on an M4 Max (no NAX lane, so the plain-SIMD tiles are
 /// all this machine has), speculative on, decode tok/s from the server's own timings,
@@ -959,7 +961,7 @@ fn mixedNaxShapeEnabled(bits: u32, group_size: u32, n: c_int, m: c_int) bool {
 /// (`MIXED_PLAIN=1`, which adopts the 1024-wide K/V projections too) measured
 /// only 1.01-1.05x on the same pack. Excluding them is worth ~10 points.
 ///
-/// MEASURED, Flash Next oQ4e on an M5 Ultra (`MLX_SERVE_VQMM_FN_UBENCH`, two
+/// MEASURED, Flash Next oQ4e on an M5 Ultra (`LESTO_VQMM_FN_UBENCH`, two
 /// runs): 5-bit g128 z/out and 5/6-bit g64 o (N 2560/6144) at 0.79-0.86x stock
 /// at M=7, 0.95-0.98x at M 3-5. Shared-expert shapes (N/K 640) lose and stay below the floor.
 pub fn mixedPlainShapeEnabled(bits: u32, group_size: u32, n: c_int) bool {
@@ -977,7 +979,7 @@ var vqmm_mixed_plain_env_cache: ?u8 = null;
 fn mixedPlainEnvMode() u8 {
     if (vqmm_mixed_plain_env_cache) |v| return v;
     var mode: u8 = 2;
-    if (std.c.getenv("MLX_SERVE_VERIFY_QMM_MIXED_PLAIN")) |p| {
+    if (std.c.getenv("LESTO_VERIFY_QMM_MIXED_PLAIN")) |p| {
         const val = std.mem.span(p);
         if (val.len > 0 and val[0] == '0') mode = 0;
         if (val.len > 0 and val[0] == '1') mode = 1;
@@ -1008,7 +1010,7 @@ fn mixedPlainEnabled(bits: u32, group_size: u32, n: c_int) bool {
 /// projections - gated-delta ba proj, MoE routers - gain nothing over stock qmv
 /// while the per-call kernel-node build ~10us is real; ~50 such calls ride
 /// every verify round). Lanes:
-/// - nax: M >= nax_min_m (default 8, MLX_SERVE_VERIFY_QMM_NAX_MIN_M) when
+/// - nax: M >= nax_min_m (default 8, LESTO_VERIFY_QMM_NAX_MIN_M) when
 ///   the M5-class probe is live AND the m16 tile's stricter geometry holds
 ///   (K % 256 == 0, N % 32 == 0) — the lm_head N=151936 qualifies natively,
 ///   so no msg variant is needed past M=7.
@@ -1058,7 +1060,7 @@ pub fn vqmmLaneForTile(m: c_int, K: c_int, N: c_int, tile: VqmmTile, nax_min_m: 
 }
 
 /// The narrow 8-bit router matvec of a verify (N under 512, which `vqmmLaneForTile` leaves on stock MLX, whose
-/// `qmv_wide` serves it): with `MLX_SERVE_VERIFY_ROUTER_SPLITK=1` it runs on the split-K tile at 2 columns a
+/// `qmv_wide` serves it): with `LESTO_VERIFY_ROUTER_SPLITK=1` it runs on the split-K tile at 2 columns a
 /// threadgroup and 4 K parts. On Gemma 4 26B-A4B's router (K 2816, N 128, 8-bit g64) at 3 rows a microbench measured
 /// that launch bit-identical to stock and 6.5 us a call faster on an M4 Pro (16.6 against 10.1 us). Off by default.
 pub const VQMM_ROUTER_BN: c_int = 2;
@@ -1086,14 +1088,14 @@ var vqmm_router_splitk_env_cache: ?bool = null;
 pub var vqmm_router_splitk_test_force: ?bool = null;
 var vqmm_router_splitk_engaged: bool = false;
 
-/// `MLX_SERVE_VERIFY_ROUTER_SPLITK=1` turns the router launch on; unset or any other value leaves the router on stock.
+/// `LESTO_VERIFY_ROUTER_SPLITK=1` turns the router launch on; unset or any other value leaves the router on stock.
 /// Under the row-exact verify (`verifyRowQmmFor`) the router takes one-row qmv per row and never reaches this launch, so
 /// a drafter's verify routes each row as one decode row does whatever this switch says.
 pub fn verifyRouterSplitkEnabled() bool {
     if (vqmm_router_splitk_test_force) |v| return v;
     if (vqmm_router_splitk_env_cache) |v| return v;
     var on = false;
-    if (std.c.getenv("MLX_SERVE_VERIFY_ROUTER_SPLITK")) |v| on = std.mem.eql(u8, std.mem.span(v), "1");
+    if (std.c.getenv("LESTO_VERIFY_ROUTER_SPLITK")) |v| on = std.mem.eql(u8, std.mem.span(v), "1");
     vqmm_router_splitk_env_cache = on;
     return on;
 }
@@ -1136,7 +1138,7 @@ pub fn verifyQmm(
     if (xsh.len <= 8 and vqmmRouterSplitkFits(m, K, N, bits, group_size) and verifyRouterSplitkEnabled()) {
         if (!vqmm_router_splitk_engaged) {
             vqmm_router_splitk_engaged = true;
-            log.info("[verify-router-splitk] router launch engaged: M={d} K={d} N={d} bits={d} gs={d} bn={d} k_parts={d} (MLX_SERVE_VERIFY_ROUTER_SPLITK=1)\n", .{ m, K, N, bits, group_size, VQMM_ROUTER_BN, VQMM_ROUTER_K_PARTS });
+            log.info("[verify-router-splitk] router launch engaged: M={d} K={d} N={d} bits={d} gs={d} bn={d} k_parts={d} (LESTO_VERIFY_ROUTER_SPLITK=1)\n", .{ m, K, N, bits, group_size, VQMM_ROUTER_BN, VQMM_ROUTER_K_PARTS });
         }
         return try runVerifyQmmSplitk(s, x, w, sc, bi, bits, group_size, m, K, N, xd, xsh, VQMM_ROUTER_BN, VQMM_ROUTER_K_PARTS);
     }
@@ -1160,7 +1162,7 @@ pub fn verifyQmm(
             // log rather than from the env it was launched with.
             if (!vqmm_mixed_plain_engaged) {
                 vqmm_mixed_plain_engaged = true;
-                log.info("[vqmm] plain-SIMD verify lane engaged at {d}-bit: lane={s} M={d} K={d} N={d} gs={d} (MLX_SERVE_VERIFY_QMM_MIXED_PLAIN=0 restores stock)\n", .{ bits, @tagName(lane), m, K, N, group_size });
+                log.info("[vqmm] plain-SIMD verify lane engaged at {d}-bit: lane={s} M={d} K={d} N={d} gs={d} (LESTO_VERIFY_QMM_MIXED_PLAIN=0 restores stock)\n", .{ bits, @tagName(lane), m, K, N, group_size });
             }
         },
         .none => return null,
@@ -1171,7 +1173,7 @@ pub fn verifyQmm(
         .crossrow => {
             if (!vqmm_crossrow_engaged) {
                 vqmm_crossrow_engaged = true;
-                log.info("[vqmm] crossrow verify lane engaged: M={d} K={d} N={d} (MLX_SERVE_VERIFY_QMM_CROSSROW=0 restores stock)\n", .{ m, K, N });
+                log.info("[vqmm] crossrow verify lane engaged: M={d} K={d} N={d} (LESTO_VERIFY_QMM_CROSSROW=0 restores stock)\n", .{ m, K, N });
             }
             return try runVerifyQmmCrossrow(s, x, w, sc, bi, m, K, N, xd, xsh);
         },
@@ -1200,7 +1202,7 @@ pub var vqmm_splitk_launches: u64 = 0;
 /// Lab row lrx2r: of those, the launches at one K part, so the K-parts-1 arm can prove it ran.
 pub var vqmm_splitk_kp1_launches: u64 = 0;
 
-/// The split-K tile `mlxserve_vqmm_ks_m<m>_n<bn>` with `k_parts` simdgroups a threadgroup; the caller checked the shape.
+/// The split-K tile `lesto_vqmm_ks_m<m>_n<bn>` with `k_parts` simdgroups a threadgroup; the caller checked the shape.
 fn runVerifyQmmSplitk(
     s: mlx.mlx_stream,
     x: mlx.mlx_array,
@@ -1461,7 +1463,7 @@ pub var vqmm_nax_probe_override: ?bool = null;
 var vqmm_nax_avail_cache: ?bool = null;
 
 /// M5-class NAX units present: "applegpu_g17" GPU + macOS >= 26.2.
-/// MLX_SERVE_FORCE_GPU_FAMILY_FALLBACK=1 pretends the units are absent so
+/// LESTO_FORCE_GPU_FAMILY_FALLBACK=1 pretends the units are absent so
 /// an M5 can rehearse the exact M1-M4 plain-SIMD path (QA switch, mirrored
 /// from MTPLX). Cached for the process lifetime (inference-thread caller
 /// discipline, same as the kernel caches).
@@ -1491,7 +1493,7 @@ pub fn verifyQmmTile() VqmmTile {
 
 fn computeNaxAvailable() bool {
     var force = false;
-    if (std.c.getenv("MLX_SERVE_FORCE_GPU_FAMILY_FALLBACK")) |p| {
+    if (std.c.getenv("LESTO_FORCE_GPU_FAMILY_FALLBACK")) |p| {
         const v = std.mem.span(p);
         force = v.len > 0 and v[0] == '1';
     }
@@ -1516,7 +1518,7 @@ var nax_sdpa_env: ?bool = null;
 /// mlx >= 0.32.2 serves hd-256 attention on NAX with a fused full-attention
 /// kernel (`sdpa_full_self_attention_nax`), auto only at >= 1024 causal rows
 /// and reachable below that through `force_fused`. Default ON where NAX is
-/// available; MLX_SERVE_NAX_SDPA=0 restores msv_attn_p256 + the split/vector
+/// available; LESTO_NAX_SDPA=0 restores msv_attn_p256 + the split/vector
 /// path, =1 forces the stock full kernel on a non-NAX GPU (A/B lever).
 pub fn naxSdpaPreferredFrom(nax_available: bool, raw: ?[]const u8) bool {
     if (raw) |v| return !std.mem.eql(u8, v, "0");
@@ -1527,10 +1529,10 @@ pub fn naxSdpaPreferred() bool {
     if (nax_sdpa_override) |v| return v;
     if (nax_sdpa_env) |v| return v;
     if (nax_sdpa_avail_cache == null) nax_sdpa_avail_cache = computeNaxAvailable();
-    const raw = std.c.getenv("MLX_SERVE_NAX_SDPA");
+    const raw = std.c.getenv("LESTO_NAX_SDPA");
     const on = naxSdpaPreferredFrom(nax_sdpa_avail_cache.?, if (raw) |v| std.mem.sliceTo(v, 0) else null);
     nax_sdpa_env = on;
-    if (on) log.info("[nax-sdpa] engaged: stock fused sdpa (force_fused) serves hd-256 causal prefill and verify blocks > 8 rows; msv_attn_p256 causal arm declined (MLX_SERVE_NAX_SDPA=0 restores)\n", .{});
+    if (on) log.info("[nax-sdpa] engaged: stock fused sdpa (force_fused) serves hd-256 causal prefill and verify blocks > 8 rows; msv_attn_p256 causal arm declined (LESTO_NAX_SDPA=0 restores)\n", .{});
     return on;
 }
 
@@ -1557,12 +1559,12 @@ pub fn sdpaForceFused(q: mlx.mlx_array, k: mlx.mlx_array) bool {
 var nax_sdpa_dispatch_logged = false;
 
 var vqmm_nax_env_cache: ?bool = null;
-/// Lane kill switch: MLX_SERVE_VERIFY_QMM_NAX=0 (the family-wide
-/// MLX_SERVE_VERIFY_QMM=0 also covers it via verifyQmm's entry gate).
+/// Lane kill switch: LESTO_VERIFY_QMM_NAX=0 (the family-wide
+/// LESTO_VERIFY_QMM=0 also covers it via verifyQmm's entry gate).
 pub fn naxLaneEnvEnabled() bool {
     if (vqmm_nax_env_cache) |v| return v;
     var on = true;
-    if (std.c.getenv("MLX_SERVE_VERIFY_QMM_NAX")) |p| {
+    if (std.c.getenv("LESTO_VERIFY_QMM_NAX")) |p| {
         const val = std.mem.span(p);
         if (val.len > 0 and val[0] == '0') on = false;
     }
@@ -1577,7 +1579,7 @@ var vqmm_nax_mixed_env_cache: ?bool = null;
 fn naxMixedBitsEnvEnabled() bool {
     if (vqmm_nax_mixed_env_cache) |v| return v;
     var on = true;
-    if (std.c.getenv("MLX_SERVE_VERIFY_QMM_NAX_MIXED")) |p| {
+    if (std.c.getenv("LESTO_VERIFY_QMM_NAX_MIXED")) |p| {
         const val = std.mem.span(p);
         if (val.len > 0 and val[0] == '0') on = false;
     }
@@ -1592,7 +1594,7 @@ pub fn verifyQmmNaxEnabled() bool {
     return verifyQmmEnabled() and naxLaneEnvEnabled() and verifyQmmNaxAvailable();
 }
 
-/// MLX_SERVE_VERIFY_QMM_NAX_MIN_M parse: explicit M width where the NAX tile
+/// LESTO_VERIFY_QMM_NAX_MIN_M parse: explicit M width where the NAX tile
 /// takes over from the plain-SIMD lanes. Without an override q4/q6 start at
 /// M=8 and q8 at its measured M=7. Clamped to [2,16]; disabling is the lane
 /// kill switch's job.
@@ -1619,7 +1621,7 @@ var vqmm_nax_min_m_env_checked = false;
 fn naxMinMForBits(bits: u32) c_int {
     if (!vqmm_nax_min_m_env_checked) {
         vqmm_nax_min_m_cache = naxMinMOverrideFrom(
-            if (std.c.getenv("MLX_SERVE_VERIFY_QMM_NAX_MIN_M")) |p| std.mem.span(p) else null,
+            if (std.c.getenv("LESTO_VERIFY_QMM_NAX_MIN_M")) |p| std.mem.span(p) else null,
         );
         vqmm_nax_min_m_env_checked = true;
     }
@@ -1831,7 +1833,7 @@ fn getVerifyQmmNaxKernel() !mlx.mlx_fast_metal_kernel {
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "mlxserve_vqmm_nax_m16",
+        "lesto_vqmm_nax_m16",
         in_vec,
         out_vec,
         VQMM_NAX_SOURCE,
@@ -1908,7 +1910,7 @@ fn runVerifyQmmNax(
 ) !?mlx.mlx_array {
     if (!vqmm_nax_engaged) {
         vqmm_nax_engaged = true;
-        log.info("[vqmm] NAX verify lane engaged at {d}-bit ({s} tile, {d} rows): M={d} K={d} N={d} gs={d} (MLX_SERVE_VERIFY_QMM_NAX=0 restores stock)\n", .{ bits, @tagName(verifyQmmTile()), tile, m, K, N, group_size });
+        log.info("[vqmm] NAX verify lane engaged at {d}-bit ({s} tile, {d} rows): M={d} K={d} N={d} gs={d} (LESTO_VERIFY_QMM_NAX=0 restores stock)\n", .{ bits, @tagName(verifyQmmTile()), tile, m, K, N, group_size });
     }
     const x16 = try naxPadRows(s, x, m, tile, K, xd);
     defer _ = mlx.mlx_array_free(x16);
@@ -1977,7 +1979,7 @@ fn runVerifyQmmNax(
 // kL - qL + r, matching MLX "causal" and createSlidingWindowMask semantics).
 // K/V may be non-contiguous cache views (strides used; innermost dim must be
 // contiguous — guaranteed for slices along T). Kill switch:
-// MLX_SERVE_FUSED_256=0 restores the composed path AND the old guard
+// LESTO_FUSED_256=0 restores the composed path AND the old guard
 // budgeting (one shared predicate, so guards and dispatch cannot drift).
 pub const ATTN256_KERNEL_HEADER =
     \\#include <metal_simdgroup_matrix>
@@ -2339,7 +2341,7 @@ fn getAttn256Kernel() !mlx.mlx_fast_metal_kernel {
     return kernel;
 }
 
-/// Kill switch (MLX_SERVE_FUSED_256=0 disables the kernel entirely). Test
+/// Kill switch (LESTO_FUSED_256=0 disables the kernel entirely). Test
 /// seam: `fused256_override` forces BOTH arms on/off without the environment.
 pub var fused256_override: ?bool = null;
 var fused256_env_cached: ?bool = null;
@@ -2348,7 +2350,7 @@ var fused256_causal_env_cached: ?Fused256CausalMode = null;
 pub fn fused256Enabled() bool {
     if (fused256_override) |v| return v;
     if (fused256_env_cached) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_FUSED_256");
+    const raw = std.c.getenv("LESTO_FUSED_256");
     const enabled = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
     fused256_env_cached = enabled;
     return enabled;
@@ -2364,7 +2366,7 @@ pub fn fused256Enabled() bool {
 /// key axis split into budget-sized dispatches (see
 /// FUSED256_DEFAULT_DISPATCH_BUDGET) the causal arm WINS the same
 /// same-session A/B on the 27B: +2.9%/+2.3%/+4.6% at 8K/16K/32K.
-/// MLX_SERVE_FUSED_256_CAUSAL=0 restores composed causal (and the old
+/// LESTO_FUSED_256_CAUSAL=0 restores composed causal (and the old
 /// OOM-guard score billing via prefillHeadDimFused).
 /// The SLIDING-BAND arm (window > 0) has no such competition — composed
 /// computes full-width scores + a GB-scale mask while the kernel
@@ -2383,7 +2385,7 @@ pub const Fused256CausalMode = enum { all, off };
 // (fp32 m/l/O buffers chained between dispatches — bit-identical to the
 // single-dispatch result). The band arm never chunks: its in-kernel block
 // skip already bounds per-dispatch work by the window.
-// MLX_SERVE_FUSED_256_BUDGET overrides (0 = single-dispatch, pre-budget
+// LESTO_FUSED_256_BUDGET overrides (0 = single-dispatch, pre-budget
 // behavior); default mirrors oMLX's 250M fallback (~23 ms/dispatch on the
 // M4 Max at the kernel's measured ~1.1e10 work-units/s).
 pub const FUSED256_DEFAULT_DISPATCH_BUDGET: i64 = 250_000_000;
@@ -2396,7 +2398,7 @@ pub fn fused256DispatchBudget() i64 {
     if (fused256_budget_override) |v| return v;
     if (fused256_budget_env_cached) |v| return v;
     const v: i64 = blk: {
-        const raw = std.c.getenv("MLX_SERVE_FUSED_256_BUDGET") orelse break :blk FUSED256_DEFAULT_DISPATCH_BUDGET;
+        const raw = std.c.getenv("LESTO_FUSED_256_BUDGET") orelse break :blk FUSED256_DEFAULT_DISPATCH_BUDGET;
         break :blk std.fmt.parseInt(i64, std.mem.sliceTo(raw, 0), 10) catch FUSED256_DEFAULT_DISPATCH_BUDGET;
     };
     fused256_budget_env_cached = v;
@@ -2425,7 +2427,7 @@ pub fn fused256CausalMode() Fused256CausalMode {
     if (!fused256Enabled()) return .off;
     if (fused256_causal_env_cached) |v| return v;
     const mode: Fused256CausalMode = blk: {
-        const raw = std.c.getenv("MLX_SERVE_FUSED_256_CAUSAL") orelse break :blk .all;
+        const raw = std.c.getenv("LESTO_FUSED_256_CAUSAL") orelse break :blk .all;
         if (std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")) break :blk .off;
         break :blk .all;
     };
@@ -2438,7 +2440,7 @@ pub fn fused256CausalMode() Fused256CausalMode {
 /// the composed [heads, chunk, total_kv] score tensor — either MLX's own
 /// fused kernel covers it (<= 128) or our hd-256 kernel does for EVERY arm.
 /// Keyed on causal mode: at `.all` (the default since the budgeted-dispatch
-/// flip) no hd-256 score tensor materializes; MLX_SERVE_FUSED_256_CAUSAL=0
+/// flip) no hd-256 score tensor materializes; LESTO_FUSED_256_CAUSAL=0
 /// restores composed causal AND the guards' score billing together. Guards
 /// and dispatch must never drift (the effectivePrefillChunk rule).
 pub fn prefillHeadDimFused(head_dim: u32) bool {
@@ -2816,7 +2818,7 @@ fn fusedSdpa256Impl(
     return out;
 }
 
-/// Kill switch (MLX_SERVE_SDPA_SPLIT=0). Test seam: `sdpa_split_override`
+/// Kill switch (LESTO_SDPA_SPLIT=0). Test seam: `sdpa_split_override`
 /// forces the arm on/off without the environment.
 pub var sdpa_split_override: ?bool = null;
 var sdpa_split_env_cached: ?bool = null;
@@ -2824,7 +2826,7 @@ fn sdpaSplitEnabled() bool {
     if (sdpa_split_override) |v| return v;
     if (sdpa_split_env_cached) |v| return v;
     const v = blk: {
-        const raw = std.c.getenv("MLX_SERVE_SDPA_SPLIT") orelse break :blk true;
+        const raw = std.c.getenv("LESTO_SDPA_SPLIT") orelse break :blk true;
         break :blk !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0");
     };
     sdpa_split_env_cached = v;
@@ -2925,7 +2927,7 @@ pub fn splitCausalSdpa(
     const log_idx: usize = @intCast(qL);
     if (!sdpa_split_logged[log_idx]) {
         sdpa_split_logged[log_idx] = true;
-        log.info("[sdpa-split] engaged: qL={d} kL={d} Hq={d} Hkv={d} rows/group={d} (MLX_SERVE_SDPA_SPLIT=0 restores the single dispatch)\n", .{ qL, kL, qs[1], ks[1], group });
+        log.info("[sdpa-split] engaged: qL={d} kL={d} Hq={d} Hkv={d} rows/group={d} (LESTO_SDPA_SPLIT=0 restores the single dispatch)\n", .{ qL, kL, qs[1], ks[1], group });
     }
     return out;
 }
@@ -2936,7 +2938,7 @@ var sdpa_mask_split_logged = false;
 /// vector kernel serves `qL * gqa <= 32` rows, anything wider (S >= 3 at
 /// gqa 12) and every array-masked qL 9..15 is the unfused fallback. Rows are
 /// independent under a per-row mask, so slice the block into vector-sized row
-/// groups. Kill switch shared with the causal split (MLX_SERVE_SDPA_SPLIT=0).
+/// groups. Kill switch shared with the causal split (LESTO_SDPA_SPLIT=0).
 pub fn splitMaskedSdpa256(
     s: mlx.mlx_stream,
     q: mlx.mlx_array,
@@ -2985,7 +2987,7 @@ pub fn splitMaskedSdpa256(
     try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 2, s));
     if (!sdpa_mask_split_logged) {
         sdpa_mask_split_logged = true;
-        log.info("[sdpa-split] masked arm engaged: qL={d} kL={d} gqa={d} rows/group={d} (MLX_SERVE_SDPA_SPLIT=0 restores the single dispatch)\n", .{ qL, ks[2], gqa, group });
+        log.info("[sdpa-split] masked arm engaged: qL={d} kL={d} gqa={d} rows/group={d} (LESTO_SDPA_SPLIT=0 restores the single dispatch)\n", .{ qL, ks[2], gqa, group });
     }
     return out;
 }
@@ -3001,11 +3003,62 @@ const QuantMode = model_mod.QuantMode;
 const moe_fp4 = @import("moe_fp4.zig");
 const mxfp8_qmv = @import("mxfp8_qmv.zig");
 const moe_affine4 = @import("moe_affine4.zig");
-/// The MoE prefill expert kernels without NAX (MLX_SERVE_MOE_PREFILL_FUSED_OFF=1 restores the stock path).
+/// The MoE prefill expert kernels without NAX (LESTO_MOE_PREFILL_FUSED_OFF=1 restores the stock path).
 const moe_prefill_fused = @import("moe_prefill_fused.zig");
 const Weights = model_mod.Weights;
 
 // ── KV Cache (standard attention) ──
+
+pub const SLIDING_RING_SINK_ROWS: usize = 256;
+
+const kv_storage_fields = .{ "keys", "values", "keys_scales", "keys_biases", "values_scales", "values_biases" };
+
+/// Copy a prefix between an entry and its sink. A gather preserves the bits
+/// (including signed zeros) without pinning the parent allocation like a slice.
+/// The caller owns the destination handles, including on partial failure.
+fn gatherKVPrefix(dst: anytype, src: anytype, len: usize, s: mlx.mlx_stream) !void {
+    var indices = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(indices);
+    try mlx.check(mlx.mlx_arange(&indices, 0, @floatFromInt(len), 1, .int32, s));
+    inline for (kv_storage_fields) |f| {
+        const a = @field(src.*, f);
+        if (a.ctx != null) try mlx.check(mlx.mlx_take_axis(&@field(dst.*, f), a, indices, 2, s));
+    }
+}
+
+/// An immutable copy of the original prefix, separate from the attention view.
+/// Empty until the first drop. The packed codes and their metadata travel together.
+const RingSink = struct {
+    keys: mlx.mlx_array = .{},
+    values: mlx.mlx_array = .{},
+    keys_scales: mlx.mlx_array = .{},
+    keys_biases: mlx.mlx_array = .{},
+    values_scales: mlx.mlx_array = .{},
+    values_biases: mlx.mlx_array = .{},
+
+    fn rows(self: *const RingSink) usize {
+        return if (self.keys.ctx == null) 0 else SLIDING_RING_SINK_ROWS;
+    }
+
+    fn deinit(self: *RingSink) void {
+        inline for (kv_storage_fields) |f| {
+            const a = @field(self.*, f);
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        }
+        self.* = .{};
+    }
+
+    fn clone(self: *const RingSink) !RingSink {
+        if (self.rows() == 0) return .{};
+        var out: RingSink = .{};
+        errdefer out.deinit();
+        inline for (kv_storage_fields) |f| {
+            const a = @field(self.*, f);
+            if (a.ctx != null) try mlx.check(mlx.mlx_array_set(&@field(out, f), a));
+        }
+        return out;
+    }
+};
 
 pub const KVCacheEntry = struct {
     // Storage. In `off` (dense bf16) mode `keys`/`values` are the full
@@ -3036,16 +3089,47 @@ pub const KVCacheEntry = struct {
     initialized: bool,
     /// Absolute position of buffer row 0.
     base: usize = 0,
-    /// Rows a sliding ring keeps behind its write head, and the window every restore must still
-    /// cover. 0 = a full buffer that never drops a row.
+    /// Rows a sliding ring keeps behind its write head, and the window a
+    /// tail restore must cover. 0 = a full buffer that never drops a row.
     keep: usize = 0,
     window: usize = 0,
+    sink: RingSink = .{},
     shared_view: bool = false,
     /// Rows the restored snapshot had written; only read while `shared_view`.
     shared_rows: usize = 0,
     /// `offset` right after this entry's last write by `updateDense` or `KVCache.kvInPlaceCommit`; any
     /// other change of offset or buffers (truncate, rewind, restore, a fresh entry) leaves it unequal.
     kv_in_place_off: usize = std.math.maxInt(usize),
+
+    pub fn sinkBytes(self: *const KVCacheEntry) u64 {
+        if (self.sink.rows() == 0) return 0;
+        var total: u64 = 0;
+        inline for (kv_storage_fields) |f| total += arrayBytes(@field(self.sink, f));
+        return total;
+    }
+
+    fn willCaptureSink(self: *const KVCacheEntry) bool {
+        return self.keep != 0 and self.base == 0 and self.offset >= SLIDING_RING_SINK_ROWS and slidingRingSinkEnabled();
+    }
+
+    /// A first drop can happen in decode, where no chunk eval will collect these
+    /// independent outputs. Submit them there, or join the post-prefill batch.
+    fn captureSink(self: *KVCacheEntry, s: mlx.mlx_stream, batch: ?mlx.mlx_vector_array) !void {
+        if (!self.willCaptureSink() or self.sink.rows() != 0) return;
+        const vec = batch orelse mlx.mlx_vector_array_new();
+        defer if (batch == null) {
+            _ = mlx.mlx_vector_array_free(vec);
+        };
+        var sink: RingSink = .{};
+        errdefer sink.deinit();
+        try gatherKVPrefix(&sink, self, SLIDING_RING_SINK_ROWS, s);
+        inline for (kv_storage_fields) |f| {
+            const a = @field(sink, f);
+            if (a.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(vec, a));
+        }
+        if (batch == null) try mlx.check(mlx.mlx_async_eval(vec));
+        self.sink = sink;
+    }
 };
 
 /// Materialized dense `[B,H,T,D]` K/V pair handed to SDPA. Owns its arrays
@@ -3131,6 +3215,7 @@ pub fn resetKVEntry(e: *KVCacheEntry) void {
 }
 
 fn freeKVEntry(e: *KVCacheEntry) void {
+    e.sink.deinit();
     _ = mlx.mlx_array_free(e.keys);
     _ = mlx.mlx_array_free(e.values);
     _ = mlx.mlx_array_free(e.keys_scales);
@@ -3170,16 +3255,167 @@ pub fn slidingTailSpan(window: u32, q_len: usize, max_width: usize) u32 {
     return window + @as(u32, @intCast(q_len)) - 1;
 }
 
-/// Kill switch for the block-width half of the trim (MLX_SERVE_SLIDING_BLOCK_TRIM=0
+/// Kill switch for the block-width half of the trim (LESTO_SLIDING_BLOCK_TRIM=0
 /// pins every multi-token forward back to the untrimmed view). Decode-width
 /// trimming is unconditional and predates this.
 var sliding_block_trim_cached: ?bool = null;
 pub fn slidingBlockTrimEnabled() bool {
     if (sliding_block_trim_cached) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_SLIDING_BLOCK_TRIM");
+    const raw = std.c.getenv("LESTO_SLIDING_BLOCK_TRIM");
     const on = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
     sliding_block_trim_cached = on;
     return on;
+}
+
+pub var sliding_ring_override: ?bool = null;
+var sliding_ring_cached: ?drafter_env.EnvValue = null;
+
+/// Parses LESTO_SLIDING_RING through slidingRingEnabled without mutating
+/// the process environment or leaking override/cache state across tests.
+pub fn slidingRingValue(raw: ?[*:0]const u8) bool {
+    const saved_override = sliding_ring_override;
+    const saved_cached = sliding_ring_cached;
+    defer {
+        sliding_ring_override = saved_override;
+        sliding_ring_cached = saved_cached;
+    }
+    sliding_ring_override = null;
+    sliding_ring_cached = drafter_env.parseEnv(raw);
+    return slidingRingEnabled();
+}
+
+fn slidingRingEnv() drafter_env.EnvValue {
+    if (sliding_ring_cached) |env| return env;
+    const env = drafter_env.parseEnv(std.c.getenv("LESTO_SLIDING_RING"));
+    sliding_ring_cached = env;
+    return env;
+}
+
+/// The environment switch alone, before the disk budget and model checks.
+pub fn slidingRingEnabled() bool {
+    return sliding_ring_override orelse drafter_env.switchOn(slidingRingEnv(), true);
+}
+
+/// A disk budget changes only the default. An explicit switch still wins.
+pub fn slidingRingDecision(env: drafter_env.EnvValue, disk_requested: bool) bool {
+    return drafter_env.switchOn(env, !disk_requested);
+}
+
+pub fn slidingRingRequest(prefix_cache_disk_bytes: u64) bool {
+    return sliding_ring_override orelse slidingRingDecision(slidingRingEnv(), prefix_cache_disk_bytes > 0);
+}
+
+pub const SlidingRingNotice = enum { default_off, engaged, declined };
+
+/// Before model load (engaged == null), only the disk default is known.
+pub fn slidingRingNotice(env: drafter_env.EnvValue, disk_requested: bool, engaged: ?bool) ?SlidingRingNotice {
+    if (!disk_requested) return null;
+    return switch (env) {
+        .unset => .default_off,
+        .on => if (engaged orelse return null) .engaged else .declined,
+        .off, .other => null,
+    };
+}
+
+pub fn logSlidingRingNotice(prefix_cache_disk_bytes: u64, engaged: ?bool) void {
+    if (sliding_ring_override != null) return;
+    const notice = slidingRingNotice(slidingRingEnv(), prefix_cache_disk_bytes > 0, engaged) orelse return;
+    // Models can load on demand or reload, with different probe outcomes.
+    const Once = struct {
+        var logged: std.EnumArray(SlidingRingNotice, std.atomic.Value(bool)) = .initFill(.init(false));
+    };
+    if (Once.logged.getPtr(notice).swap(true, .monotonic)) return;
+    const line: []const u8 = switch (notice) {
+        .default_off => "sliding ring off: --prefix-cache-disk is set; LESTO_SLIDING_RING=1 turns the ring on and the disk tier off",
+        .engaged => "sliding ring on (LESTO_SLIDING_RING=1): --prefix-cache-disk is set but the disk tier is off",
+        .declined => "sliding ring requested (LESTO_SLIDING_RING=1) but not engaged: --prefix-cache-disk is set and the disk tier is on",
+    };
+    log.info("[sliding-ring] {s}\n", .{line});
+}
+
+pub var sliding_ring_sink_override: ?bool = null;
+var sliding_ring_sink_cached: ?drafter_env.EnvValue = null;
+
+/// Parses LESTO_SLIDING_RING_SINK through slidingRingSinkEnabled without
+/// mutating the process environment or leaking override/cache state across tests.
+pub fn slidingRingSinkValue(raw: ?[*:0]const u8) bool {
+    const saved_override = sliding_ring_sink_override;
+    const saved_cached = sliding_ring_sink_cached;
+    defer {
+        sliding_ring_sink_override = saved_override;
+        sliding_ring_sink_cached = saved_cached;
+    }
+    sliding_ring_sink_override = null;
+    sliding_ring_sink_cached = drafter_env.parseEnv(raw);
+    return slidingRingSinkEnabled();
+}
+
+/// Like slidingRingEnabled, this is the request switch. Only an armed ring
+/// layer can actually drop rows and capture a sink.
+/// On by default (unset or "1"); "0" and any other value turn it off.
+pub fn slidingRingSinkEnabled() bool {
+    if (sliding_ring_sink_override) |v| return v;
+    const env = sliding_ring_sink_cached orelse blk: {
+        const e = drafter_env.parseEnv(std.c.getenv("LESTO_SLIDING_RING_SINK"));
+        sliding_ring_sink_cached = e;
+        break :blk e;
+    };
+    return drafter_env.switchOn(env, true);
+}
+
+pub fn slidingRingBlocker(cfg: *const ModelConfig, requested: bool, fused: bool, trim: bool, compiled: bool) ?[]const u8 {
+    if (!requested) return "LESTO_SLIDING_RING is off";
+    if (!cfg.isGemma4Layers()) return "not Gemma 4";
+    if (cfg.head_dim != 256) return "sliding head dim is not 256";
+    if (!cfg.has_sliding_window or cfg.sliding_window == 0 or cfg.firstSlidingLayer() == null) return "no sliding layers";
+    if (!fused) return "LESTO_FUSED_256 is off";
+    if (!trim) return "LESTO_SLIDING_BLOCK_TRIM is off";
+    if (!compiled) return "hd-256 band kernel failed to compile";
+    return null;
+}
+
+/// Metal compiles at eval, not when getAttn256Kernel creates the handle.
+fn probeSlidingBand(cfg: *const ModelConfig, s: mlx.mlx_stream) !void {
+    const had_error = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had_error);
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    const shape = [_]c_int{ 1, 1, FUSED256_MIN_Q_LEN, 256 };
+    try mlx.check(mlx.mlx_zeros(&x, &shape, 4, cfg.actDtype(), s));
+    const out = (try fusedSdpa256Prefill(s, x, x, x, 1.0, @intCast(cfg.sliding_window))) orelse return error.FusedDeclined;
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    if (!had_error and mlx.errorPending()) return error.MetalKernelCompileFailed;
+}
+
+fn resolveSlidingRing(cfg: *const ModelConfig, s: mlx.mlx_stream, prefix_cache_disk_bytes: u64) bool {
+    if (!slidingRingRequest(prefix_cache_disk_bytes)) return false;
+    const Once = struct {
+        var declined = false;
+    };
+    const fused = fused256Enabled();
+    const trim = slidingBlockTrimEnabled();
+    var reason = slidingRingBlocker(cfg, true, fused, trim, true);
+    if (reason == null) {
+        probeSlidingBand(cfg, s) catch {
+            reason = slidingRingBlocker(cfg, true, fused, trim, false);
+        };
+    }
+    if (reason) |why| {
+        if (!Once.declined) log.info("[sliding-ring] LESTO_SLIDING_RING=1 disabled: {s}\n", .{why});
+        Once.declined = true;
+        return false;
+    }
+    return true;
+}
+
+/// At verify widths both layouts deliberately use exactly the same trimmed
+/// inputs. At band widths the composed reduction is not invariant to dropping
+/// even whole tiles, so a declined kernel must fail the request.
+fn slidingBandPrefill(cfg: *const ModelConfig, s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, scale: f32) !?mlx.mlx_array {
+    const result = try fusedSdpa256Prefill(s, q, k, v, scale, @intCast(cfg.sliding_window));
+    if (result == null and cfg.sliding_ring and mlx.getShape(q)[2] >= FUSED256_MIN_Q_LEN) return error.SlidingRingBandDeclined;
+    return result;
 }
 
 /// What a sliding layer's K/V view looks like for THIS forward: the `max_kv`
@@ -3197,10 +3433,8 @@ pub const SlidingView = struct {
     /// (`offset_val = kv_len - q_len`), so a trimmed view with the trimmed
     /// length is correct and a trimmed view with the full length is not.
     kv_len: c_int,
-    /// The fused hd-256 kernel masks the band in-kernel off ABSOLUTE positions
-    /// (`q_off = kL - qL`, `(row_pos - col) >= SW`), so a trimmed view would
-    /// shift its band. When true the trim is declined AND the explicit mask
-    /// build is skipped — the same predicate decides both.
+    /// The fused kernel masks by distance, but its reduction tiles start at
+    /// view row zero. Give it the whole resident view, never an arbitrary tail.
     band_in_kernel: bool,
 };
 
@@ -3217,7 +3451,7 @@ pub fn slidingViewFor(cfg: *const ModelConfig, total_kv: c_int, seq_len: c_int) 
     // and then fell through to the explicit-mask path anyway — gemma got
     // nothing from the trim at all.
     const band = fused256Enabled() and cfg.head_dim == 256 and seq_len >= FUSED256_MIN_Q_LEN;
-    // A sliding ring holds only the tail, so it always trims.
+    // At band widths only storage compaction may shorten the view.
     const width: usize = if (band or !slidingBlockTrimEnabled()) 1 else SLIDING_TRIM_UNBOUNDED;
     const span: u32 = if (cfg.has_sliding_window)
         slidingTailSpan(cfg.sliding_window, @intCast(seq_len), width)
@@ -3229,7 +3463,7 @@ pub fn slidingViewFor(cfg: *const ModelConfig, total_kv: c_int, seq_len: c_int) 
     // trim did something — decode has always trimmed to the window.
     if (!sliding_block_trim_logged and span > cfg.sliding_window and kv_len < total_kv) {
         sliding_block_trim_logged = true;
-        log.info("[sliding] block trim engaged: window={d} q_len={d} span={d} kv={d} of {d} (MLX_SERVE_SLIDING_BLOCK_TRIM=0 restores the untrimmed view)\n", .{ cfg.sliding_window, seq_len, span, kv_len, total_kv });
+        log.info("[sliding] block trim engaged: window={d} q_len={d} span={d} kv={d} of {d} (LESTO_SLIDING_BLOCK_TRIM=0 restores the untrimmed view)\n", .{ cfg.sliding_window, seq_len, span, kv_len, total_kv });
     }
     return .{ .span = span, .kv_len = kv_len, .band_in_kernel = band };
 }
@@ -3250,12 +3484,56 @@ pub const SpecTree = struct {
 pub const KVCache = struct {
     entries: []KVCacheEntry,
     step: usize, // absolute sequence position (not affected by sliding window trimming)
+    // Set on engine admission or restore, including a GPU-only tail.
+    // A breaker trip changes the destination cache, not these rows.
+    dense_prefix: bool = false,
     allocator: std.mem.Allocator,
     config: KVQuantConfig,
     /// Capacity, in tokens, this cache was asked to hold up front (the admission bill's
     /// `reservedCacheTokens`). A grow is not in place, so a long prefill's peak carried a
     /// second copy of ~6 GB of KV at 458k; reserving on the first grow removes the transient.
     reserve_tokens: usize = 0,
+    /// Nominal width chosen from the absolute prompt length, not the resident tail.
+    ring_chunk: usize = ModelConfig.ring_slack,
+
+    /// Only the request knows the serving width after the pin and decode caps.
+    pub fn setRingChunk(self: *KVCache, cfg: *const ModelConfig, chunk: usize) void {
+        if (!cfg.sliding_ring) return;
+        self.ring_chunk = chunk;
+        const Once = struct {
+            var engaged = false;
+        };
+        if (!Once.engaged) {
+            const keep = cfg.slidingRingKeep();
+            log.info("[sliding-ring] LESTO_SLIDING_RING=1 engaged: keep={d} capacity={d} at chunk={d} (keep + chunk)\n", .{ keep, keep + chunk, chunk });
+            Once.engaged = true;
+        }
+    }
+
+    /// Arm before planning any writes, including the verify kernel's in-place target.
+    /// A slot, the transformer's own cache and a freshly reinitialized cache all
+    /// pass here. Snapshots carry this policy together with their base.
+    pub fn configureSlidingRing(self: *KVCache, cfg: *const ModelConfig) void {
+        if (!cfg.sliding_ring) return;
+        const first = cfg.firstSlidingLayer() orelse return;
+        if (self.entries[first].keep != 0) return;
+        for (self.entries, 0..) |*entry, i| {
+            if (cfg.isGlobalLayer(@intCast(i))) continue;
+            entry.keep = cfg.slidingRingKeep();
+            entry.window = cfg.sliding_window;
+        }
+    }
+
+    /// The mask is shared by the local layers. Predict the same compaction
+    /// update will perform, including on the first write after a restore.
+    fn slidingForwardLen(self: *KVCache, cfg: *const ModelConfig, absolute: c_int, q_len: c_int) c_int {
+        if (!cfg.sliding_ring) return absolute;
+        self.configureSlidingRing(cfg);
+        const entry = &self.entries[cfg.firstSlidingLayer().?];
+        const rows: usize = @intCast(q_len);
+        const kept = if (self.planGrow(entry, rows)) |g| g.kept else entry.offset - entry.base;
+        return @intCast(kept + rows);
+    }
 
     pub fn init(allocator: std.mem.Allocator, num_layers: u32) !KVCache {
         return initWithConfig(allocator, num_layers, KVQuantConfig.dense);
@@ -3297,6 +3575,7 @@ pub const KVCache = struct {
         var total: u64 = 0;
         for (self.entries) |e| {
             if (!e.initialized or e.shared_view) continue;
+            total += e.sinkBytes();
             inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
                 total += arrayBytes(arr);
             }
@@ -3325,6 +3604,7 @@ pub const KVCache = struct {
             out[i].keep = src.keep;
             out[i].window = src.window;
             if (src.initialized) {
+                out[i].sink = try src.sink.clone();
                 try mlx.check(mlx.mlx_array_set(&out[i].keys, src.keys));
                 try mlx.check(mlx.mlx_array_set(&out[i].values, src.values));
                 if (self.config.scheme != .off) {
@@ -3352,6 +3632,7 @@ pub const KVCache = struct {
             dst.keep = src.keep;
             dst.window = src.window;
             if (src.initialized) {
+                dst.sink = try src.sink.clone();
                 try mlx.check(mlx.mlx_array_set(&dst.keys, src.keys));
                 try mlx.check(mlx.mlx_array_set(&dst.values, src.values));
                 if (self.config.scheme != .off) {
@@ -3380,6 +3661,7 @@ pub const KVCache = struct {
         }
         for (self.entries, 0..) |src, i| {
             out[i] = src;
+            out[i].sink = try src.sink.clone();
             inline for (.{ "keys", "values", "keys_scales", "keys_biases", "values_scales", "values_biases", "key_view", "value_view", "key_scales_view", "key_biases_view", "value_scales_view", "value_biases_view" }) |f| {
                 @field(out[i], f) = mlx.mlx_array_new();
             }
@@ -3389,16 +3671,19 @@ pub const KVCache = struct {
                 if (@field(src, f).ctx != null and arrayId(@field(src, f)) != 0) try mlx.check(mlx.mlx_array_set(&@field(out[i], f), @field(src, f)));
             }
         }
-        return .{ .entries = out, .step = self.step, .allocator = self.allocator, .config = self.config, .reserve_tokens = self.reserve_tokens };
+        return .{ .entries = out, .step = self.step, .allocator = self.allocator, .config = self.config, .reserve_tokens = self.reserve_tokens, .ring_chunk = self.ring_chunk };
     }
 
     /// Whether this cache is in exactly the state `ref` (a `shadowClone` of it) recorded: the same step and,
     /// per entry, the same arrays (by array id: `ref`'s references keep those ids from being reused) and positions.
     pub fn sameStateAs(self: *const KVCache, ref: *const KVCache) bool {
-        if (self.step != ref.step or self.entries.len != ref.entries.len or self.reserve_tokens != ref.reserve_tokens) return false;
+        if (self.step != ref.step or self.entries.len != ref.entries.len or self.reserve_tokens != ref.reserve_tokens or self.ring_chunk != ref.ring_chunk) return false;
         for (self.entries, ref.entries) |a, b| {
             if (a.offset != b.offset or a.initialized != b.initialized or a.base != b.base or a.keep != b.keep or a.window != b.window or
                 a.shared_view != b.shared_view or a.shared_rows != b.shared_rows or a.kv_in_place_off != b.kv_in_place_off) return false;
+            inline for (kv_storage_fields) |f| {
+                if (arrayId(@field(a.sink, f)) != arrayId(@field(b.sink, f))) return false;
+            }
             inline for (.{ "keys", "values", "keys_scales", "keys_biases", "values_scales", "values_biases", "key_view", "value_view", "key_scales_view", "key_biases_view", "value_scales_view", "value_biases_view" }) |f| {
                 if (arrayId(@field(a, f)) != arrayId(@field(b, f))) return false;
             }
@@ -3417,6 +3702,7 @@ pub const KVCache = struct {
         }
         self.step = shadow.step;
         self.reserve_tokens = shadow.reserve_tokens;
+        self.ring_chunk = shadow.ring_chunk;
         const taken = shadow.entries;
         shadow.entries = taken[0..0]; // a later deinit frees nothing (a zero-length free returns at once)
         shadow.allocator.free(taken);
@@ -3483,7 +3769,7 @@ pub const KVCache = struct {
     /// How many times a KV capacity buffer actually grew (the moments a second copy of the whole cache exists).
     pub var kv_cap_buf_grows: usize = 0;
 
-    /// Ask this cache to hold `tokens` up front. Idempotent and monotone. `MLX_SERVE_KV_RESERVE=0` restores proportional growth.
+    /// Ask this cache to hold `tokens` up front. Idempotent and monotone. `LESTO_KV_RESERVE=0` restores proportional growth.
     pub fn reserve(self: *KVCache, tokens: usize) void {
         if (!kvReserveEnabled()) return;
         if (tokens > self.reserve_tokens) self.reserve_tokens = tokens;
@@ -3493,7 +3779,7 @@ pub const KVCache = struct {
     fn kvReserveEnabled() bool {
         if (kv_reserve_cache) |v| return v;
         var on = true;
-        if (std.c.getenv("MLX_SERVE_KV_RESERVE")) |p| {
+        if (std.c.getenv("LESTO_KV_RESERVE")) |p| {
             on = !std.mem.eql(u8, std.mem.span(p), "0");
         }
         kv_reserve_cache = on;
@@ -3509,13 +3795,13 @@ pub const KVCache = struct {
         return n_chunks * chunk_step;
     }
 
-    /// Kill-switch for the growth policy: `MLX_SERVE_KV_GROW=linear` restores
+    /// Kill-switch for the growth policy: `LESTO_KV_GROW=linear` restores
     /// the pre-#110 fixed +256 growth for same-boot A/Bs.
     var kv_grow_linear_cache: ?bool = null;
     fn kvGrowLinear() bool {
         if (kv_grow_linear_cache) |v| return v;
         var linear = false;
-        if (std.c.getenv("MLX_SERVE_KV_GROW")) |p| {
+        if (std.c.getenv("LESTO_KV_GROW")) |p| {
             linear = std.mem.eql(u8, std.mem.span(p), "linear");
         }
         kv_grow_linear_cache = linear;
@@ -3730,6 +4016,7 @@ pub const KVCache = struct {
 
         // 4. Grow buffers if needed (6 of them, in lockstep on the seq axis).
         if (grow) |g| {
+            if (g.drop != 0) try entry.captureSink(s, null);
             kv_cap_buf_grows += 1;
             try growQuantBuf(s, &entry.keys, g, B, heads, q_last, .uint32);
             try growQuantBuf(s, &entry.values, g, B, heads, vq_last, .uint32);
@@ -3780,18 +4067,71 @@ pub const KVCache = struct {
 
     /// A grow: the capacity to allocate, and which of the current rows move into it.
     const Grow = struct { cap: c_int, drop: usize, kept: usize };
+    const ring_tile = 32;
 
     /// The grow a write of `new_len` rows needs, or null. A sliding ring carries only its newest
     /// `keep` rows across and ignores the request's reservation, which sizes a full buffer.
     fn planGrow(self: *const KVCache, entry: *const KVCacheEntry, new_len: usize) ?Grow {
         const rows = entry.offset - entry.base;
         const oversized = self.restoredOversized(entry, new_len);
-        if (entry.initialized and !oversized and rows + new_len <= bufferCapacity(entry.keys)) return null;
-        const drop: usize = if (entry.initialized and entry.keep > 0 and rows > entry.keep) rows - entry.keep else 0;
+        const current = if (entry.initialized) bufferCapacity(entry.keys) else 0;
+        // The band reduces in 32-key tiles from view row zero. Round the
+        // DROP up, never the retained tail: even a ragged restore then fits
+        // keep + chunk. A merged final chunk can borrow from the rewind
+        // margin, but never from the window. Tiny generic rings without
+        // that margin retain their original exact-keep semantics.
+        const aligned = entry.keep -| entry.window >= ring_tile - 1;
+        const limit = if (aligned)
+            @max(entry.keep +| self.ring_chunk, entry.window + ring_tile - 1 + new_len)
+        else
+            std.math.maxInt(usize);
+        if (entry.initialized and !oversized and current <= limit and rows + new_len <= current) return null;
+        const excess = if (entry.keep == 0) 0 else rows -| @min(entry.keep, limit - new_len);
+        const drop = if (aligned) std.mem.alignForward(usize, excess, ring_tile) else excess;
         const kept: usize = if (entry.initialized) rows - drop else 0;
-        const cur_cap = if (oversized) rows else if (entry.initialized) bufferCapacity(entry.keys) else 0;
-        const cap = if (entry.keep > 0) nextCapacity(cur_cap, kept + new_len) else self.nextCapacityReserved(cur_cap, kept + new_len);
+        const cur_cap = if (oversized) rows else current;
+        const cap = if (entry.keep > 0) @min(nextCapacity(cur_cap, kept + new_len), limit) else self.nextCapacityReserved(cur_cap, kept + new_len);
         return .{ .cap = @intCast(cap), .drop = drop, .kept = kept };
+    }
+
+    /// Shed wide-prefill rows once, without changing the chunk policy or absolute
+    /// positions. Evaluate the fresh buffers together before handing off to decode.
+    pub fn compactAfterPrefill(self: *KVCache, s: mlx.mlx_stream) !void {
+        if (self.ring_chunk <= ModelConfig.ring_slack) return;
+        var batch: ?mlx.mlx_vector_array = null;
+        defer if (batch) |vec| {
+            _ = mlx.mlx_vector_array_free(vec);
+        };
+        for (self.entries) |*entry| {
+            if (!entry.initialized or entry.keep == 0) continue;
+            const rows = entry.offset - entry.base;
+            const cap = entry.keep + ModelConfig.ring_slack;
+            if (rows <= cap) continue;
+
+            const drop = std.mem.alignForward(usize, rows - entry.keep, ring_tile);
+            const g = Grow{ .cap = @intCast(cap), .drop = drop, .kept = rows - drop };
+            if (batch == null) batch = mlx.mlx_vector_array_new();
+            try entry.captureSink(s, batch);
+            self.clearViews(entry);
+            kv_cap_buf_grows += 1;
+            inline for (kv_storage_fields) |f| {
+                const buf = &@field(entry.*, f);
+                if (buf.ctx != null) {
+                    const sh = mlx.getShape(buf.*);
+                    try growQuantBuf(s, buf, g, sh[0], sh[1], sh[3], mlx.mlx_array_dtype(buf.*));
+                    try mlx.check(mlx.mlx_vector_array_append_value(batch.?, buf.*));
+                }
+            }
+            entry.base += drop;
+            entry.shared_view = false;
+            entry.shared_rows = 0;
+            entry.kv_in_place_off = std.math.maxInt(usize);
+            try self.rebuildViews(entry, s);
+        }
+        if (batch) |vec| {
+            try mlx.check(mlx.mlx_eval(vec));
+            try mlx.checkError();
+        }
     }
 
     /// A restore that kept only a short prefix of a longer entry regrows from that prefix instead
@@ -3854,6 +4194,7 @@ pub const KVCache = struct {
 
         // 3. Grow buffer if needed
         if (grow) |g| {
+            if (g.drop != 0) try entry.captureSink(s, null);
             const dtype = mlx.mlx_array_dtype(new_k);
             kv_cap_buf_grows += 1;
             try growQuantBuf(s, &entry.keys, g, new_shape[0], new_shape[1], new_shape[3], dtype);
@@ -4107,6 +4448,11 @@ pub const KVCache = struct {
         return entry.offset;
     }
 
+    pub fn residentLen(self: *const KVCache, layer: u32) usize {
+        const entry = &self.entries[layer];
+        return if (entry.initialized) entry.offset - entry.base else 0;
+    }
+
     pub fn appendEvalArrays(self: *const KVCache, vec: mlx.mlx_vector_array) void {
         const affine = self.config.scheme != .off;
         for (self.entries) |*entry| {
@@ -4118,6 +4464,12 @@ pub const KVCache = struct {
                 _ = mlx.mlx_vector_array_append_value(vec, entry.keys_biases);
                 _ = mlx.mlx_vector_array_append_value(vec, entry.values_scales);
                 _ = mlx.mlx_vector_array_append_value(vec, entry.values_biases);
+            }
+            if (entry.sink.rows() != 0) {
+                inline for (kv_storage_fields) |f| {
+                    const a = @field(entry.sink, f);
+                    if (a.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, a);
+                }
             }
         }
     }
@@ -4182,7 +4534,7 @@ pub const KVCache = struct {
         }
     }
 
-    /// For the drafter's snapshot skip (`MLX_SERVE_DRAFTER_NO_SNAPSHOT`): whether `truncate(len)` would succeed after a write of `new_rows` rows on
+    /// For the drafter's snapshot skip (`LESTO_DRAFTER_NO_SNAPSHOT`): whether `truncate(len)` would succeed after a write of `new_rows` rows on
     /// every entry, read before that write. Mirrors the write's own grow plan (`planGrow`, whose drop moves a sliding ring's
     /// base) and `truncate`'s refusal, so a round that skips its snapshot is one the rollback can always serve.
     pub fn truncateServesAfterWrite(self: *const KVCache, len: usize, new_rows: usize) bool {
@@ -4191,38 +4543,45 @@ pub const KVCache = struct {
             var base_after = entry.base;
             if (self.planGrow(entry, new_rows)) |g| base_after = entry.base + g.drop;
             const offset_after = entry.offset + new_rows;
-            if (base_after > 0 and len > 0 and len < offset_after and len < base_after + entry.window) return false;
+            if (base_after > 0 and len > 0 and len < offset_after and len < base_after + entry.window) {
+                const sink_rows = if (entry.willCaptureSink()) SLIDING_RING_SINK_ROWS else entry.sink.rows();
+                if (len > sink_rows) return false;
+            }
         }
         return true;
     }
 
+    fn clearViews(self: *const KVCache, entry: *KVCacheEntry) void {
+        _ = mlx.mlx_array_free(entry.key_view);
+        _ = mlx.mlx_array_free(entry.value_view);
+        entry.key_view = mlx.mlx_array_new();
+        entry.value_view = mlx.mlx_array_new();
+        if (self.config.scheme != .off) {
+            _ = mlx.mlx_array_free(entry.key_scales_view);
+            _ = mlx.mlx_array_free(entry.key_biases_view);
+            _ = mlx.mlx_array_free(entry.value_scales_view);
+            _ = mlx.mlx_array_free(entry.value_biases_view);
+            entry.key_scales_view = mlx.mlx_array_new();
+            entry.key_biases_view = mlx.mlx_array_new();
+            entry.value_scales_view = mlx.mlx_array_new();
+            entry.value_biases_view = mlx.mlx_array_new();
+        }
+    }
+
     pub fn truncate(self: *KVCache, len: usize, s: mlx.mlx_stream) !void {
-        // A sliding ring cannot rewind past the rows it dropped: refuse before touching any entry.
+        // Refuse the gap between the sink and the resident window before touching any entry.
         for (self.entries) |*entry| {
-            if (entry.initialized and entry.base > 0 and len > 0 and len < entry.offset and len < entry.base + entry.window) return error.SlidingRowsDropped;
+            if (entry.initialized and entry.base > 0 and len > entry.sink.rows() and len < entry.offset and len < entry.base + entry.window) return error.SlidingRowsDropped;
         }
         self.step = len;
         for (self.entries) |*entry| {
             if (!entry.initialized) continue;
             if (len >= entry.offset) continue;
 
-            // Free stale views (all 6: dense + 4 quant scale/bias views)
-            _ = mlx.mlx_array_free(entry.key_view);
-            _ = mlx.mlx_array_free(entry.value_view);
-            entry.key_view = mlx.mlx_array_new();
-            entry.value_view = mlx.mlx_array_new();
-            if (self.config.scheme != .off) {
-                _ = mlx.mlx_array_free(entry.key_scales_view);
-                _ = mlx.mlx_array_free(entry.key_biases_view);
-                _ = mlx.mlx_array_free(entry.value_scales_view);
-                _ = mlx.mlx_array_free(entry.value_biases_view);
-                entry.key_scales_view = mlx.mlx_array_new();
-                entry.key_biases_view = mlx.mlx_array_new();
-                entry.value_scales_view = mlx.mlx_array_new();
-                entry.value_biases_view = mlx.mlx_array_new();
-            }
+            self.clearViews(entry);
 
             if (len == 0) {
+                entry.sink.deinit();
                 _ = mlx.mlx_array_free(entry.keys);
                 _ = mlx.mlx_array_free(entry.values);
                 entry.keys = mlx.mlx_array_new();
@@ -4241,6 +4600,25 @@ pub const KVCache = struct {
                 entry.offset = 0;
                 entry.base = 0;
                 continue;
+            }
+
+            if (entry.base > 0 and len < entry.base + entry.window) {
+                // Expose exactly the matched rows as storage. The next append
+                // must grow, and a later first drop must capture the new branch.
+                inline for (kv_storage_fields) |f| {
+                    const src = @field(entry.sink, f);
+                    if (src.ctx != null) {
+                        const dst = &@field(entry.*, f);
+                        _ = mlx.mlx_array_free(dst.*);
+                        dst.* = mlx.mlx_array_new();
+                        try buildSliceView(s, dst, src, @intCast(len), 0);
+                    }
+                }
+                entry.sink.deinit();
+                entry.base = 0;
+                entry.shared_view = true;
+                entry.shared_rows = len;
+                entry.kv_in_place_off = std.math.maxInt(usize);
             }
 
             // Just update offset — the buffer still holds data but views will
@@ -4297,14 +4675,24 @@ pub const KVCacheSnapshot = struct {
         self.allocator.free(self.entries);
     }
 
-    /// Shortest length this snapshot restores to: a sliding ring must still hold the window
-    /// behind it. 0 when no ring has dropped a row.
+    /// Shortest length served by the resident tails. 0 when no ring has dropped a row.
     pub fn ringFloor(self: *const KVCacheSnapshot) usize {
         var floor: usize = 0;
         for (self.entries) |e| {
             if (e.initialized and e.base > 0) floor = @max(floor, e.base + e.window);
         }
         return floor;
+    }
+
+    /// A short prefix is usable only if every compacted layer saved it.
+    pub fn sinkRows(self: *const KVCacheSnapshot) usize {
+        var rows: usize = 0;
+        for (self.entries) |*e| {
+            if (!e.initialized or e.base == 0) continue;
+            rows = e.sink.rows();
+            if (rows == 0) return 0;
+        }
+        return rows;
     }
 
     /// Give up every array handle this snapshot holds, leaving it empty but deinit-able. The
@@ -4343,8 +4731,15 @@ pub const KVCacheSnapshot = struct {
             out[i].base = src.base;
             out[i].keep = src.keep;
             out[i].window = src.window;
-            if (src.initialized and src.base > 0 and out[i].offset < src.offset and out[i].offset < src.base + src.window) return error.SlidingRowsDropped;
             if (src.initialized) {
+                if (src.base > 0 and out[i].offset < src.offset and out[i].offset < src.base + src.window) {
+                    if (len == 0 or len > src.sink.rows()) return error.SlidingRowsDropped;
+                    out[i].base = 0;
+                    try gatherKVPrefix(&out[i], &src.sink, len, s);
+                    continue;
+                }
+                // The sink already owns a compact allocation, never a view of the tail.
+                out[i].sink = try src.sink.clone();
                 const keep = out[i].offset - src.base;
                 out[i].keys = try trimRowsOwned(src.keys, keep, s);
                 out[i].values = try trimRowsOwned(src.values, keep, s);
@@ -4530,8 +4925,39 @@ pub fn materializedOwnedCopy(s: mlx.mlx_stream, x: mlx.mlx_array) !mlx.mlx_array
 
 // ── Prompt Cache (snapshot of the KV cache for prefix reuse) ──
 
+test "dense ne transformer drops engine snapshots and resumes caching after a GPU reset" {
+    const saved = dense_ne.enabled;
+    defer dense_ne.enabled = saved;
+    dense_ne.enabled = true;
+    defer dense_ne.resetForTest();
+    var worker = dense_ne.Service{ .io = testing.io };
+    worker.ready.store(true, .release);
+    var xf: Transformer = undefined;
+    xf.dense_service = &worker;
+    xf.config = .{ .num_hidden_layers = 0 };
+    xf.allocator = testing.allocator;
+    const empty = try KVCache.init(testing.allocator, 0);
+    xf.cache = empty;
+    defer xf.cache.deinit();
+    xf.prompt_cache = null;
+    defer xf.clearPromptCache();
+    xf.cache.step = 2;
+    xf.moe_seq_offset = 2;
+    xf.savePromptCache(&.{ 1, 2 });
+    try testing.expectEqual(2, try xf.tryRestoreCache(&.{ 1, 2, 3 }));
+    dense_ne.startFailed("startup", dense_ne.now());
+    xf.savePromptCache(&.{ 1, 2 });
+    try testing.expect(xf.prompt_cache == null);
+    try testing.expectEqual(0, try xf.tryRestoreCache(&.{ 1, 2, 3 }));
+    xf.cache.step = 2;
+    xf.moe_seq_offset = 2;
+    xf.savePromptCache(&.{ 1, 2 });
+    try testing.expectEqual(2, try xf.tryRestoreCache(&.{ 1, 2, 3 }));
+}
+
 pub const PrefillCache = struct {
     tokens: []u32,
+    dense_prefix: bool,
     kv_entries: []KVCacheEntry,
     offsets: []usize,
     kv_step: usize,
@@ -4672,8 +5098,6 @@ pub const MoeMlpWeights = struct {
     gate_expert_scale: mlx.mlx_array = .{ .ctx = null },
     /// The same for `up` when the activation clamps it: the scale must land before the clamp.
     up_expert_scale: mlx.mlx_array = .{ .ctx = null },
-    // One-expert views of the affine-4 banks the decode kernels bind (`moe_affine4.bindViews`).
-    bank_views: ?moe_affine4.Views = null,
 };
 
 const LayerMlpWeights = union(enum) {
@@ -4708,54 +5132,54 @@ const MoeLayerWeights = struct {
 const BITS_CACHE_CAP: usize = 1024; // plenty for 60 layers × ~10 quant weights × factor
 pub const QuantParams = struct { bits: u32, group_size: u32, mode: QuantMode = .affine };
 
-// ── A 2-bit shortlist of the Latin-script head (MLX_SERVE_HEAD_SHORTLIST=1, off by default, lossy) ──
+// ── A 2-bit shortlist of the Latin-script head (LESTO_HEAD_SHORTLIST=1, off by default, lossy) ──
 
 /// The 2-bit copy's group size.
 const HEAD_SHORTLIST_GS: u32 = 64;
 const HEAD_SHORTLIST_TOPK_DEFAULT: c_int = 64;
 
-/// MLX_SERVE_HEAD_SHORTLIST=1 builds the shortlist head at load; anything else (or unset) leaves the Latin-script head alone.
+/// LESTO_HEAD_SHORTLIST=1 builds the shortlist head at load; anything else (or unset) leaves the Latin-script head alone.
 fn headShortlistEnabled() bool {
-    const v = std.c.getenv("MLX_SERVE_HEAD_SHORTLIST") orelse return false;
+    const v = std.c.getenv("LESTO_HEAD_SHORTLIST") orelse return false;
     return std.mem.eql(u8, std.mem.span(v), "1");
 }
 
-/// MLX_SERVE_HEAD_SHORTLIST_CHECK=1: serve the head's own scores and log the shortlist's agreement and mass per decode step.
+/// LESTO_HEAD_SHORTLIST_CHECK=1: serve the head's own scores and log the shortlist's agreement and mass per decode step.
 fn headShortlistCheck() bool {
     const S = struct {
         var v: ?bool = null;
     };
     if (S.v) |b| return b;
-    S.v = if (std.c.getenv("MLX_SERVE_HEAD_SHORTLIST_CHECK")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    S.v = if (std.c.getenv("LESTO_HEAD_SHORTLIST_CHECK")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
     return S.v.?;
 }
 
-/// MLX_SERVE_HEAD_SHORTLIST_TOPK: rows rescored through the head (default 64; 1 to 4096).
+/// LESTO_HEAD_SHORTLIST_TOPK: rows rescored through the head (default 64; 1 to 4096).
 fn headShortlistTopk() c_int {
-    const v = std.c.getenv("MLX_SERVE_HEAD_SHORTLIST_TOPK") orelse return HEAD_SHORTLIST_TOPK_DEFAULT;
+    const v = std.c.getenv("LESTO_HEAD_SHORTLIST_TOPK") orelse return HEAD_SHORTLIST_TOPK_DEFAULT;
     const n = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch return HEAD_SHORTLIST_TOPK_DEFAULT;
     return if (n >= 1 and n <= 4096) n else HEAD_SHORTLIST_TOPK_DEFAULT;
 }
 
 /// The shortlist's top-k pick by `topk_select.topk` instead of a full argpartition sort (the same
-/// indices in the same order); MLX_SERVE_HEAD_SHORTLIST_SELECT_OFF=1 keeps the argpartition.
+/// indices in the same order); LESTO_HEAD_SHORTLIST_SELECT_OFF=1 keeps the argpartition.
 fn shortlistSelectEnabled() bool {
     const S = struct {
         var v: ?bool = null;
     };
     if (S.v) |b| return b;
-    S.v = std.c.getenv("MLX_SERVE_HEAD_SHORTLIST_SELECT_OFF") == null;
+    S.v = std.c.getenv("LESTO_HEAD_SHORTLIST_SELECT_OFF") == null;
     return S.v.?;
 }
 
 /// The head tail's argmax over the k rescored scores alone (`topk_select.headTail64`, the
-/// same token as the kept-row argmax); MLX_SERVE_HEAD_SHORTLIST_ARGMAX_OFF=1 (or MLX_SERVE_HEAD_SHORTLIST_SELECT_OFF=1) keeps the kept-row argmax.
+/// same token as the kept-row argmax); LESTO_HEAD_SHORTLIST_ARGMAX_OFF=1 (or LESTO_HEAD_SHORTLIST_SELECT_OFF=1) keeps the kept-row argmax.
 fn shortlistArgmaxEnabled() bool {
     const S = struct {
         var v: ?bool = null;
     };
     if (S.v) |b| return b;
-    S.v = shortlistSelectEnabled() and std.c.getenv("MLX_SERVE_HEAD_SHORTLIST_ARGMAX_OFF") == null;
+    S.v = shortlistSelectEnabled() and std.c.getenv("LESTO_HEAD_SHORTLIST_ARGMAX_OFF") == null;
     return S.v.?;
 }
 
@@ -4828,7 +5252,7 @@ fn headShortlistQmm(x: mlx.mlx_array, bank: HeadShortlistBank, row_exact: bool, 
     return qmatmulBits(x, bank.w, bank.s, bank.b, bank.bits, bank.gs, .affine, s);
 }
 
-/// The 2-bit shortlist scan on MLX's qmv_wide (MLX_SERVE_HEAD_WIDE_ROWS, on by default, `headWideRows`) for 1 to 3 rows: one decode
+/// The 2-bit shortlist scan on MLX's qmv_wide (LESTO_HEAD_WIDE_ROWS, on by default, `headWideRows`) for 1 to 3 rows: one decode
 /// row (headShortlistScores) and the 2- or 3-row verify's shared scan (shortlistRowsAsDecode) take the same kernel, each
 /// row's output equal to its one-row product (wide_rows_ubench), so the verify reads the 2-bit copy once instead of once
 /// per row. Null for any other bank or shape: not 2-bit, bias-less, a tiled weight, a CPU stream, or more than 3 rows.
@@ -4843,7 +5267,7 @@ fn headWideRowsQmm(x: mlx.mlx_array, bank: HeadShortlistBank, s: mlx.mlx_stream)
     if (rows < 1 or rows > 3) return null;
     if (!head_wide_rows_logged) {
         head_wide_rows_logged = true;
-        log.info("[head-wide-rows] the 2-bit shortlist scan's 1 to 3 rows take MLX's qmv_wide, decode and verify alike (MLX_SERVE_HEAD_WIDE_ROWS=0 restores qmv)\n", .{});
+        log.info("[head-wide-rows] the 2-bit shortlist scan's 1 to 3 rows take MLX's qmv_wide, decode and verify alike (LESTO_HEAD_WIDE_ROWS=0 restores qmv)\n", .{});
     }
     // The flag is read when the op is built; the row-exact flag is off here (qmatmulBits sets it only around its own call).
     _ = mlx.mlx_lesto_quantized_matmul_wide_rows(true);
@@ -4878,7 +5302,7 @@ fn headShortlistScoresFrom(s: mlx.mlx_stream, x: mlx.mlx_array, y2: mlx.mlx_arra
     const picked: ?mlx.mlx_array = if (shortlistSelectEnabled()) try topk_select.topk(s, y2, k) else null;
     if (picked != null and !shortlist_select_logged) {
         shortlist_select_logged = true;
-        log.info("[shortlist-select] top-{d} select engaged for the shortlist (MLX_SERVE_HEAD_SHORTLIST_SELECT_OFF=1 restores the argpartition)\n", .{k});
+        log.info("[shortlist-select] top-{d} select engaged for the shortlist (LESTO_HEAD_SHORTLIST_SELECT_OFF=1 restores the argpartition)\n", .{k});
     }
     const idx = if (picked) |p| p else blk: {
         var neg = mlx.mlx_array_new();
@@ -5017,11 +5441,10 @@ const BitsCache = QuantParamsCache;
 
 // ── Forward context ──
 //
-// Routes per-request mutable state (KV cache, MoE seq offset, recurrent-state entries,
-// hidden-state capture target, vision embeddings) into the forward pass via
-// a single struct. The legacy single-slot path uses `Transformer.defaultCtx()`
-// which points at the Transformer's own fields - semantically identical to the
-// pre-refactor code. Concurrent batching (Phase 1+) constructs one ctx per
+// Routes per-request mutable state (KV cache, MoE seq offset and hidden-state
+// capture target) into the forward pass via a single struct. The legacy
+// single-slot path uses `Transformer.defaultCtx()`, which points at the
+// Transformer's own fields. Concurrent batching constructs one ctx per
 // in-flight request so multiple slots can share a Transformer's weights while
 // owning their own caches.
 /// DFlash capture request: intermediate layer OUTPUTS, `hidden_states[i+1]`
@@ -5037,6 +5460,8 @@ pub const CaptureLayers = struct {
 };
 
 pub const ForwardCtx = struct {
+    // Set only around a chunk in Generator.init, never for a verify or decode.
+    dense_prompt: ?*dense_ne.Prompt = null,
     cache: *KVCache,
     /// One-row decode takes the verify lanes in this context's forwards (transformer.decodeLanes): set once per request
     /// (Generator.initWithOptions, the row probe), and installed by forwardWith at every forward, so no other request's
@@ -5088,13 +5513,6 @@ pub const ForwardCtx = struct {
     /// Hand the graph built so far to the GPU every this many layers (0 =
     /// build it whole): a spec round's verify waits on the host otherwise.
     pipeline_build: u32 = 0,
-    vision_embeddings: ?mlx.mlx_array,
-    /// Chunked vision prefill (issue #197): number of image/audio placeholder
-    /// tokens already spliced by earlier chunks of this prefill. The splice's
-    /// row lookup is a cumsum over the CURRENT forward's placeholder mask, so
-    /// without this every chunk would restart at vision row 0. Set per chunk
-    /// by the generate.zig prefill loop; 0 for unchunked/decode forwards.
-    vision_splice_offset: usize = 0,
     /// Phase 2 (Plan ricky): when true, attention call sites consume the
     /// cache's quantized K/V triples directly via `kv_quant.quantAttention`
     /// instead of dequantizing through `DenseKVView`. Only effective when
@@ -5109,7 +5527,7 @@ pub const ForwardCtx = struct {
     /// The caller reads nothing this prefill chunk returns (no prompt logprobs, no hidden or layer capture),
     /// only the K/V it writes, so the MoE forward skips the cadence eval after the last layer: that eval computed the last
     /// layer's attention output, dense MLP and experts for every row, and nothing read them. The K/V of every layer,
-    /// the last included, still come from the layer inputs the caller's KV eval reaches. MLX_SERVE_PREFILL_LAST_EVAL_SKIP_OFF=1 keeps the eval.
+    /// the last included, still come from the layer inputs the caller's KV eval reaches. LESTO_PREFILL_LAST_EVAL_SKIP_OFF=1 keeps the eval.
     prefill_output_unused: bool = false,
     /// True lets the decode head reduce the kept rows to a token for `Generator.sampleLazy`. `sampleLazy`
     /// sets it after each draw to whether the next draw can take that token (`headTailGreedy`), so sampled, penalised and
@@ -5157,8 +5575,8 @@ pub const ForwardCtx = struct {
 // SDPA (different reduction order + f32 dequant vs bf16-rounded dense
 // views) - sanctioned qmv-vs-qmm class, pinned no-worse-than-reference.
 //
-// Kill switches: MLX_SERVE_KV_ATTN_KERNEL=0 drops just this kernel (fused
-// requests fall back to the composed path); MLX_SERVE_KV_ATTN_FUSED=0 kills
+// Kill switches: LESTO_KV_ATTN_KERNEL=0 drops just this kernel (fused
+// requests fall back to the composed path); LESTO_KV_ATTN_FUSED=0 kills
 // the whole fused route (dense reads everywhere).
 const QKV_DEC_NT = 128; // threads per threadgroup
 
@@ -5346,7 +5764,7 @@ var qkv_dec_env: ?bool = null;
 fn qkvDecKernelEnabled() bool {
     if (qkv_dec_override) |v| return v;
     if (qkv_dec_env) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_KV_ATTN_KERNEL");
+    const raw = std.c.getenv("LESTO_KV_ATTN_KERNEL");
     const enabled = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
     qkv_dec_env = enabled;
     return enabled;
@@ -5506,7 +5924,7 @@ pub fn qkvAttnDecodeKernel(
     try mlx.check(mlx.mlx_reshape(&out, o_t, &out_shape, 4, s));
     if (!qkv_dec_engaged) {
         qkv_dec_engaged = true;
-        log.info("[kv-attn] decode kernel engaged: bits={d} gs={d} DK={d} DV={d} Hq={d} Hkv={d} block={d} mask={} (MLX_SERVE_KV_ATTN_KERNEL=0 restores composed)\n", .{ view.bits, view.group_size, dk, dv, h_q, h_kv, block, has_mask });
+        log.info("[kv-attn] decode kernel engaged: bits={d} gs={d} DK={d} DV={d} Hq={d} Hkv={d} block={d} mask={} (LESTO_KV_ATTN_KERNEL=0 restores composed)\n", .{ view.bits, view.group_size, dk, dv, h_q, h_kv, block, has_mask });
     }
     return out;
 }
@@ -5745,24 +6163,24 @@ fn qkvVerifyRowsPay(gqa: c_int, t_q: c_int) bool {
     return gqa * t_q <= QKV_VERIFY_MAX_ROWS;
 }
 
-/// `MLX_SERVE_KV_ATTN_VERIFY=0` still kills the whole verify width class.
+/// `LESTO_KV_ATTN_VERIFY=0` still kills the whole verify width class.
 fn qkvVerifyEnvAllows() bool {
     if (qkv_ver_override) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_KV_ATTN_VERIFY") orelse return true;
+    const raw = std.c.getenv("LESTO_KV_ATTN_VERIFY") orelse return true;
     return !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0");
 }
 
-/// MLX_SERVE_KV_ATTN_VERIFY=1 (and the test seam) keeps every width on the kernel.
+/// LESTO_KV_ATTN_VERIFY=1 (and the test seam) keeps every width on the kernel.
 fn qkvVerifyForced() bool {
     if (qkv_ver_override) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_KV_ATTN_VERIFY") orelse return false;
+    const raw = std.c.getenv("LESTO_KV_ATTN_VERIFY") orelse return false;
     return std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1");
 }
 
 fn qkvVerifyKernelEnabled() bool {
     if (qkv_ver_override) |v| return v;
     if (qkv_ver_env) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_KV_ATTN_VERIFY");
+    const raw = std.c.getenv("LESTO_KV_ATTN_VERIFY");
     const enabled = qkvVerifyKernelEnabledFrom(
         verifyQmmNaxAvailable(),
         if (raw) |v| std.mem.sliceTo(v, 0) else null,
@@ -5805,7 +6223,7 @@ var qkv_ver_engaged_mask: u16 = 0; // one-shot log per TQ
 /// Try the verify-width packed-KV attention kernel (T_q 2..8, causal only).
 /// Returns null when a precondition or machine adoption gate doesn't hold - 
 /// the caller falls back to dense SDPA. G17 defaults dense after its q4/q6/q8
-/// A/B; MLX_SERVE_KV_ATTN_VERIFY=1 retains an explicit force-on QA arm.
+/// A/B; LESTO_KV_ATTN_VERIFY=1 retains an explicit force-on QA arm.
 pub fn qkvAttnVerifyKernel(
     s: mlx.mlx_stream,
     q: mlx.mlx_array,
@@ -5937,7 +6355,7 @@ pub fn qkvAttnVerifyKernel(
     const bit: u16 = @as(u16, 1) << @intCast(t_q);
     if (qkv_ver_engaged_mask & bit == 0) {
         qkv_ver_engaged_mask |= bit;
-        log.info("[kv-attn] verify kernel engaged: Tq={d} bits={d} gs={d} DK={d} DV={d} Hq={d} Hkv={d} block={d} (G17 defaults dense; MLX_SERVE_KV_ATTN_VERIFY=1 forces this arm, =0 forces dense)\n", .{ t_q, view.bits, view.group_size, dk, dv, h_q, h_kv, block });
+        log.info("[kv-attn] verify kernel engaged: Tq={d} bits={d} gs={d} DK={d} DV={d} Hq={d} Hkv={d} block={d} (G17 defaults dense; LESTO_KV_ATTN_VERIFY=1 forces this arm, =0 forces dense)\n", .{ t_q, view.bits, view.group_size, dk, dv, h_q, h_kv, block });
     }
     return out;
 }
@@ -6242,7 +6660,7 @@ pub fn qkvAttnMppKernel(s: mlx.mlx_stream, q_in: mlx.mlx_array, view: *const Den
 var kv_attn_fused_env: ?bool = null;
 fn kvAttnFusedEnvEnabled() bool {
     if (kv_attn_fused_env) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_KV_ATTN_FUSED");
+    const raw = std.c.getenv("LESTO_KV_ATTN_FUSED");
     const enabled = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
     kv_attn_fused_env = enabled;
     return enabled;
@@ -6254,7 +6672,7 @@ fn kvAttnFusedEnvEnabled() bool {
 /// 1024-window sliding layers sat exactly AT the old 1024 floor and measured
 /// a ~4 tok/s decode loss fused (masked kernel at ~1k KV vs near-free dense
 /// SDPA, 2026-08-15). Short-KV layers keep dense reads even inside a fused
-/// request. MLX_SERVE_KV_ATTN_MIN_TK overrides (correctness tests set 1 so
+/// request. LESTO_KV_ATTN_MIN_TK overrides (correctness tests set 1 so
 /// short prompts still exercise the fused paths; the default is a PERF
 /// gate, not a correctness gate).
 pub const KV_ATTN_FUSED_MIN_TK: c_int = 2048;
@@ -6262,7 +6680,7 @@ var kv_attn_min_tk_env: ?c_int = null;
 fn kvAttnFusedMinTk() c_int {
     if (kv_attn_min_tk_env) |v| return v;
     const v: c_int = blk: {
-        const raw = std.c.getenv("MLX_SERVE_KV_ATTN_MIN_TK") orelse break :blk KV_ATTN_FUSED_MIN_TK;
+        const raw = std.c.getenv("LESTO_KV_ATTN_MIN_TK") orelse break :blk KV_ATTN_FUSED_MIN_TK;
         break :blk std.fmt.parseInt(c_int, std.mem.sliceTo(raw, 0), 10) catch KV_ATTN_FUSED_MIN_TK;
     };
     kv_attn_min_tk_env = v;
@@ -6292,7 +6710,7 @@ fn kvAttnFusedEligible(view: *const DenseKVView, t_q: c_int) bool {
 /// Verify-width packed-attention gate (Phase 2): T_q 2..8 served by
 /// `qkvAttnVerifyKernel`, same triple + per-layer kv floor as decode.
 /// Wider multi-token forwards (real prefill chunks) stay on dense SDPA;
-/// G17 defaults dense; MLX_SERVE_KV_ATTN_VERIFY=1 forces the kernel and =0
+/// G17 defaults dense; LESTO_KV_ATTN_VERIFY=1 forces the kernel and =0
 /// kills the whole width class on every machine.
 fn kvAttnVerifyEligible(view: *const DenseKVView, t_q: c_int) bool {
     if (!(view.has_quant_triple and t_q >= 2 and t_q <= QKV_VERIFY_MAX_TQ and kvAttnFusedEnvEnabled() and qkvVerifyEnvAllows())) return false;
@@ -6309,7 +6727,7 @@ fn logKvAttnFusedEngaged(view: *const DenseKVView, q: mlx.mlx_array, t_q: c_int)
     const h_q: c_int = if (q_shape.len >= 4) q_shape[1] else 0;
     const k_shape = mlx.getShape(view.k_triple_q);
     const h_kv: c_int = if (k_shape.len >= 4) k_shape[1] else 0;
-    log.info("[kv-attn] fused engaged: bits={d} gs={d} Hq={d} Hkv={d} Tq={d} (MLX_SERVE_KV_ATTN_FUSED=0 or --kv-attn-mode dense restores dense reads)\n", .{ view.bits, view.group_size, h_q, h_kv, t_q });
+    log.info("[kv-attn] fused engaged: bits={d} gs={d} Hq={d} Hkv={d} Tq={d} (LESTO_KV_ATTN_FUSED=0 or --kv-attn-mode dense restores dense reads)\n", .{ view.bits, view.group_size, h_q, h_kv, t_q });
 }
 
 // ── Transformer ──
@@ -6333,7 +6751,7 @@ pub const Transformer = struct {
     latin_head_s: mlx.mlx_array = .{},
     latin_head_b: mlx.mlx_array = .{},
     latin_head_idx: mlx.mlx_array = .{},
-    // MLX_SERVE_HEAD_SHORTLIST=1 (off by default, lossy): a 2-bit affine copy of the Latin-script head scores
+    // LESTO_HEAD_SHORTLIST=1 (off by default, lossy): a 2-bit affine copy of the Latin-script head scores
     // every kept row at one decode row; its top `head_shortlist_topk` rows are rescored through the head itself
     // (`head_shortlist_bits`, `head_shortlist_gs`) and every other row is -1e30. Null when off.
     head_shortlist_w: mlx.mlx_array = .{},
@@ -6349,7 +6767,7 @@ pub const Transformer = struct {
     embedding_mode: bool = false,
 
     /// Layer stride for the decode async-eval ladder (0 = off). Resolved once
-    /// at construction from `MLX_SERVE_DECODE_ASYNC_LADDER` - a per-layer
+    /// at construction from `LESTO_DECODE_ASYNC_LADDER` - a per-layer
     /// getenv would cost more than the overlap it buys.
     decode_async_ladder: u32 = 0,
 
@@ -6363,17 +6781,6 @@ pub const Transformer = struct {
     rms_eps_arr: mlx.mlx_array = .{ .ctx = null },
     /// `postNormEps()` as a 0-dim f32 array (Gemma post-norms), same reason.
     post_eps_arr: mlx.mlx_array = .{ .ctx = null },
-    /// Concatenated q/k/v weights, built lazily per layer on first use (see
-    /// buildFusedQkv). Additive memory, so opt-in via MLX_SERVE_FUSED_QKV=1.
-    qkv_fused: ?[]?FusedQkv = null,
-    /// Decode-only INT8 side copies of dense (bf16/f16) attention projection
-    /// weights, keyed by the source weight's ctx pointer (mlxfast native-affine
-    /// class). null value = probed and ineligible, don't re-probe. Built
-    /// lazily on the first [1,1,·] decode dispatch; prefill and every
-    /// multi-token forward keep the authoritative dense weight.
-    attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
-    /// `weightsHaveDenseAttnProj` at load: false = decode-attn-quant never engages.
-    dense_attn_proj: bool = false,
     /// Reserved-token suppression mask (`[vocab]` bool, true = never
     /// sample), built once at load by `server`'s install step from the
     /// tokenizer's `special: true` set minus template-emitted markers and
@@ -6391,9 +6798,6 @@ pub const Transformer = struct {
     /// two measured widths. Lives on the model, not the request - a request
     /// spans only its own max_tokens. Inference thread only.
     round_cost: round_cost_mod.Table = .{},
-    cost_trace_active: bool = false,
-    cost_attention: u8 = 0,
-    cost_moe: u8 = 0,
     /// The joined `[1, Σ(1+m_i), V]` logits of the last row-axis verify whose
     /// lm_head ran once for the whole group, so the accept side can filter the
     /// block once instead of one slice per row. Null whenever the projection
@@ -6434,6 +6838,7 @@ pub const Transformer = struct {
     prefetch_next_qkv: mlx.mlx_array = .{ .ctx = null },
 
     // MoE-specific (null/empty for standard models)
+    dense_service: ?*dense_ne.Service = null,
     moe_layers: ?[]MoeLayerWeights,
     moe_seq_offset: usize,
     // Pre-transposed plain-bf16 linear_attn weights owned by the Transformer
@@ -6463,17 +6868,13 @@ pub const Transformer = struct {
     // Compiled forward pass closure (JIT-compiled for Metal kernel fusion)
     compiled_forward: ?mlx.mlx_closure = null,
 
-    // Lesto: top-k schedule (MLX_SERVE_TOPK_SCHEDULE, `topKSchedule`). One-token forwards since the request's prompt
+    // Lesto: top-k schedule (LESTO_TOPK_SCHEDULE, `topKSchedule`). One-token forwards since the request's prompt
     // (`beginTopKPrefill`: the reply tokens so far), and the experts per token the next forward routes to (0: the config's).
     decode_forwards: u32 = 0,
     topk_active: u32 = 0,
     topk_prefilling: bool = false,
     /// Bumped at every request's prompt start, so a forward built ahead can tell its count was not reset.
     topk_epoch: u64 = 0,
-
-    // Vision: set before prefill when images are present, cleared after.
-    // Shape: [B, num_image_tokens, hidden_size]. Spliced at image_token_id positions.
-    vision_embeddings: ?mlx.mlx_array = null,
 
     // Compiled closures (fuse ops into single kernels, matching mlx-lm's @mx.compile)
     compiled_gelu: ?mlx.mlx_closure = null,
@@ -6501,6 +6902,10 @@ pub const Transformer = struct {
     bits_cache: BitsCache = .{},
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights) !Transformer {
+        return initWithPrefixCacheDisk(io, allocator, config, weights, 0);
+    }
+
+    pub fn initWithPrefixCacheDisk(io: std.Io, allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, prefix_cache_disk_bytes: u64) !Transformer {
         // Use the current thread's default GPU stream rather than a dedicated stream.
         // mlx 0.31.2 made streams thread-local - a stream created on one thread isn't
         // visible to other threads, so a long-lived dedicated stream stored on Transformer
@@ -6511,6 +6916,7 @@ pub const Transformer = struct {
         const prefix = config.weight_prefix;
         // The per-device MoE rows layouts' switch and plan, logged once at the first MoE load.
         if (config.num_experts > 0) moeRowsLayoutAnnounce();
+        decode_attn_onerow.logAtLoad();
 
         var name_buf: [256]u8 = undefined;
 
@@ -6650,7 +7056,7 @@ pub const Transformer = struct {
         }
         if (fused_row_groups > 0) log.info("[load] row-joined projection groups: {d}\n", .{fused_row_groups});
         fused_row_groups = 0;
-        if (qk_joined_layers > 0) log.info("[qk-joined] full-layer Q|K joined: {d} layers (MLX_SERVE_QK_JOINED_OFF=1 keeps separate Q and K)\n", .{qk_joined_layers});
+        if (qk_joined_layers > 0) log.info("[qk-joined] full-layer Q|K joined: {d} layers (LESTO_QK_JOINED_OFF=1 keeps separate Q and K)\n", .{qk_joined_layers});
         qk_joined_layers = 0;
 
         const bits_cache: BitsCache = .{};
@@ -6900,10 +7306,10 @@ pub const Transformer = struct {
         var latin_head_s: mlx.mlx_array = .{};
         var latin_head_b: mlx.mlx_array = .{};
         var latin_head_idx: mlx.mlx_array = .{};
-        if (std.c.getenv("MLX_SERVE_LATIN_HEAD_OFF") != null) {
-            log.info("[latin-head] Latin-script head off: MLX_SERVE_LATIN_HEAD_OFF is set, the full head serves\n", .{});
+        if (std.c.getenv("LESTO_LATIN_HEAD_OFF") != null) {
+            log.info("[latin-head] Latin-script head off: LESTO_LATIN_HEAD_OFF is set, the full head serves\n", .{});
         }
-        if (std.c.getenv("MLX_SERVE_LATIN_HEAD_OFF") == null and lm_head_s.ctx != null and lm_head_b.ctx != null) {
+        if (std.c.getenv("LESTO_LATIN_HEAD_OFF") == null and lm_head_s.ctx != null and lm_head_b.ctx != null) {
             const keep_ok: ?mlx.mlx_array = if (weights.get("lm_head_keep_idx")) |k| blk: {
                 validateKeepList(k, config.vocab_size) catch |err| {
                     log.warn("[latin-head] keep list rejected ({s}): the full head serves\n", .{@errorName(err)});
@@ -6921,7 +7327,7 @@ pub const Transformer = struct {
                 errdefer _ = mlx.mlx_array_free(latin_head_b);
                 latin_head_idx = keep;
                 try mlx.evalFields(.{ latin_head_w, latin_head_s, latin_head_b, latin_head_idx });
-                log.info("[latin-head] Latin-script head engaged: {d} of {d} rows (MLX_SERVE_LATIN_HEAD_OFF=1 keeps the full head)\n", .{ mlx.getShape(keep)[0], mlx.getShape(lm_head_w)[0] });
+                log.info("[latin-head] Latin-script head engaged: {d} of {d} rows (LESTO_LATIN_HEAD_OFF=1 keeps the full head)\n", .{ mlx.getShape(keep)[0], mlx.getShape(lm_head_w)[0] });
             }
         }
         // The 2-bit shortlist copy of the Latin-script head (see `keptScores`).
@@ -6941,6 +7347,9 @@ pub const Transformer = struct {
         }
 
         var cfg = config;
+        cfg.sliding_ring = resolveSlidingRing(&cfg, s, prefix_cache_disk_bytes);
+        logSlidingRingNotice(prefix_cache_disk_bytes, cfg.sliding_ring);
+        cfg.sliding_ring_sink_rows = if (cfg.sliding_ring and slidingRingSinkEnabled()) SLIDING_RING_SINK_ROWS else 0;
         if (cfg.rowExactArch()) {
             const gather_only = if (lm_head_w.ctx == emb_w.ctx) mlx.mlx_array{ .ctx = null } else emb_w;
             if (firstRowExactMiss(&cfg, weights, gather_only)) |key| {
@@ -6953,7 +7362,6 @@ pub const Transformer = struct {
             .cache = cache,
             .s = s,
             .allocator = allocator,
-            .dense_attn_proj = attnProjRouted(&config, moe_layers != null) and weightsHaveDenseAttnProj(weights),
             .emb_w = emb_w,
             .emb_s = emb_s_arr,
             .emb_b = emb_b_arr,
@@ -6976,7 +7384,7 @@ pub const Transformer = struct {
             .owns_lm_head = owns_lm_head,
             .owns_norms = config.norm_has_offset,
             .decode_async_ladder = decodeAsyncLadderStride(
-                if (std.c.getenv("MLX_SERVE_DECODE_ASYNC_LADDER")) |v| std.mem.span(v) else null,
+                if (std.c.getenv("LESTO_DECODE_ASYNC_LADDER")) |v| std.mem.span(v) else null,
             ),
             .gelu_coeff = if (need_gelu) bf16Scalar(0.7978845608028654, s) else null,
             .gelu_inner = if (need_gelu) bf16Scalar(0.044715, s) else null,
@@ -6998,6 +7406,17 @@ pub const Transformer = struct {
             .v_norm_weight = v_norm_weight,
             .v_norm_weight_global = v_norm_weight_global,
             .rope_freqs_global = rope_freqs_global,
+            // The common load path (boot, demand load, reload and offline).
+            // Do not publish this Transformer until the engine gate resolves.
+            .dense_service = if (dense_ne.selected(&cfg) and !dense_ne.disabled() and !dense_ne.server_stop.load(.acquire)) service: {
+                const start_ns = dense_ne.now();
+                const had_error = mlx.errorPending();
+                defer mlx.dropLatchedErrorUnless(had_error);
+                if (moe_layers != null and mlx.streamIsGpu(s))
+                    break :service dense_ne.Service.start(io, moe_layers.?, start_ns);
+                dense_ne.startFailed("incompatible weights or stream", start_ns);
+                break :service null;
+            } else null,
             .moe_layers = moe_layers,
             .moe_seq_offset = 0,
             .moe_owned_bf16 = moe_owned_bf16,
@@ -7024,6 +7443,11 @@ pub const Transformer = struct {
             try self.resetCache();
             return 0;
         };
+        if (!dense_ne.cacheAllowed(pc.dense_prefix)) {
+            self.clearPromptCache();
+            try self.resetCache();
+            return 0;
+        }
 
         const match_limit = @min(pc.tokens.len, new_ids.len);
         var matched: usize = 0;
@@ -7035,11 +7459,21 @@ pub const Transformer = struct {
             try self.resetCache();
             return 0;
         }
+        if (self.config.sliding_ring) {
+            for (pc.kv_entries) |*e| {
+                if (!e.initialized) continue;
+                if (matched > e.offset or (e.base > 0 and matched < e.base + e.window and matched > e.sink.rows())) {
+                    try self.resetCache();
+                    return 0;
+                }
+            }
+        }
 
         // Full prefix match with tokens remaining - restore cached state.
         const prev_config = self.cache.config;
         try self.cache.reinit(self.config.num_hidden_layers, prev_config);
         self.cache.step = pc.kv_step;
+        self.cache.dense_prefix = pc.dense_prefix;
         for (pc.kv_entries, 0..) |src, i| {
             if (src.initialized) {
                 try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].keys, src.keys));
@@ -7052,19 +7486,32 @@ pub const Transformer = struct {
                 }
                 self.cache.entries[i].initialized = true;
                 self.cache.entries[i].offset = pc.offsets[i];
+                self.cache.entries[i].base = src.base;
+                self.cache.entries[i].keep = src.keep;
+                self.cache.entries[i].window = src.window;
+                self.cache.entries[i].sink = try src.sink.clone();
                 // *_view fields left as mlx_array_new() - recreated on next update()
             }
         }
 
         self.moe_seq_offset = pc.moe_seq_offset;
+        if (self.config.sliding_ring) {
+            try self.cache.truncate(matched, self.s);
+            if (self.moe_layers != null) self.moe_seq_offset = matched;
+        }
         return matched;
+    }
+
+    pub fn clearPromptCache(self: *Transformer) void {
+        if (self.prompt_cache) |*pc| pc.deinit();
+        self.prompt_cache = null;
     }
 
     /// Snapshot the current KV cache so the next request can reuse
     /// them if its prompt starts with the same token prefix.
     pub fn savePromptCache(self: *Transformer, prompt_ids: []const u32) void {
-        if (self.prompt_cache) |*pc| pc.deinit();
-        self.prompt_cache = null;
+        self.clearPromptCache();
+        if (!dense_ne.cacheAllowed(self.cache.dense_prefix)) return;
 
         const tokens = self.allocator.dupe(u32, prompt_ids) catch return;
         const num_layers = self.cache.entries.len;
@@ -7081,7 +7528,17 @@ pub const Transformer = struct {
         for (self.cache.entries, kv, 0..) |src, *dst, i| {
             dst.* = newEmptyKVEntry();
             dst.offset = src.offset;
+            dst.base = src.base;
+            dst.keep = src.keep;
+            dst.window = src.window;
             if (src.initialized) {
+                dst.sink = src.sink.clone() catch {
+                    for (kv[0 .. i + 1]) |*e| freeKVEntry(e);
+                    self.allocator.free(offsets);
+                    self.allocator.free(kv);
+                    self.allocator.free(tokens);
+                    return;
+                };
                 _ = mlx.mlx_array_set(&dst.keys, src.keys);
                 _ = mlx.mlx_array_set(&dst.values, src.values);
                 if (scheme == .affine) {
@@ -7097,6 +7554,7 @@ pub const Transformer = struct {
 
         self.prompt_cache = .{
             .tokens = tokens,
+            .dense_prefix = self.cache.dense_prefix or (dense_ne.enabled and dense_ne.engineCache(self.dense_service)),
             .kv_entries = kv,
             .offsets = offsets,
             .kv_step = self.cache.step,
@@ -7395,6 +7853,8 @@ pub const Transformer = struct {
     }
 
     pub fn deinit(self: *Transformer) void {
+        // Drain the builder before dropping any borrowed checkpoint view.
+        if (self.dense_service) |service| service.deinit();
         shortlistSelectSideClear();
         self.releaseJoinedVerifyLogits();
         lane_qmm.release(@intFromPtr(self));
@@ -7438,24 +7898,6 @@ pub const Transformer = struct {
         _ = mlx.mlx_array_free(self.one);
         if (self.rms_eps_arr.ctx != null) _ = mlx.mlx_array_free(self.rms_eps_arr);
         if (self.post_eps_arr.ctx != null) _ = mlx.mlx_array_free(self.post_eps_arr);
-        if (self.qkv_fused) |slots| {
-            for (slots) |maybe| if (maybe) |f| {
-                _ = mlx.mlx_array_free(f.w);
-                if (f.base.ctx != null) _ = mlx.mlx_array_free(f.base);
-                if (f.s.ctx != null) _ = mlx.mlx_array_free(f.s);
-                if (f.b.ctx != null) _ = mlx.mlx_array_free(f.b);
-            };
-            self.allocator.free(slots);
-        }
-        {
-            var it = self.attn_dq.valueIterator();
-            while (it.next()) |maybe| if (maybe.*) |copy| {
-                _ = mlx.mlx_array_free(copy.w);
-                _ = mlx.mlx_array_free(copy.s);
-                if (copy.b.ctx != null) _ = mlx.mlx_array_free(copy.b);
-            };
-            self.attn_dq.deinit(self.allocator);
-        }
         for (&self.qk_angle_cache) |*slot| {
             if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
         }
@@ -7565,7 +8007,7 @@ pub const Transformer = struct {
 
     /// Score every kept row with the 2-bit copy, rescore its top `head_shortlist_topk` rows through the Latin-script
     /// head's own rows, and return a kept-size row holding those scores at their positions and -1e30 elsewhere, so the
-    /// full-vocabulary scatter and the head tail run unchanged. `MLX_SERVE_HEAD_SHORTLIST_CHECK=1` returns the head's own scores
+    /// full-vocabulary scatter and the head tail run unchanged. `LESTO_HEAD_SHORTLIST_CHECK=1` returns the head's own scores
     /// instead and logs, per step, whether the shortlist's argmax agrees and the head's probability mass outside it.
     fn headShortlistShortlistScores(self: *const Transformer, x: mlx.mlx_array, head_tail: bool) !mlx.mlx_array {
         const r = try headShortlistScores(self.s, x, .{ .w = self.latin_head_w, .s = self.latin_head_s, .b = self.latin_head_b, .bits = self.head_shortlist_bits, .gs = self.head_shortlist_gs }, .{ .w = self.head_shortlist_w, .s = self.head_shortlist_s, .b = self.head_shortlist_b, .bits = 2, .gs = HEAD_SHORTLIST_GS }, self.head_shortlist_topk, self.config.rowExactDecode());
@@ -7574,7 +8016,7 @@ pub const Transformer = struct {
         if (!headShortlistCheck()) {
             if (!head_shortlist_logged) {
                 head_shortlist_logged = true;
-                log.info("[head-shortlist] shortlist engaged at a decode row: 2-bit scores over the kept rows, top {d} rescored at {d} bits (unset MLX_SERVE_HEAD_SHORTLIST to turn it off)\n", .{ r.k, self.head_shortlist_bits });
+                log.info("[head-shortlist] shortlist engaged at a decode row: 2-bit scores over the kept rows, top {d} rescored at {d} bits (unset LESTO_HEAD_SHORTLIST to turn it off)\n", .{ r.k, self.head_shortlist_bits });
             }
             // the side takes its own references; r.ye is released either way
             if (head_tail and shortlistArgmaxEnabled() and r.k <= topk_select.MAX_K) shortlistSelectStash(self.s, r.out, r.ye, r.idx, r.k) catch shortlistSelectSideClear();
@@ -7589,7 +8031,7 @@ pub const Transformer = struct {
         return yf;
     }
 
-    /// Row-exact verify (MLX_SERVE_VERIFY_ROW_HEAD=1): a [1, rows, d] block scores each row through the shortlist as
+    /// Row-exact verify (LESTO_VERIFY_ROW_HEAD=1): a [1, rows, d] block scores each row through the shortlist as
     /// one decode row does (2-bit pick, rescore, -1e30 elsewhere), so each verify row picks decode's token. No head tail
     /// side result is left: the head tail serves one decode row only.
     fn shortlistRowsAsDecode(self: *const Transformer, x: mlx.mlx_array) !mlx.mlx_array {
@@ -7641,7 +8083,7 @@ pub const Transformer = struct {
         }
         if (shared_narrow and !head_shortlist_logged) {
             head_shortlist_logged = true;
-            log.info("[head-shortlist] shortlist engaged at a decode row: 2-bit scores over the kept rows, top {d} rescored at {d} bits (unset MLX_SERVE_HEAD_SHORTLIST to turn it off)\n", .{ self.head_shortlist_topk, self.head_shortlist_bits });
+            log.info("[head-shortlist] shortlist engaged at a decode row: 2-bit scores over the kept rows, top {d} rescored at {d} bits (unset LESTO_HEAD_SHORTLIST to turn it off)\n", .{ self.head_shortlist_topk, self.head_shortlist_bits });
         }
         if (shared_narrow and !verify_row_head_shared_logged) {
             verify_row_head_shared_logged = true;
@@ -7770,7 +8212,7 @@ pub const Transformer = struct {
         const tok = try topk_select.headTail64(self.s, v, shortlist_select_side.sel, self.latin_head_idx, head_tail_aux.cmask, fv, head_tail_aux.dv, head_tail_aux.di, head_tail_aux.masked);
         if (!shortlist_argmax_logged) {
             shortlist_argmax_logged = true;
-            log.info("[shortlist-argmax] head tail over the {d} rescored rows engaged (MLX_SERVE_HEAD_SHORTLIST_ARGMAX_OFF=1 restores the kept-row argmax)\n", .{mlx.mlx_array_size(shortlist_select_side.sel)});
+            log.info("[shortlist-argmax] head tail over the {d} rescored rows engaged (LESTO_HEAD_SHORTLIST_ARGMAX_OFF=1 restores the kept-row argmax)\n", .{mlx.mlx_array_size(shortlist_select_side.sel)});
         }
         return tok;
     }
@@ -7784,7 +8226,7 @@ pub const Transformer = struct {
         head_tail_slot = .{};
         if (!head_tail_logged) {
             head_tail_logged = true;
-            log.info("[head-tail] head tail over the kept rows engaged: argmax over {d} rows mapped through latin_head_idx, suppression mask {s} (MLX_SERVE_HEAD_TAIL_OFF=1 restores the full-row argmax)\n", .{ head_tail_aux.kept, if (head_tail_aux.masked) "applied" else "none" });
+            log.info("[head-tail] head tail over the kept rows engaged: argmax over {d} rows mapped through latin_head_idx, suppression mask {s} (LESTO_HEAD_TAIL_OFF=1 restores the full-row argmax)\n", .{ head_tail_aux.kept, if (head_tail_aux.masked) "applied" else "none" });
         }
         return t;
     }
@@ -7962,7 +8404,7 @@ pub const Transformer = struct {
         // lazy astype nodes outlive their f32 sources in a way the
         // single-input form never exposed), and this is a diagnostic, not
         // shipped behaviour. Size the MoE share off the REAL forward
-        // (MLX_SERVE_DECODE_FWD_UBENCH) instead, which routes through the
+        // (LESTO_DECODE_FWD_UBENCH) instead, which routes through the
         // shipped kernels with real embeddings.
         const xsh = [_]c_int{ 1, 1, HID };
         const xb = self.allocator.alloc(f32, @intCast(HID)) catch return;
@@ -8393,157 +8835,6 @@ pub const Transformer = struct {
         return raw;
     }
 
-    /// Splice vision embeddings into text embeddings at image_token_id positions.
-    /// h: [B, seq_len, hidden] text embeddings
-    /// token_ids: [B, seq_len] original token IDs
-    /// vision_emb: [B, N_img, hidden] vision embeddings
-    /// Returns new h with vision embeddings replacing image token positions.
-    /// masked_scatter: replaces image token positions with vision features.
-    /// Matches Python reference: cumsum-based indexing into flattened source.
-    fn spliceVisionEmbeddings(self: *Transformer, h: mlx.mlx_array, token_ids: mlx.mlx_array, vision_emb: mlx.mlx_array, image_token_id: u32, audio_token_id: u32, video_token_id: u32, row_offset: usize) !mlx.mlx_array {
-        return spliceVisionRows(h, token_ids, vision_emb, image_token_id, audio_token_id, video_token_id, row_offset, self.s);
-    }
-
-    /// Scatter vision/audio embedding rows into `h` at placeholder-token
-    /// positions. `row_offset` is the number of placeholder tokens earlier
-    /// chunks of this prefill already consumed (chunked vision prefill): the
-    /// row lookup is a cumsum over THIS forward's mask, so the offset is what
-    /// keeps a chunk boundary inside an image from restarting the scatter at
-    /// row 0. Frees `h` and returns the spliced replacement.
-    pub fn spliceVisionRows(h: mlx.mlx_array, token_ids: mlx.mlx_array, vision_emb: mlx.mlx_array, image_token_id: u32, audio_token_id: u32, video_token_id: u32, row_offset: usize, s: mlx.mlx_stream) !mlx.mlx_array {
-        const h_shape = mlx.getShape(h);
-
-        // mask = token_ids is any placeholder id. Every modality splices through
-        // this one channel: the embedding tensor concatenates each item's rows
-        // in prompt order, so a single sequence-order scatter lands each row in
-        // its slot. An id of 0 is unset (an audio-only model has no image
-        // token), never token 0.
-        var mask_2d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mask_2d);
-        const ids_shape = mlx.getShape(token_ids);
-        try mlx.check(mlx.mlx_zeros(&mask_2d, ids_shape.ptr, ids_shape.len, .bool_, s));
-        for ([_]u32{ image_token_id, audio_token_id, video_token_id }) |extra_id| {
-            if (extra_id == 0) continue;
-            const extra_arr = mlx.mlx_array_new_int(@intCast(extra_id));
-            defer _ = mlx.mlx_array_free(extra_arr);
-            var extra_mask = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(extra_mask);
-            try mlx.check(mlx.mlx_equal(&extra_mask, token_ids, extra_arr, s));
-            var combined = mlx.mlx_array_new();
-            mlx.check(mlx.mlx_logical_or(&combined, mask_2d, extra_mask, s)) catch |e| {
-                _ = mlx.mlx_array_free(combined); // a failed op frees its own output
-                return e;
-            };
-            _ = mlx.mlx_array_free(mask_2d);
-            mask_2d = combined;
-        }
-
-        // Expand mask to [B, seq_len, hidden] via broadcast
-        const expand_shape = [_]c_int{ h_shape[0], h_shape[1], 1 };
-        var mask_3d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mask_3d);
-        try mlx.check(mlx.mlx_reshape(&mask_3d, mask_2d, &expand_shape, 3, s));
-
-        // Broadcast to full shape via logical and with ones
-        var mask_expanded = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mask_expanded);
-        {
-            var ones_h = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ones_h);
-            try mlx.check(mlx.mlx_ones(&ones_h, h_shape.ptr, 3, .bool_, s));
-            try mlx.check(mlx.mlx_multiply(&mask_expanded, mask_3d, ones_h, s));
-        }
-
-        // Flatten everything
-        const total = h_shape[0] * h_shape[1] * h_shape[2];
-        const flat_shape = [_]c_int{total};
-
-        var mask_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mask_flat);
-        try mlx.check(mlx.mlx_reshape(&mask_flat, mask_expanded, &flat_shape, 1, s));
-
-        // mask_int = mask_flat.astype(int32)
-        var mask_int = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mask_int);
-        try mlx.check(mlx.mlx_astype(&mask_int, mask_flat, .int32, s));
-
-        // indices = cumsum(mask_int, axis=0) - 1 + row_offset*hidden. The
-        // cumsum counts masked ELEMENTS of this forward (hidden consecutive
-        // per placeholder token); earlier chunks consumed row_offset rows of
-        // the flat source, i.e. row_offset*hidden elements.
-        var cumsum_arr = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cumsum_arr);
-        try mlx.check(mlx.mlx_cumsum(&cumsum_arr, mask_int, 0, false, true, s));
-        const elem_offset: i64 = @as(i64, @intCast(row_offset)) * @as(i64, @intCast(h_shape[2]));
-        const off_i = mlx.mlx_array_new_int(@intCast(elem_offset - 1));
-        defer _ = mlx.mlx_array_free(off_i);
-        var indices = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(indices);
-        try mlx.check(mlx.mlx_add(&indices, cumsum_arr, off_i, s));
-
-        // source = vision_emb.flatten()
-        const ve_shape = mlx.getShape(vision_emb);
-        const source_size = ve_shape[0] * ve_shape[1] * ve_shape[2];
-        const source_shape = [_]c_int{source_size};
-        var source_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(source_flat);
-        try mlx.check(mlx.mlx_reshape(&source_flat, vision_emb, &source_shape, 1, s));
-
-        // indices_mod = indices % source_size
-        const source_size_arr = mlx.mlx_array_new_int(source_size);
-        defer _ = mlx.mlx_array_free(source_size_arr);
-        var indices_mod = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(indices_mod);
-        try mlx.check(mlx.mlx_remainder(&indices_mod, indices, source_size_arr, s));
-
-        // aligned = source[indices_mod]
-        var aligned = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(aligned);
-        try mlx.check(mlx.mlx_take(&aligned, source_flat, indices_mod, s));
-
-        // Cast aligned to bf16 to match h
-        var aligned_bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(aligned_bf);
-        try mlx.check(mlx.mlx_astype(&aligned_bf, aligned, .bfloat16, s));
-
-        // input_flat = h.flatten()
-        var input_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(input_flat);
-        try mlx.check(mlx.mlx_reshape(&input_flat, h, &flat_shape, 1, s));
-
-        // result_flat = where(mask_flat, aligned_bf, input_flat)
-        var result_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(result_flat);
-        try mlx.check(mlx.mlx_where(&result_flat, mask_flat, aligned_bf, input_flat, s));
-
-        // Reshape back to [B, seq_len, hidden]
-        var result = mlx.mlx_array_new();
-        mlx.check(mlx.mlx_reshape(&result, result_flat, h_shape.ptr, 3, s)) catch |e| {
-            _ = mlx.mlx_array_free(result); // a failed op frees its own output
-            return e;
-        };
-        _ = mlx.mlx_array_free(h);
-        return result;
-    }
-
-    /// Apply vision embeddings to text embeddings during prefill.
-    /// Handles scaling and splicing at image_token_id positions.
-    /// Returns the (potentially modified) h; caller should replace their h with the result.
-    fn applyVisionEmbeddingsWith(self: *Transformer, ctx: *ForwardCtx, h: mlx.mlx_array, token_ids: mlx.mlx_array) !mlx.mlx_array {
-        const cfg = &self.config;
-        const h_shape = mlx.getShape(h);
-        // Only during prefill (seq_len > 1)
-        if (h_shape[1] <= 1) return h;
-        const ve = ctx.vision_embeddings orelse return h;
-        if (cfg.image_token_id == 0 and cfg.audio_token_id == 0 and cfg.video_token_id == 0) return h;
-
-        // Vision embeddings come out of the MultimodalEmbedder already in text-hidden space;
-        // mlx-vlm does NOT re-scale them by sqrt(hidden) the way text embeddings are scaled
-        // at LM embedding time. Splice directly - scaling here corrupts the MoE router's
-        // magnitude assumptions (visible as "please provide an image" responses on 26B MoE).
-        return self.spliceVisionEmbeddings(h, token_ids, ve, cfg.image_token_id, cfg.audio_token_id, cfg.video_token_id, ctx.vision_splice_offset);
-    }
-
     // ── Activation functions ──
 
     /// GELU approximate: dispatches to compiled (fused kernel) when available.
@@ -8798,24 +9089,24 @@ pub const Transformer = struct {
         return !moeShortPrefillOneEvalOff() and cfg.isMoe();
     }
 
-    /// MLX_SERVE_MOE_SHORT_PREFILL_ONE_EVAL_OFF=1 restores the mid-loop cadence on short MoE prefills.
+    /// LESTO_MOE_SHORT_PREFILL_ONE_EVAL_OFF=1 restores the mid-loop cadence on short MoE prefills.
     fn moeShortPrefillOneEvalOff() bool {
         const S = struct {
             var v: ?bool = null;
         };
         if (S.v) |b| return b;
-        S.v = std.c.getenv("MLX_SERVE_MOE_SHORT_PREFILL_ONE_EVAL_OFF") != null;
+        S.v = std.c.getenv("LESTO_MOE_SHORT_PREFILL_ONE_EVAL_OFF") != null;
         return S.v.?;
     }
 
-    /// MLX_SERVE_PREFILL_LAST_EVAL_SKIP_OFF=1 keeps the last layer's cadence eval on prefill chunks whose output nobody reads.
+    /// LESTO_PREFILL_LAST_EVAL_SKIP_OFF=1 keeps the last layer's cadence eval on prefill chunks whose output nobody reads.
     pub fn prefillLastEvalSkipOff() bool {
         const S = struct {
             var v: ?bool = null;
         };
         if (S.v) |b| return b;
-        S.v = std.c.getenv("MLX_SERVE_PREFILL_LAST_EVAL_SKIP_OFF") != null;
-        if (!S.v.?) log.info("[prefill-last-eval] the last layer's eval is skipped on prefill chunks whose output is unread (MLX_SERVE_PREFILL_LAST_EVAL_SKIP_OFF=1 keeps it)\n", .{});
+        S.v = std.c.getenv("LESTO_PREFILL_LAST_EVAL_SKIP_OFF") != null;
+        if (!S.v.?) log.info("[prefill-last-eval] the last layer's eval is skipped on prefill chunks whose output is unread (LESTO_PREFILL_LAST_EVAL_SKIP_OFF=1 keeps it)\n", .{});
         return S.v.?;
     }
 
@@ -8841,7 +9132,7 @@ pub const Transformer = struct {
     /// DEFAULT OFF - measured, not assumed. The mlxfast-challenge tree gets
     /// +9.7% from exactly this (their `DARKBLOOM_DECODE_ASYNC_STAGE`), but
     /// their worker cannot pipeline BETWEEN steps: its protocol is one token
-    /// per request, so the ladder is the only overlap it can buy. mlx-serve
+    /// per request, so the ladder is the only overlap it can buy. lesto
     /// already overlaps at the step boundary (`generate.zig`'s build-next →
     /// async_eval → resolve-pending), so the overlap is already collected and
     /// the ladder only adds submissions. Swept on NVFP4 / M4 Max,
@@ -8853,7 +9144,7 @@ pub const Transformer = struct {
     /// its own A/B on the arch in question. Exception: batched decode
     /// ships on (the batched-decode ladder stride).
     ///
-    /// `MLX_SERVE_DECODE_ASYNC_LADDER` picks the boundary set:
+    /// `LESTO_DECODE_ASYNC_LADDER` picks the boundary set:
     ///   unset / "0" / "off"  disabled (the shipped default; unset is every 4th layer on batched decode)
     ///   "auto"               every 8th layer
     ///   "<n>"                every n-th layer
@@ -8913,7 +9204,25 @@ pub const Transformer = struct {
         return if (scores + dequant > PREFILL_EVAL_TRANSIENT_BUDGET) 1 else default_cadence;
     }
 
-    fn prefillEvalCadenceFor(default_cadence: u32, cfg: *const ModelConfig, chunk_len: u64, total_kv: u64, kv_dequant: bool) u32 {
+    /// Global layers score and rebuild KV over the absolute context, even
+    /// when the sliding layers have already dropped most of those rows.
+    fn standardPrefillEvalCadence(cfg: *const ModelConfig, offset: usize, seq_len: c_int, kv_dequant: bool) u32 {
+        const head_dim = @max(cfg.head_dim, cfg.global_head_dim);
+        const chunk_len: u64 = @intCast(seq_len);
+        const std_eval_cadence = prefillEvalCadence(
+            EVAL_EVERY_N_LAYERS,
+            head_dim,
+            head_dim,
+            cfg.num_attention_heads,
+            @max(cfg.num_key_value_heads, cfg.num_global_key_value_heads),
+            chunk_len,
+            offset + chunk_len,
+            kv_dequant,
+        );
+        return std_eval_cadence;
+    }
+
+    pub fn prefillEvalCadenceFor(default_cadence: u32, cfg: *const ModelConfig, chunk_len: u64, total_kv: u64, kv_dequant: bool) u32 {
         return prefillEvalCadence(default_cadence, cfg.prefillScoreHeadDim(), cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads, chunk_len, total_kv, kv_dequant);
     }
 
@@ -8925,7 +9234,6 @@ pub const Transformer = struct {
             .cache = &self.cache,
             .moe_seq_offset = &self.moe_seq_offset,
             .capture_hidden = self.capture_hidden,
-            .vision_embeddings = self.vision_embeddings,
         };
     }
 
@@ -8982,7 +9290,7 @@ pub const Transformer = struct {
         return self.forwardWith(&ctx, token_ids);
     }
 
-    /// MLX_SERVE_TOPK_SCHEDULE=<k1>:<n>:<k2> a request's prompt and its first n one-token forwards route
+    /// LESTO_TOPK_SCHEDULE=<k1>:<n>:<k2> a request's prompt and its first n one-token forwards route
     /// to k1 experts per token, every later one-token forward to k2. A forward of more than one token after the prompt (a
     /// speculative verify) routes at the current count and is not counted. Unset or malformed: the config's experts per token throughout. One user at a time: batched decode
     /// and speculative verify share the count, so the schedule is for single-user serving.
@@ -9000,11 +9308,11 @@ pub const Transformer = struct {
                 else => {
                     // Only the thread that moves the state from 0 to 3 writes S.v, then publishes it with a release store.
                     if (S.state.cmpxchgStrong(0, 3, .acq_rel, .acquire) != null) continue;
-                    const parsed = parseTopKSchedule(if (std.c.getenv("MLX_SERVE_TOPK_SCHEDULE")) |r| std.mem.span(r) else "");
+                    const parsed = parseTopKSchedule(if (std.c.getenv("LESTO_TOPK_SCHEDULE")) |r| std.mem.span(r) else "");
                     if (parsed) |p| {
                         S.v = p;
                         S.state.store(2, .release);
-                        log.info("[topk-schedule] {d} experts for the prompt and the first {d} reply tokens, then {d} (MLX_SERVE_TOPK_SCHEDULE)\n", .{ p.k1, p.n, p.k2 });
+                        log.info("[topk-schedule] {d} experts for the prompt and the first {d} reply tokens, then {d} (LESTO_TOPK_SCHEDULE)\n", .{ p.k1, p.n, p.k2 });
                         return p;
                     }
                     S.state.store(1, .release);
@@ -9067,15 +9375,15 @@ pub const Transformer = struct {
     /// True while a probe injects counts, so its forwards never print or use up the verify's line.
     pub var topk_verify_advance_quiet: bool = false;
 
-    /// The off switch (MLX_SERVE_TOPK_SCHEDULE_VERIFY_ADVANCE_OFF=1): the verify never advances the count, as before.
+    /// The off switch (LESTO_TOPK_SCHEDULE_VERIFY_ADVANCE_OFF=1): the verify never advances the count, as before.
     pub fn topkVerifyAdvanceOff() bool {
         const S = struct {
             var v: ?bool = null;
         };
         if (S.v == null) {
-            const raw = std.c.getenv("MLX_SERVE_TOPK_SCHEDULE_VERIFY_ADVANCE_OFF");
+            const raw = std.c.getenv("LESTO_TOPK_SCHEDULE_VERIFY_ADVANCE_OFF");
             S.v = raw != null and std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "1");
-            if (!S.v.?) log.info("[topk-verify-advance] a speculative round's kept tokens advance the top-k schedule (MLX_SERVE_TOPK_SCHEDULE_VERIFY_ADVANCE_OFF=1 keeps the verify at the first k)\n", .{});
+            if (!S.v.?) log.info("[topk-verify-advance] a speculative round's kept tokens advance the top-k schedule (LESTO_TOPK_SCHEDULE_VERIFY_ADVANCE_OFF=1 keeps the verify at the first k)\n", .{});
         }
         return S.v.?;
     }
@@ -9551,15 +9859,11 @@ pub const Transformer = struct {
         const attn_scale: f32 = cfg.attnScale();
 
         var h = try self.embedding(token_ids);
-        // `h` is this function's until it is freed after the final norm (the vision splice frees its
-        // input only once it succeeded; residualTail updates it in place and leaves it valid on every exit).
+        // residualTail updates h in place and leaves it valid until the final norm.
         var h_owned = true;
         errdefer if (h_owned) {
             _ = mlx.mlx_array_free(h);
         };
-
-        // Splice vision embeddings at image_token_id positions (prefill only)
-        h = try self.applyVisionEmbeddingsWith(ctx, h, token_ids);
 
         const x_shape = mlx.getShape(h);
         const batch: c_int = x_shape[0];
@@ -9583,7 +9887,7 @@ pub const Transformer = struct {
         const none_mask = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(none_mask);
 
-        const total_kv: c_int = @as(c_int, @intCast(offset)) + seq_len;
+        const total_kv = ctx.cache.slidingForwardLen(cfg, @as(c_int, @intCast(offset)) + seq_len, seq_len);
         var local_prefill_mask = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(local_prefill_mask);
         var local_decode_mask = mlx.mlx_array_new();
@@ -9600,6 +9904,7 @@ pub const Transformer = struct {
         // kernel masks from geometry alone - so pads bring the band back to
         // an explicit array. `prefill_mask_add` is null on every serving path.
         const band_in_kernel = sliding.band_in_kernel and ctx.prefill_mask_add == null;
+        if (cfg.sliding_ring and seq_len >= FUSED256_MIN_Q_LEN and !band_in_kernel) return error.SlidingRingBandDeclined;
 
         if (cfg.has_sliding_window) {
             const sw: c_int = @intCast(cfg.sliding_window);
@@ -9629,53 +9934,15 @@ pub const Transformer = struct {
             }
         }
 
-        // Eval cadence: drop to per-layer when this chunk's score/dequant
-        // transients are large (unfused head_dim > 128 at long ctx, or a
-        // quantized cache's dense rebuild) - see prefillEvalCadence.
-        const std_eval_cadence = prefillEvalCadence(
-            EVAL_EVERY_N_LAYERS,
-            @max(hd, ghd),
-            @max(hd, ghd),
-            h_count,
-            @max(kv_h, gkv_h),
-            @intCast(seq_len),
-            @intCast(total_kv),
-            ctx.cache.config.scheme != .off,
-        );
+        const std_eval_cadence = standardPrefillEvalCadence(cfg, offset, seq_len, ctx.cache.config.scheme != .off);
 
         // Gemma 4 PLE: compute per-layer input embeddings once before the layer loop.
-        // For vision: zero out image token IDs before PLE (reference: text_mask = ~image_mask).
         var ple_input: ?mlx.mlx_array = null;
         defer {
             if (ple_input) |p| _ = mlx.mlx_array_free(p);
         }
         if (cfg.hidden_size_per_layer_input > 0) {
-            if (ctx.vision_embeddings != null and cfg.image_token_id > 0) {
-                // Zero out image tokens: per_layer_inputs_tokens = where(text_mask, ids, zeros)
-                const img_id = mlx.mlx_array_new_int(@intCast(cfg.image_token_id));
-                defer _ = mlx.mlx_array_free(img_id);
-                var img_mask = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(img_mask);
-                try mlx.check(mlx.mlx_equal(&img_mask, token_ids, img_id, self.s));
-                // text_mask = NOT image_mask (invert: 1 where text, 0 where image)
-                var text_mask_int = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(text_mask_int);
-                try mlx.check(mlx.mlx_astype(&text_mask_int, img_mask, .int32, self.s));
-                var ones_int = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(ones_int);
-                const ones_s = [_]c_int{ batch, seq_len };
-                try mlx.check(mlx.mlx_ones(&ones_int, &ones_s, 2, .int32, self.s));
-                var text_mask = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(text_mask);
-                try mlx.check(mlx.mlx_subtract(&text_mask, ones_int, text_mask_int, self.s));
-                // ple_ids = token_ids * text_mask (zeros at image positions)
-                var ple_ids = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(ple_ids);
-                try mlx.check(mlx.mlx_multiply(&ple_ids, token_ids, text_mask, self.s));
-                ple_input = try self.computePLEInput(ple_ids, h, batch, seq_len);
-            } else {
-                ple_input = try self.computePLEInput(token_ids, h, batch, seq_len);
-            }
+            ple_input = try self.computePLEInput(token_ids, h, batch, seq_len);
         }
 
         var dt = mlx.DtypeTrace.begin("standard", h, if (self.layers.len > 0) self.layers[0].q_w else null);
@@ -9896,7 +10163,7 @@ pub const Transformer = struct {
                     // Global layers: full attention, no mask (defaults).
                 } else if (blk: {
                     const check_layer = if (is_kv_shared) lw.kv_source.? else li;
-                    break :blk @as(c_int, @intCast(ctx.cache.seqLen(check_layer))) <= sw;
+                    break :blk @as(c_int, @intCast(ctx.cache.residentLen(check_layer))) <= sw;
                 }) {
                     // Within window: no mask needed (defaults).
                 } else {
@@ -9980,7 +10247,7 @@ pub const Transformer = struct {
                 // would band-mask a layer that has no band at all).
                 if (is_prefill and cfg.has_sliding_window and ctx.prefill_mask_add == null) {
                     // Sliding-window prefill: the band mask runs in-kernel.
-                    if (try fusedSdpa256Prefill(self.s, q_rope, full_k, full_v, attn_scale, @intCast(cfg.sliding_window))) |fused| {
+                    if (try slidingBandPrefill(cfg, self.s, q_rope, full_k, full_v, attn_scale)) |fused| {
                         _ = mlx.mlx_array_free(attn_out);
                         attn_out = fused;
                         fused_done = true;
@@ -10304,7 +10571,10 @@ pub const Transformer = struct {
 
                 // Affine-8: one stacked quantize then per-slot writes; other schemes keep per-slot update.
                 var cache_buf: [MAX_BATCH_ROWS]*KVCache = undefined;
-                for (ctxs, 0..) |slot_ctx, i| cache_buf[i] = slot_ctx.cache;
+                for (ctxs, 0..) |slot_ctx, i| {
+                    cache_buf[i] = slot_ctx.cache;
+                    if (li == 0) slot_ctx.cache.configureSlidingRing(cfg);
+                }
                 try KVCache.appendFromStacked(
                     own_k_rope,
                     own_v_t,
@@ -10729,21 +10999,15 @@ pub const Transformer = struct {
         var pclk: ProfClock = if (prof_on) ProfClock.init() else undefined;
 
         var h = try self.embedding(token_ids);
-        {
-            errdefer _ = mlx.mlx_array_free(h);
-
-            // Splice vision embeddings at image_token_id positions (prefill only)
-            h = try self.applyVisionEmbeddingsWith(ctx, h, token_ids);
-        }
 
         const x_shape = mlx.getShape(h);
         const batch: c_int = x_shape[0];
         const seq_len: c_int = x_shape[1];
         const is_prefill = seq_len > 1;
         // The layer tail's residual seams: always at one row; on a short k-row forward (a drafter verify) too with
-        // MLX_SERVE_VERIFY_SEAMS=1. The seam kernel is bit-identical to the composed norms and adds at any row count.
+        // LESTO_VERIFY_SEAMS=1. The seam kernel is bit-identical to the composed norms and adds at any row count.
         const tail_seams = !is_prefill or (batch == 1 and seq_len <= VERIFY_SEAMS_MAX_ROWS and verifySeamsOn(ctx.drafter_verify_on_moe));
-        const prof = prof_on and (seq_len == 1 or std.c.getenv("MLX_SERVE_DECODE_FWD_UBENCH") != null);
+        const prof = prof_on and (seq_len == 1 or std.c.getenv("LESTO_DECODE_FWD_UBENCH") != null);
         if (prof) {
             try mlx.check(mlx.mlx_array_eval(h));
             decode_prof.embed_ns += pclk.lap();
@@ -10761,10 +11025,10 @@ pub const Transformer = struct {
         var local_decode_mask = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(local_decode_mask);
 
+        const total_kv = ctx.cache.slidingForwardLen(cfg, @as(c_int, @intCast(offset)) + seq_len, seq_len);
+        const sliding = slidingViewFor(cfg, total_kv, seq_len);
         if (cfg.has_sliding_window) {
             const sw: c_int = @intCast(cfg.sliding_window);
-            const total_kv: c_int = @as(c_int, @intCast(offset)) + seq_len;
-            const sliding = slidingViewFor(cfg, total_kv, seq_len);
             if (is_prefill) {
                 // Skipped when the fused hd-256 kernel band-masks in-kernel
                 // (the mask itself is chunk x kv_len - GBs at long ctx);
@@ -10803,11 +11067,11 @@ pub const Transformer = struct {
             };
             if (!Once.logged) {
                 Once.logged = true;
-                log.info("[moe] short prefill runs one eval for the layer loop: seq={d} (MLX_SERVE_MOE_SHORT_PREFILL_ONE_EVAL_OFF=1 restores the cadence)\n", .{seq_len});
+                log.info("[moe] short prefill runs one eval for the layer loop: seq={d} (LESTO_MOE_SHORT_PREFILL_ONE_EVAL_OFF=1 restores the cadence)\n", .{seq_len});
             }
         }
 
-        // DIAGNOSTIC (MLX_SERVE_LAYER_CAP=N): run only the first N layers, so a
+        // DIAGNOSTIC (LESTO_LAYER_CAP=N): run only the first N layers, so a
         // ms-vs-N sweep separates the forward's per-layer slope from its fixed
         // cost. Every layer that runs does its complete real work, so the slope
         // is a marginal cost, not an ablation artifact.
@@ -10819,6 +11083,10 @@ pub const Transformer = struct {
         };
         defer if (self.rht) |reg| reg.dropMemo();
         const n_layers = layerCap(cfg.num_hidden_layers);
+        if (ctx.dense_prompt) |p| {
+            const skip: usize = @intFromBool(ctx.prefill_output_unused and !prefillLastEvalSkipOff());
+            p.startChunk(@intCast(seq_len), n_layers -| skip);
+        }
         for (0..n_layers) |layer_idx| {
             const li: u32 = @intCast(layer_idx);
             const lw = &ml[layer_idx];
@@ -10831,7 +11099,7 @@ pub const Transformer = struct {
 
             // Attention
             const attn_out = switch (lw.attn) {
-                .full => |fa| try self.gemma4MoeAttnWith(ctx, normed, &fa, li, @intCast(offset), batch, seq_len, is_prefill, &local_prefill_mask, local_decode_mask),
+                .full => |fa| try self.gemma4MoeAttnWith(ctx, normed, &fa, li, @intCast(offset), batch, seq_len, is_prefill, sliding, &local_prefill_mask, local_decode_mask),
             };
             defer _ = mlx.mlx_array_free(attn_out);
             row_probe.keep(.o_proj, 1, attn_out);
@@ -10846,7 +11114,9 @@ pub const Transformer = struct {
                 .full => |*nfa| nfa.qkv.w,
             } else .{ .ctx = null };
             defer self.prefetch_next_qkv = .{ .ctx = null };
-            h = try self.gemma4MoeLayerTail(h, attn_out, lw, next_norm, &carried_normed, tail_seams);
+            const last_unread = layer_idx + 1 == layerCap(cfg.num_hidden_layers) and ctx.prefill_output_unused and !prefillLastEvalSkipOff();
+            const dense_prompt = if (last_unread) null else ctx.dense_prompt;
+            h = try self.gemma4MoeLayerTail(h, attn_out, lw, next_norm, &carried_normed, tail_seams, dense_prompt, layer_idx);
             row_probe.keep(.out, 1, h);
 
             if (prof) {
@@ -10862,7 +11132,6 @@ pub const Transformer = struct {
                 }
             }
 
-            const last_unread = layer_idx + 1 == layerCap(cfg.num_hidden_layers) and ctx.prefill_output_unused and !prefillLastEvalSkipOff();
             if (is_prefill and !last_unread and (if (moe_short_no_cadence) moePrefillEvalCadenceApplies(seq_len) else prefillEvalCadenceApplies(seq_len)) and ((layer_idx + 1) % moe_eval_cadence == 0 or layer_idx + 1 == layerCap(cfg.num_hidden_layers))) {
                 try evalCadencePoint(h);
             } else if (ctx.pipeline_build > 0 and (layer_idx + 1) % ctx.pipeline_build == 0 and layer_idx + 1 < n_layers) {
@@ -10963,7 +11232,7 @@ pub const Transformer = struct {
     /// input norms, and the feed-forward seam folds the two post-norms, the
     /// combine norm, the scalar and `next_norm` - handed back through
     /// `carried` so the next layer skips its input norm.
-    /// Row-exact verify MoE (MLX_SERVE_VERIFY_ROW_MOE, on by default in a drafter verify on the MoE target): a 2-to-8-row block at batch 1 runs the
+    /// Row-exact verify MoE (LESTO_VERIFY_ROW_MOE, on by default in a drafter verify on the MoE target): a 2-to-8-row block at batch 1 runs the
     /// routed experts one row at a time through the one-row decode path (its router kernel, its expert kernels, the
     /// seam's router norm sliced to the row), so every row computes the bits one-row decode computes. Null when off
     /// or outside that shape; the caller keeps the block path.
@@ -10971,7 +11240,7 @@ pub const Transformer = struct {
     /// 2..8-row projections (row-exact qmv, so each row equals its one-row product), each row's routing kernel at its own
     /// top-k with the shared gate folded in (one decode row's arm), then one multi-token affine-4 dispatch pair
     /// (moe_affine4.decodeRowsAct) for the routed experts and the gated shared sum. Null (the caller keeps one moeMLP2 per
-    /// row) outside the one-row decode arm it mirrors, or without MLX_SERVE_VERIFY_ROW_QMM=1.
+    /// row) outside the one-row decode arm it mirrors, or without LESTO_VERIFY_ROW_QMM=1.
     fn moeRowsBatched(self: *Transformer, expert_x: mlx.mlx_array, router_normed: mlx.mlx_array, mw: *const MoeMlpWeights, rows: c_int, sch_opt: ?TopKSchedule) !?mlx.mlx_array {
         if (verifyRowMoeFusedOff() or !verifyRowQmm()) return null;
         const cfg = &self.config;
@@ -10985,9 +11254,9 @@ pub const Transformer = struct {
         if (mw.per_expert_scale != null and kvProjectionReuseOff()) return null;
         if (dispatchProbeCount() != 0) return null;
         // The multi-row router and shared projections equal one row's product only on the qmatmulBits path: no pack
-        // kernel ahead of it (Hadamard, ternary, int8), and no simd_qmm on the one-row side (MLX_SERVE_SIMD_QMM_DECODE=1).
+        // kernel ahead of it (Hadamard, ternary, int8), and no simd_qmm on the one-row side (LESTO_SIMD_QMM_DECODE=1).
         if (self.rht != null or self.ternary_2bit or self.int8_cache != null) return null;
-        if (simdQmmDecodeMinRows(std.c.getenv("MLX_SERVE_SIMD_QMM_DECODE"), verifyQmmTile()) == 1) return null;
+        if (simdQmmDecodeMinRows(std.c.getenv("LESTO_SIMD_QMM_DECODE"), verifyQmmTile()) == 1) return null;
         const dt = mlx.mlx_array_dtype(expert_x);
         if (dt != .bfloat16 and dt != .float16) return null;
         const xs = mlx.getShape(expert_x);
@@ -11024,7 +11293,7 @@ pub const Transformer = struct {
             if (gl[i].ctx != null) _ = mlx.mlx_array_free(gl[i]);
         };
         const strides = [_]c_int{ 1, 1, 1 };
-        // Lab row 175dr3vrt (MLX_SERVE_VERIFY_ROUTER_ROWS, on by default in a drafter's verify on the MoE target): every row's router matmul and top-k in one dispatch of
+        // Lab row 175dr3vrt (LESTO_VERIFY_ROUTER_ROWS, on by default in a drafter's verify on the MoE target): every row's router matmul and top-k in one dispatch of
         // the one-row router kernel's arithmetic, one threadgroup a row (routerQmv8TopKRows), when the rows share one count,
         // no gate logit is folded and no row probe captures; the per-row loop below otherwise.
         if (!folded and verifyRouterRows() and !row_probe.on and !routerQmv8Off() and qp.mode == .affine and qp.bits == 8) batched: {
@@ -11045,7 +11314,7 @@ pub const Transformer = struct {
             if (mlx.mlx_array_dtype(got.scores) != dt) break :batched;
             if (!verify_router_rows_logged) {
                 verify_router_rows_logged = true;
-                log.info("[verify-router-rows] a {d}-row block routes every row in one router dispatch, one threadgroup a row (MLX_SERVE_VERIFY_ROUTER_ROWS=1)\n", .{rows});
+                log.info("[verify-router-rows] a {d}-row block routes every row in one router dispatch, one threadgroup a row (LESTO_VERIFY_ROUTER_ROWS=1)\n", .{rows});
             }
             var inds2 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(inds2);
@@ -11059,7 +11328,7 @@ pub const Transformer = struct {
             defer _ = mlx.mlx_array_free(x2);
             try mlx.check(mlx.mlx_reshape(&x2, expert_x, &.{ rows, hidden }, 2, self.s));
             const Bank = moe_affine4.Bank;
-            const y2 = (try moe_affine4.decodeRowsAct(self.s, x2, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, mw.bank_views, null, inds2, scores2, bks[0..n], table, gate_qp.group_size, use_gelu, mw.per_expert_scale)) orelse return null;
+            const y2 = (try moe_affine4.decodeRowsAct(self.s, x2, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, null, inds2, scores2, bks[0..n], table, gate_qp.group_size, use_gelu, mw.per_expert_scale)) orelse return null;
             defer _ = mlx.mlx_array_free(y2);
             var out = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(out);
@@ -11199,7 +11468,7 @@ pub const Transformer = struct {
         try mlx.check(mlx.mlx_reshape(&x2, expert_x, &.{ rows, hidden }, 2, self.s));
 
         const Bank = moe_affine4.Bank;
-        const y2 = (try moe_affine4.decodeRowsAct(self.s, x2, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, mw.bank_views, if (folded) .{ .down = sd2, .logit = glog } else null, inds2, scores2, ks[0..n], table, gate_qp.group_size, use_gelu, mw.per_expert_scale)) orelse return null;
+        const y2 = (try moe_affine4.decodeRowsAct(self.s, x2, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, if (folded) .{ .down = sd2, .logit = glog } else null, inds2, scores2, ks[0..n], table, gate_qp.group_size, use_gelu, mw.per_expert_scale)) orelse return null;
         defer _ = mlx.mlx_array_free(y2);
         var out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out);
@@ -11236,7 +11505,7 @@ pub const Transformer = struct {
         if (try self.moeRowsBatched(expert_x, router_normed, mw, rows, sch_opt)) |y| {
             if (!verify_row_moe_logged) {
                 verify_row_moe_logged = true;
-                log.info("[verify-row-moe] a {d}-row block runs the routed experts as one decode row each, in one multi-token dispatch (MLX_SERVE_VERIFY_ROW_MOE_FUSED=0 restores one moeMLP2 per row; MLX_SERVE_VERIFY_ROW_MOE=0 restores the block path)\n", .{rows});
+                log.info("[verify-row-moe] a {d}-row block runs the routed experts as one decode row each, in one multi-token dispatch (LESTO_VERIFY_ROW_MOE_FUSED=0 restores one moeMLP2 per row; LESTO_VERIFY_ROW_MOE=0 restores the block path)\n", .{rows});
             }
             return y;
         }
@@ -11283,12 +11552,22 @@ pub const Transformer = struct {
         try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 1, self.s));
         if (!verify_row_moe_logged) {
             verify_row_moe_logged = true;
-            log.info("[verify-row-moe] a {d}-row block runs the routed experts one decode row at a time (MLX_SERVE_VERIFY_ROW_MOE=0 restores the block path)\n", .{rows});
+            log.info("[verify-row-moe] a {d}-row block runs the routed experts one decode row at a time (LESTO_VERIFY_ROW_MOE=0 restores the block path)\n", .{rows});
         }
         return out;
     }
 
-    fn gemma4MoeLayerTail(self: *Transformer, h_in: mlx.mlx_array, attn_out: mlx.mlx_array, lw: *const MoeLayerWeights, next_norm: mlx.mlx_array, carried: *?mlx.mlx_array, fused: bool) !mlx.mlx_array {
+    fn gemma4MoeLayerTail(
+        self: *Transformer,
+        h_in: mlx.mlx_array,
+        attn_out: mlx.mlx_array,
+        lw: *const MoeLayerWeights,
+        next_norm: mlx.mlx_array,
+        carried: *?mlx.mlx_array,
+        fused: bool,
+        prompt: ?*dense_ne.Prompt,
+        layer: usize,
+    ) !mlx.mlx_array {
         var h = h_in;
         const none = mlx.mlx_array{ .ctx = null };
         const eps = self.rms_eps_arr;
@@ -11334,15 +11613,26 @@ pub const Transformer = struct {
         row_probe.keep(.mid, 1, h);
 
         // Shared expert: pre_ff_norm → mlp → post_ff_norm_1
-        const shared_out = if (lw.shared_mlp) |smlp|
+        // Preserve the usual lazy graph (including its construction order)
+        // unless a prediction actually took ownership of this layer.
+        // A cancelled load or call exits here with the residual still owned.
+        errdefer if (prompt != null) {
+            _ = mlx.mlx_array_free(h);
+        };
+        const submitted = if (prompt) |p| try p.submit(layer, shared_in) else false;
+        var shared_out = if (submitted)
+            none
+        else if (lw.shared_mlp) |smlp|
             try self.denseMLP(shared_in, &smlp)
         else
             try self.denseMLP(shared_in, &(switch (lw.mlp) {
                 .dense => |dw| dw,
                 .moe => unreachable,
             }));
-        defer _ = mlx.mlx_array_free(shared_out);
-        row_probe.keep(.shared, 1, shared_out);
+        defer if (shared_out.ctx != null) {
+            _ = mlx.mlx_array_free(shared_out);
+        };
+        if (!submitted) row_probe.keep(.shared, 1, shared_out);
 
         // Routed experts: router gets raw residual, experts get pre_ff_norm_2(residual)
         const expert_out = switch (lw.mlp) {
@@ -11355,6 +11645,11 @@ pub const Transformer = struct {
             .dense => |*dw| try self.denseMLP(expert_in, dw),
         };
         defer _ = mlx.mlx_array_free(expert_out);
+        if (submitted) {
+            shared_out = (try prompt.?.resolve(expert_out, self.s)) orelse
+                try self.denseMLP(shared_in, &lw.shared_mlp.?);
+            row_probe.keep(.shared, 1, shared_out);
+        }
         row_probe.keep(.experts, 1, expert_out);
 
         const scalar = lw.layer_scalar;
@@ -11440,47 +11735,6 @@ pub const Transformer = struct {
         return self.forwardWith(&ctx, token_ids);
     }
 
-    // ── Full Attention for MoE models (with optional output gate) ──
-
-    // ── Hyper-connection trunk attention (per-layer heads, YaRN/default RoPE, softplus gate) ──
-    // Full-attention layers: 48 Q-heads, YaRN RoPE (theta 5e5, partial 0.5),
-    // no sliding window. Sliding layers: 72 Q-heads, default RoPE (theta 1e4,
-    // full rotary), 512-window mask. KV heads uniform (8). Per-head QK RMS-norm
-    // before RoPE (the trunk's pattern); softplus per-head output gate before o_proj.
-    // Mirrors gemma4MoeAttnWith's sliding-mask plumbing (head_dim 128 → no
-    // fused hd-256 kernel). Reference: the trunk's upstream attention module.
-    /// Concatenated q/k/v for `layer`, built on first use. Null when the fusion
-    /// is off or the weights cannot be joined - the caller keeps three matmuls.
-    fn fusedQkvFor(self: *Transformer, fa: *const FullAttnWeights, layer: u32) !?*const FusedQkv {
-        if (!fusedQkvEnabled()) return null;
-        if (self.rht != null) return null; // a fused copy would bypass the per-weight rotation
-        if (self.qkv_fused == null) {
-            const slots = try self.allocator.alloc(?FusedQkv, self.config.num_hidden_layers);
-            @memset(slots, null);
-            self.qkv_fused = slots;
-        }
-        const slots = self.qkv_fused.?;
-        if (layer >= slots.len) return null;
-        if (slots[layer]) |*f| return f;
-        const in_dim = lastDim(fa.q_w);
-        const built = try buildFusedQkv(
-            self.s,
-            fa,
-            self.quantParamsHinted(fa.q_w, fa.q_s, in_dim),
-            self.quantParamsHinted(fa.k_w, fa.k_s, in_dim),
-            self.quantParamsHinted(fa.v_w, fa.v_s, in_dim),
-        );
-        if (built) |f| {
-            slots[layer] = f;
-            if (!fused_qkv_engaged) {
-                fused_qkv_engaged = true;
-                log.info("[attn] fused QKV projection engaged: q={d} k={d} v={d}\n", .{ f.q_out, f.k_out, f.v_out });
-            }
-            return &slots[layer].?;
-        }
-        return null;
-    }
-
     /// The angle row for `offset` in the given rope family, rebuilt when the
     /// offset moves (per decode token: 38-of-40 layers hit the cache).
     fn qkAngleFor(self: *Transformer, family: usize, rd: c_int, base: mlx.mlx_optional_float, freqs: mlx.mlx_array, offset: c_int, mscale: f32) !mlx.mlx_array {
@@ -11511,68 +11765,6 @@ pub const Transformer = struct {
         return slot.arr;
     }
 
-    /// Side copy for a dense attention weight, built on first decode use and
-    /// cached by the weight's ctx pointer (an ineligible weight caches its
-    /// refusal so the probe runs once). `layer` picks the copy's quantization:
-    /// int8-g32 affine for the body, real nvfp4-g16 for the tail (see
-    /// `attnDqUseNvfp4`) - each weight belongs to exactly one layer, so the
-    /// pointer-keyed cache stays mode-stable.
-    fn attnDqFor(self: *Transformer, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, in_dim: ?u32, layer: u32) !?AttnDqCopy {
-        const key = @intFromPtr(w.ctx orelse return null);
-        if (self.attn_dq.get(key)) |slot| return slot;
-        // An 8-bit affine weight is requantized from its dequantized values,
-        // and only to nvfp4: an int8 copy of it would read the same bytes.
-        var dense = mlx.mlx_array{ .ctx = null };
-        defer if (dense.ctx != null) {
-            _ = mlx.mlx_array_free(dense);
-        };
-        if (sc.ctx != null) {
-            const qp = self.quantParamsHinted(w, sc, in_dim);
-            if (qp.mode == .affine and qp.bits == 8) dense = try denseFromAffine8(self.s, w, sc, bi, qp.group_size);
-        }
-        const src = if (dense.ctx != null) dense else w;
-        const wsh = mlx.getShape(src);
-        if (!decodeAttnQuantEligible(wsh, mlx.mlx_array_dtype(src), sc.ctx != null and dense.ctx == null)) {
-            try self.attn_dq.put(self.allocator, key, null);
-            log.debug("[decode-attn-quant] declined a projection: shape/dtype ineligible\n", .{});
-            return null;
-        }
-        const nvfp4 = dense.ctx != null or attnDqUseNvfp4(layer, @intCast(self.config.num_hidden_layers), attnDqNvfp4FromEnv());
-        const copy = (try buildAttnDqCopy(self.s, src, nvfp4)) orelse {
-            try self.attn_dq.put(self.allocator, key, null);
-            return null;
-        };
-        try self.attn_dq.put(self.allocator, key, copy);
-        if (!attn_dq_engaged) {
-            attn_dq_engaged = true;
-            log.info("[decode-attn-quant] engaged: dense attention projections -> int8 g32 side copies (decode-only, lossy; --no-decode-attn-quant restores dense)\n", .{});
-        }
-        if (nvfp4 and !attn_dq_nvfp4_engaged) {
-            attn_dq_nvfp4_engaged = true;
-            const nl: u32 = @intCast(self.config.num_hidden_layers);
-            const from: i64 = attnDqNvfp4FromEnv() orelse @intCast((nl * 4) / 5);
-            log.info("[decode-attn-quant] nvfp4-g16 tail engaged from layer {d}/{d} (MLX_SERVE_DECODE_ATTN_QUANT_NVFP4_FROM=off restores int8-only)\n", .{ from, nl });
-        }
-        return copy;
-    }
-
-    /// Attention projection with the decode-only requant fast path.
-    /// `decode_shape` is the caller's `batch == 1 and !is_prefill` - serial
-    /// decode AND spec-verify forwards route here (a verify that read dense
-    /// weights would score drafts against a different distribution than the
-    /// decode steps produced them from, making PLD-on vs PLD-off diverge at
-    /// temp 0); prefill and batched forwards keep the dense weight.
-    inline fn attnProj(self: *Transformer, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, decode_shape: bool, layer: u32) !mlx.mlx_array {
-        if (decode_shape and (sc.ctx == null or attnDqRequantEnabled()) and decodeAttnQuantEnabled()) {
-            // A build failure falls back to the dense weight, never errors the
-            // request out.
-            if (self.attnDqFor(w, sc, bi, lastDim(x), layer) catch null) |dq| {
-                return qmatmulBits(x, dq.w, dq.s, dq.b, dq.bits, dq.group_size, dq.mode, self.s);
-            }
-        }
-        return self.qmatmul(x, w, sc, bi);
-    }
-
     // ── Gemma 4 Full Attention for MoE layers ──
     // Handles dual head dims, v_norm, sliding window, per-layer RoPE.
 
@@ -11586,6 +11778,7 @@ pub const Transformer = struct {
         batch: c_int,
         seq_len: c_int,
         is_prefill: bool,
+        sliding: SlidingView,
         // Pointer: the caller may have SKIPPED the eager sliding-mask build
         // (fused hd-256 kernel expected to band-mask in-kernel); if a per-call
         // check declines, the mask is built here once and cached back.
@@ -11677,7 +11870,7 @@ pub const Transformer = struct {
         };
         var kv_in_place_written = false;
         // A block of 2 to VERIFY_BLOCK_MAX_ROWS rows (a draft verify) takes the same fused kernel unless
-        // MLX_SERVE_VERIFY_BLOCK_QK_OFF=1, and its in-place K/V write unless MLX_SERVE_VERIFY_BLOCK_KV_OFF=1.
+        // LESTO_VERIFY_BLOCK_QK_OFF=1, and its in-place K/V write unless LESTO_VERIFY_BLOCK_KV_OFF=1.
         if (verifyBlockQkRows(batch, seq_len) and (cur_hd == 256 or (cur_hd == 512 and !seamRouterNormOff())) and vnw_opt != null and self.rms_eps_arr.ctx != null and qkNormRopeFusedEnabled()) blk: {
             const family: usize = if (is_global) 1 else 0;
             const angles = self.qkAngleRowsFor(family, rope_dims, rope_base, rope_freqs, offset, seq_len, 1.0, rope_scale) catch break :blk;
@@ -11743,7 +11936,6 @@ pub const Transformer = struct {
         // full attention on every sliding layer. The masks below are built at
         // `sliding.kv_len` to match; when the fused hd-256 kernel owns the
         // band it declines the trim and `sliding.kv_len == total_kv`.
-        const sliding = slidingViewFor(cfg, offset + seq_len, seq_len);
         const max_kv: u32 = if (is_global) 0 else sliding.span;
         var kv_view = if (kv_in_place_written) try ctx.cache.kvInPlaceCommit(layer, q_rope, self.s, max_kv, @intCast(seq_len)) else try ctx.cache.update(layer, k_rope, v_t, self.s, max_kv);
         if (kv_in_place_written) kvInPlaceLogOnce(cur_hd);
@@ -11770,7 +11962,7 @@ pub const Transformer = struct {
             }
         } else {
             const sw: c_int = @intCast(cfg.sliding_window);
-            const total_kv: c_int = offset + seq_len;
+            const total_kv: c_int = @intCast(ctx.cache.residentLen(layer));
             var row_sdpa: ?mlx.mlx_array = null;
             if (is_prefill and batch == 1 and seq_len >= 2 and seq_len <= VERIFY_BLOCK_MAX_ROWS and verifyRowAttn() and row_exact_verify) {
                 // Row-exact verify: each row runs the one-row decode step's own attention call.
@@ -11802,7 +11994,7 @@ pub const Transformer = struct {
                 // A 2-to-8-row block on a head-dim-512 global layer: MLX's vector kernel with its in-kernel causal
                 // test (bottom-right, so the block's row i reads keys up to offset + i), as the one-row decode
                 // step uses, instead of the composed fallback MLX picks for d512 at more than one query.
-                // MLX_SERVE_VERIFY_BLOCK_SDPA_OFF=1 restores that.
+                // LESTO_VERIFY_BLOCK_SDPA_OFF=1 restores that.
                 _ = mlx.mlx_lesto_sdpa_d512_multi_query(true);
                 const rc = mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "causal", none_mask, .{ .ctx = null }, false, self.s);
                 _ = mlx.mlx_lesto_sdpa_d512_multi_query(false);
@@ -11823,7 +12015,7 @@ pub const Transformer = struct {
                 }
             } else if (is_prefill) {
                 // Sliding-window prefill: band mask runs in-kernel when fused.
-                if (try fusedSdpa256Prefill(self.s, q_rope, full_k, full_v, attn_scale, sw)) |fused| {
+                if (try slidingBandPrefill(cfg, self.s, q_rope, full_k, full_v, attn_scale)) |fused| {
                     _ = mlx.mlx_array_free(attn_out);
                     attn_out = fused;
                 } else {
@@ -11835,8 +12027,13 @@ pub const Transformer = struct {
                     try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "array", local_prefill_mask.*, .{ .ctx = null }, false, self.s));
                 }
             } else if (is_global) {
-                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
-            } else if (@as(c_int, @intCast(ctx.cache.seqLen(layer))) <= sw) {
+                if (try decode_attn_onerow.sdpa(self.s, q_rope, full_k, full_v, attn_scale, &gpuArchitecture)) |out| {
+                    _ = mlx.mlx_array_free(attn_out);
+                    attn_out = out;
+                } else {
+                    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
+                }
+            } else if (total_kv <= sw) {
                 try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
             } else {
                 try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "array", local_decode_mask, .{ .ctx = null }, false, self.s));
@@ -11954,10 +12151,10 @@ pub const Transformer = struct {
     }
 
     /// Whether a joined row group (Q|K|V, Q|K, gate|up) runs as one matmul at this width. Off the decode-lanes switch:
-    /// one row only. Under MLX_SERVE_DECODE_LANES: 1 to 3 rows when the verify lanes take the joined shape, and never
+    /// one row only. Under LESTO_DECODE_LANES: 1 to 3 rows when the verify lanes take the joined shape, and never
     /// otherwise, so every weight makes the same choice at one row and at the verify's widths: the lanes' K parts
     /// follow N, so a joined matmul and its separate parts reduce in different orders.
-    /// Under MLX_SERVE_VERIFY_QMV_ROWS (C14, lanes off), also 2 and 3 rows of a row-exact verify when the joined shape is
+    /// Under LESTO_VERIFY_QMV_ROWS (C14, lanes off), also 2 and 3 rows of a row-exact verify when the joined shape is
     /// one C9's lanes serve, so the verify runs the joined shapes C9 runs; its kernel keeps each output's one-row qmv
     /// reduction, which does not depend on N, so the joined verify still matches one-row decode.
     fn joinedServes(self: *const Transformer, rows: c_int, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) bool {
@@ -12014,10 +12211,10 @@ pub const Transformer = struct {
                 try mlx.check(mlx.mlx_fast_rms_norm(&normed, router_x, rs, cfg.rms_norm_eps, self.s));
             }
             const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(normed));
-            break :blk try qmatmulBits(normed, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, self.s);
+            break :blk try routerQmatmulBits(normed, mw.router_w, mw.router_s, mw.router_b, qp, self.s);
         } else blk: {
             const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
-            break :blk try qmatmulBits(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, self.s);
+            break :blk try routerQmatmulBits(router_x, mw.router_w, mw.router_s, mw.router_b, qp, self.s);
         };
         errdefer _ = mlx.mlx_array_free(logits);
         return logits;
@@ -12267,7 +12464,7 @@ pub const Transformer = struct {
             .up = if (mw.up_expert_scale.ctx != null) mw.up_expert_scale else null,
             .clamp = swigluClampLimit(&self.config) orelse return false,
         };
-        const y = (try moe_fp4.decode(self.s, x2, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s }, mw.bank_views, scales, shared, ind_u, sc2, sigtab, mode, group_size)) orelse return false;
+        const y = (try moe_fp4.decode(self.s, x2, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s }, scales, shared, ind_u, sc2, sigtab, mode, group_size)) orelse return false;
         defer _ = mlx.mlx_array_free(y);
         try mlx.check(mlx.mlx_reshape(out, y, &.{ xs[0], xs[1], xs[2] }, 3, self.s));
         return true;
@@ -12276,23 +12473,23 @@ pub const Transformer = struct {
     /// Affine-4 banks at ONE decode token: `moe_affine4`'s two dispatches over the token's
     /// experts. Writes the weighted sum [1,1,D] into `out` (with the gated shared expert added when
     /// `shared` is given); false when the kernels decline.
-    /// MLX_SERVE_ROUTER_KERNEL_OFF=1 turns off the router matmul+top-k kernel and restores the matmul-then-softmax chain.
+    /// LESTO_ROUTER_KERNEL_OFF=1 turns off the router matmul+top-k kernel and restores the matmul-then-softmax chain.
     fn routerQmv8Off() bool {
         const S = struct {
             var v: ?bool = null;
         };
         if (S.v) |b| return b;
-        S.v = std.c.getenv("MLX_SERVE_ROUTER_KERNEL_OFF") != null;
+        S.v = std.c.getenv("LESTO_ROUTER_KERNEL_OFF") != null;
         return S.v.?;
     }
 
-    /// MLX_SERVE_ROUTER_KERNEL_CHECK=1 compares the router kernel with the chain on every call and logs the mismatch counts.
+    /// LESTO_ROUTER_KERNEL_CHECK=1 compares the router kernel with the chain on every call and logs the mismatch counts.
     fn routerQmv8Check() bool {
         const S = struct {
             var v: ?bool = null;
         };
         if (S.v) |b| return b;
-        S.v = std.c.getenv("MLX_SERVE_ROUTER_KERNEL_CHECK") != null;
+        S.v = std.c.getenv("LESTO_ROUTER_KERNEL_CHECK") != null;
         return S.v.?;
     }
 
@@ -12318,7 +12515,7 @@ pub const Transformer = struct {
         return .{ .inds = got.inds, .norm_scores = got.scores };
     }
 
-    /// MLX_SERVE_SEAM_ROUTER_NORM_OFF=1 turns off the router RMSNorm taken from the layer-tail seam (and the 512-wide fused QK-norm+RoPE).
+    /// LESTO_SEAM_ROUTER_NORM_OFF=1 turns off the router RMSNorm taken from the layer-tail seam (and the 512-wide fused QK-norm+RoPE).
     /// One line per seam (1: attention residual, 2: feed-forward residual) and row count (2 to VERIFY_SEAMS_MAX_ROWS), the first
     /// time the seam runs at that row count, so a served log shows the verify's own row count (3 at k=3) apart from a short
     /// prefill's.
@@ -12331,7 +12528,7 @@ pub const Transformer = struct {
         const bit = @as(u16, 1) << @intCast(rows - 2);
         if (verify_seams_logged[seam - 1] & bit != 0) return;
         verify_seams_logged[seam - 1] |= bit;
-        log.info("[verify-seams] seam{d} engaged at rows={d} (MLX_SERVE_VERIFY_SEAMS=1)\n", .{ seam, rows });
+        log.info("[verify-seams] seam{d} engaged at rows={d} (LESTO_VERIFY_SEAMS=1)\n", .{ seam, rows });
     }
 
     fn seamRouterNormOff() bool {
@@ -12339,17 +12536,17 @@ pub const Transformer = struct {
             var v: ?bool = null;
         };
         if (S.v) |b| return b;
-        S.v = std.c.getenv("MLX_SERVE_SEAM_ROUTER_NORM_OFF") != null;
+        S.v = std.c.getenv("LESTO_SEAM_ROUTER_NORM_OFF") != null;
         return S.v.?;
     }
 
-    /// MLX_SERVE_KV_REUSE_OFF=1 turns off the reuse of K's projection as V, the folded per-expert scale and the joined Q|K group.
+    /// LESTO_KV_REUSE_OFF=1 turns off the reuse of K's projection as V, the folded per-expert scale and the joined Q|K group.
     fn kvProjectionReuseOff() bool {
         const S = struct {
             var v: ?bool = null;
         };
         if (S.v) |b| return b;
-        S.v = std.c.getenv("MLX_SERVE_KV_REUSE_OFF") != null;
+        S.v = std.c.getenv("LESTO_KV_REUSE_OFF") != null;
         return S.v.?;
     }
 
@@ -12377,7 +12574,7 @@ pub const Transformer = struct {
         const use_gelu = self.config.hidden_act == .gelu_approx;
         const table = if (use_gelu) (try self.geluTanhTable(mlx.mlx_array_dtype(expert_x))) orelse return false else try swigluSigTable(self.s, mlx.mlx_array_dtype(expert_x), std.heap.c_allocator);
         const Bank = moe_affine4.Bank;
-        const y = (try moe_affine4.decodeAct(self.s, x1, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, mw.bank_views, shared, null, ind_u, sc1, table, group_size, use_gelu, pes)) orelse return false;
+        const y = (try moe_affine4.decodeAct(self.s, x1, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, shared, null, ind_u, sc1, table, group_size, use_gelu, pes)) orelse return false;
         defer _ = mlx.mlx_array_free(y);
         try mlx.check(mlx.mlx_reshape(out, y, &.{ xs[0], xs[1], xs[2] }, 3, self.s));
         return true;
@@ -12467,7 +12664,7 @@ pub const Transformer = struct {
         try mlx.check(mlx.mlx_reshape(out, sum_2d, &bsh_shape, 3, self.s));
         if (act_table != null and !moe_rows_gelu_logged) {
             moe_rows_gelu_logged = true;
-            log.info("[moe-rows-gelu] the MoE rows arm serves gelu_approx for 2 to 8 rows (MLX_SERVE_MOE_ROWS_GELU_OFF=1 keeps the sorted chain)\n", .{});
+            log.info("[moe-rows-gelu] the MoE rows arm serves gelu_approx for 2 to 8 rows (LESTO_MOE_ROWS_GELU_OFF=1 keeps the sorted chain)\n", .{});
         }
         if (seq > 1 and !moe_verify_rows_logged) {
             moe_verify_rows_logged = true;
@@ -12486,7 +12683,7 @@ pub const Transformer = struct {
 
     fn moeMLP2WithRouter(self: *Transformer, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array, mw: *const MoeMlpWeights, router_override: ?mlx.mlx_array, skip_shared: bool) !mlx.mlx_array {
         const cfg = &self.config;
-        // DIAGNOSTIC (MLX_SERVE_DISPATCH_PROBE=N): inject N extra small
+        // DIAGNOSTIC (LESTO_DISPATCH_PROBE=N): inject N extra small
         // elementwise kernels per MoE layer and read the slope. Multiplying by
         // an exact 1.0 is output-identical for every finite value, and the
         // result FEEDS the expert path so MLX cannot elide it - the two
@@ -12514,7 +12711,7 @@ pub const Transformer = struct {
             }
             break :blk cur;
         };
-        // Decode MoE-internals profiler (MLX_SERVE_DECODE_PROFILE=1, S==1 only).
+        // Decode MoE-internals profiler (LESTO_DECODE_PROFILE=1, S==1 only).
         const moe_prof = decodeProfileEnabled() and mlx.getShape(expert_x)[1] == 1;
         var mclk: ProfClock = if (moe_prof) ProfClock.init() else undefined;
         // Per-expert-weight params: mixed-precision MoE checkpoints vary bits
@@ -12654,7 +12851,6 @@ pub const Transformer = struct {
         var moe_reduced = false;
         // True when the affine-4 down kernel already added the gated shared expert.
         var shared_fused = false;
-        var cost_arm: u8 = 4;
 
         const fp4_shared: ?moe_affine4.Shared = if (B * S == 1) if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null else null;
         if (moeFp4DecodeEligible(B * S, false, swigluClampLimit(&self.config), cfg.hidden_act, mlx.mlx_array_dtype(expert_x), gate_qp.mode, up_qp.mode, down_qp.mode) and
@@ -12662,7 +12858,6 @@ pub const Transformer = struct {
         {
             moe_reduced = true;
             shared_fused = fp4_shared != null;
-            cost_arm = 1;
         } else if (B * S == 1 and (swigluClampLimit(&self.config) orelse 1) == 0 and
             (cfg.hidden_act == .silu or (cfg.hidden_act == .gelu_approx and mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null)) and
             gate_qp.mode == .affine and up_qp.mode == .affine and down_qp.mode == .affine and
@@ -12671,16 +12866,13 @@ pub const Transformer = struct {
         {
             moe_reduced = true;
             shared_fused = shared_down != null;
-            cost_arm = 1;
         } else if (moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(&self.config) orelse 1) != 0) == .rows and
             useGatherQmvRows(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
             try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
         {
             moe_rows_fused_layers +%= 1;
-            cost_arm = 1;
         } else if (do_sort) {
             moe_sorted_layers +%= 1;
-            cost_arm = 2;
             // ── Global-sort prefill path ──
 
             // Flatten inds → [N] where N = B*S*K
@@ -12795,7 +12987,7 @@ pub const Transformer = struct {
                         // Freed here if the check below fails; fused_act takes it only at the end of this block.
                         errdefer _ = mlx.mlx_array_free(act);
                         if (moe_prefill_fused.checkOn() and moe_prefill_fused.check_calls < 4) {
-                            // MLX_SERVE_MOE_PREFILL_FUSED_CHECK=1: the stock take, two gathers and GeGLU on the same rows.
+                            // LESTO_MOE_PREFILL_FUSED_CHECK=1: the stock take, two gathers and GeGLU on the same rows.
                             var ck_x = mlx.mlx_array_new();
                             defer _ = mlx.mlx_array_free(ck_x);
                             try mlx.check(mlx.mlx_take_axis(&ck_x, x_flat, lhs_idx, 0, self.s));
@@ -12981,8 +13173,6 @@ pub const Transformer = struct {
             try gatherExpertMm(&down_5d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, inds, down_qp.bits, down_qp.group_size, down_qp.mode, false, self.s);
             try mlx.check(mlx.mlx_squeeze(&down_out, down_5d, self.s)); // [B, S, K, hidden]
         }
-
-        if (self.cost_trace_active) self.cost_moe |= cost_arm;
 
         if (moe_prof) {
             try mlx.check(mlx.mlx_array_eval(down_out));
@@ -13692,7 +13882,7 @@ fn projectWithConfig(cfg: *const ModelConfig, x: mlx.mlx_array, w: mlx.mlx_array
 
 /// The verify lanes cover 2..7 rows everywhere and take 8+ only with a NAX or shader tile,
 /// so by default simd_qmm starts at 8 rows where there is no tile and stays off where there is.
-/// MLX_SERVE_SIMD_QMM_DECODE=N overrides (0 = off).
+/// LESTO_SIMD_QMM_DECODE=N overrides (0 = off).
 fn simdQmmDecodeMinRows(raw: ?[*:0]const u8, tile: VqmmTile) c_int {
     if (raw) |r| return std.fmt.parseInt(c_int, std.mem.sliceTo(r, 0), 10) catch 0;
     return if (tile == .off) 8 else 0;
@@ -13703,7 +13893,7 @@ var simd_qmm_decode_env: ?c_int = null;
 /// bound (batched decode widths). N comes from `simdQmmDecodeMinRows`.
 fn simdQmmDecode(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
     const min_rows = simd_qmm_decode_env orelse blk: {
-        const v = simdQmmDecodeMinRows(std.c.getenv("MLX_SERVE_SIMD_QMM_DECODE"), verifyQmmTile());
+        const v = simdQmmDecodeMinRows(std.c.getenv("LESTO_SIMD_QMM_DECODE"), verifyQmmTile());
         simd_qmm_decode_env = v;
         if (v > 0) log.info("[simd_qmm] batched projections of {d}..{d} rows\n", .{ v, simd_qmm.MAX_ROWS });
         break :blk v;
@@ -14175,14 +14365,14 @@ fn moeRoutingChain(router_logits: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !T
 // differs (a simd tree vs MLX's N_READS blocking), which cannot move a bf16
 // result except at an exact rounding boundary.
 //
-// Kill switch: MLX_SERVE_MOE_ROUTER_FUSED=0. Engagement is LOGGED, never
+// Kill switch: LESTO_MOE_ROUTER_FUSED=0. Engagement is LOGGED, never
 // inferred - a declined kernel is output-identical to the chain.
 /// `sigmoid_bias_grouped` is `sigmoid_bias` with a GROUP LIMIT spliced
 /// between the bias and the top-k: the experts are split into NG equal groups,
 /// each group is scored by the SUM OF ITS TOP TWO, and every expert outside the
 /// best TOPKG groups is pushed to the composed chain's own finite -1e4 penalty
 /// before selection. The composed chain is ~28 dispatches per MoE layer x 41 layers,
-/// and a dispatch prices at 1.76 us on this arch (MLX_SERVE_DISPATCH_PROBE
+/// and a dispatch prices at 1.76 us on this arch (LESTO_DISPATCH_PROBE
 /// slope over 1000 injected ops), so that chain alone is ~2 ms of a 19 ms token.
 /// `softmax_gate` is `softmax` plus the shared-expert gate's logit, a dot of one x row with a flat
 /// weight vector that the simdgroups sitting out the selection compute while it runs (the matmul it
@@ -14425,7 +14615,7 @@ fn moeRouterSourceLg(comptime mode: RouterMode, comptime lg: []const u8) [:0]con
 }
 
 const ROUTER_SOURCES = [5][:0]const u8{ moeRouterSource(.softmax), moeRouterSource(.sigmoid_bias), moeRouterSource(.sigmoid_bias_grouped), moeRouterSource(.softmax_gate), moeRouterSource(.logit_bias) };
-const ROUTER_NAMES = [5][*:0]const u8{ "mlxserve_moe_router_softmax", "mlxserve_moe_router_sigmoid", "mlxserve_moe_router_sigmoid_grouped", "mlxserve_moe_router_softmax_gate", "mlxserve_moe_router_logit_bias" };
+const ROUTER_NAMES = [5][*:0]const u8{ "lesto_moe_router_softmax", "lesto_moe_router_sigmoid", "lesto_moe_router_sigmoid_grouped", "lesto_moe_router_softmax_gate", "lesto_moe_router_logit_bias" };
 var router_kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 fn getMoeRouterKernel(mode: RouterMode) !mlx.mlx_fast_metal_kernel {
@@ -14506,6 +14696,49 @@ const RouterCfgSlot = struct {
 };
 var router_cfg_cache: [5]RouterCfgSlot = .{ .{}, .{}, .{}, .{}, .{} };
 
+pub var router_split_pin_override: ?bool = null; // test seam
+var router_split_pin_cached: ?bool = null;
+var router_split_pin_logged = std.atomic.Value(bool).init(false);
+
+fn routerSplitPinValue(raw: ?[*:0]const u8) bool {
+    return drafter_env.parseEnv(raw) == .on;
+}
+
+/// Opt in to one K reduction order across wide router prefills. At K=2816
+/// each of four partitions covers 11 groups of 64, and MLX sums the four
+/// bf16 partials with col_reduce_small regardless of the number of rows.
+pub fn routerSplitPin() bool {
+    if (router_split_pin_override) |v| return v;
+    if (router_split_pin_cached) |v| return v;
+    const on = routerSplitPinValue(std.c.getenv("LESTO_ROUTER_SPLIT_PIN"));
+    router_split_pin_cached = on;
+    return on;
+}
+
+// Scope the dequant+GEMM bypass to the same graph build as MLX's thread-local
+// pin. A projection with the router's geometry is not necessarily a router.
+threadlocal var router_split_pin_active = false;
+
+fn routerQmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, qp: QuantParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    const pin = routerSplitPin() and sc.ctx != null and blk: {
+        const k = lastDim(x) orelse break :blk false;
+        break :blk mlx.mlx_array_size(x) / k >= 64;
+    };
+    if (pin) {
+        router_split_pin_active = true;
+        _ = mlx.mlx_lesto_quantized_matmul_split_k_pin(4);
+    }
+    defer if (pin) {
+        _ = mlx.mlx_lesto_quantized_matmul_split_k_pin(0);
+        router_split_pin_active = false;
+    };
+    const logits = try qmatmulBits(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, s);
+    if (pin and !router_split_pin_logged.swap(true, .monotonic)) {
+        log.info("[router-split-pin] engaged: 4 K partitions for router prefills of 64+ rows (LESTO_ROUTER_SPLIT_PIN=1)\n", .{});
+    }
+    return logits;
+}
+
 pub var moe_router_fused_override: ?bool = null;
 var moe_router_fused_env: ?bool = null;
 var moe_router_engaged: bool = false;
@@ -14513,7 +14746,7 @@ var moe_router_engaged: bool = false;
 fn moeRouterFusedEnabled() bool {
     if (moe_router_fused_override) |v| return v;
     if (moe_router_fused_env) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_MOE_ROUTER_FUSED");
+    const raw = std.c.getenv("LESTO_MOE_ROUTER_FUSED");
     const enabled = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
     moe_router_fused_env = enabled;
     return enabled;
@@ -14631,7 +14864,7 @@ fn routerQmv8TopK(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx
         defer _ = mlx.mlx_vector_string_free(in_vec);
         const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
         defer _ = mlx.mlx_vector_string_free(out_vec);
-        const kernel = mlx.mlx_fast_metal_kernel_new("mlxserve_router_qmv8_softmax", in_vec, out_vec, ROUTER_QMV8_SOURCE, "", true, false);
+        const kernel = mlx.mlx_fast_metal_kernel_new("lesto_router_qmv8_softmax", in_vec, out_vec, ROUTER_QMV8_SOURCE, "", true, false);
         if (kernel.ctx == null) return error.MetalKernelCompileFailed;
         router_qmv8_kernel = kernel;
     }
@@ -14649,7 +14882,7 @@ fn routerQmv8TopK(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx
     }
     if (!router_qmv8_engaged) {
         router_qmv8_engaged = true;
-        log.info("[moe] router matmul+top-k kernel engaged: E={d} K={d} k={d} gs={d} tg={d} (MLX_SERVE_ROUTER_KERNEL_OFF=1 restores the chain)\n", .{ ne, kq, k, gs, ROUTER_QMV8_TG });
+        log.info("[moe] router matmul+top-k kernel engaged: E={d} K={d} k={d} gs={d} tg={d} (LESTO_ROUTER_KERNEL_OFF=1 restores the chain)\n", .{ ne, kq, k, gs, ROUTER_QMV8_TG });
     }
     return .{ .inds = outs[0], .scores = outs[1], .logits = outs[2] };
 }
@@ -14758,7 +14991,7 @@ fn routerQmv8TopKRows(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc:
         defer _ = mlx.mlx_vector_string_free(in_vec);
         const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
         defer _ = mlx.mlx_vector_string_free(out_vec);
-        const kernel = mlx.mlx_fast_metal_kernel_new("mlxserve_router_qmv8_softmax_rows", in_vec, out_vec, ROUTER_QMV8_ROWS_SOURCE, "", true, false);
+        const kernel = mlx.mlx_fast_metal_kernel_new("lesto_router_qmv8_softmax_rows", in_vec, out_vec, ROUTER_QMV8_ROWS_SOURCE, "", true, false);
         if (kernel.ctx == null) return error.MetalKernelCompileFailed;
         router_qmv8_rows_kernel = kernel;
     }
@@ -14791,7 +15024,7 @@ var router_qmv8_chk_logits: u64 = 0;
 var router_qmv8_chk_inds: u64 = 0;
 var router_qmv8_chk_scores: u64 = 0;
 
-/// MLX_SERVE_ROUTER_KERNEL_CHECK=1: the chain (MLX's quantized_matmul, then the softmax router kernel) on the same input, compared
+/// LESTO_ROUTER_KERNEL_CHECK=1: the chain (MLX's quantized_matmul, then the softmax router kernel) on the same input, compared
 /// bit for bit with the fused kernel's logits, indices and scores. Evaluates per call, so never time a check run.
 fn routerQmv8Compare(s: mlx.mlx_stream, got: RouterQmv8Out, chain_logits: mlx.mlx_array, k: c_int) !void {
     const ref = (try moeRouterTopK(s, chain_logits, .{ .ctx = null }, k, .softmax, true, 1.0, mlx.mlx_array_dtype(chain_logits), 0, 0, null)) orelse return;
@@ -14943,7 +15176,7 @@ fn moeRouterTopK(
     return .{ .inds = inds, .norm_scores = scores, .gate_logit = gate_logit };
 }
 
-// ── Decode sub-block profiler (MLX_SERVE_DECODE_PROFILE=1) ──
+// ── Decode sub-block profiler (LESTO_DECODE_PROFILE=1) ──
 // Serializes the S=1 decode forward with per-sub-block evals to attribute the
 // per-token GPU cost across embed / attn / mlp / lm_head. DIAGNOSTIC ONLY: the
 // evals defeat the async pipeline (absolute tok/s drops while active), so the
@@ -14995,7 +15228,7 @@ fn constTableAs(table: mlx.mlx_array, want: mlx.mlx_dtype, cache: *DtypeCastCach
     return cast;
 }
 
-/// DIAGNOSTIC (MLX_SERVE_LAYER_CAP): clamp the layer loop so a ms-vs-layers
+/// DIAGNOSTIC (LESTO_LAYER_CAP): clamp the layer loop so a ms-vs-layers
 /// sweep separates per-layer slope from fixed cost. Unset - the only shipped
 /// state - returns the model's real depth.
 var layer_cap_env: ?usize = null;
@@ -15003,7 +15236,7 @@ var layer_cap_env: ?usize = null;
 fn layerCap(n: usize) usize {
     if (layer_cap_env == null) {
         layer_cap_env = blk: {
-            const raw = std.c.getenv("MLX_SERVE_LAYER_CAP") orelse break :blk 0;
+            const raw = std.c.getenv("LESTO_LAYER_CAP") orelse break :blk 0;
             break :blk std.fmt.parseInt(usize, std.mem.sliceTo(raw, 0), 10) catch 0;
         };
     }
@@ -15035,7 +15268,7 @@ const ProfClock = struct {
 
 fn decodeProfileEnabled() bool {
     if (decode_prof_enabled) |v| return v;
-    const v = std.c.getenv("MLX_SERVE_DECODE_PROFILE") != null;
+    const v = std.c.getenv("LESTO_DECODE_PROFILE") != null;
     decode_prof_enabled = v;
     return v;
 }
@@ -15056,8 +15289,8 @@ fn decodeProfileEnabled() bool {
 // "eligibility predicate silently adopts every matching shape" kernel rule.
 //
 // Policy (pure, unit-tested by `batchedExpertDecodePolicy` test):
-//   - MLX_SERVE_MOE_GATHER_DECODE=1  → hard force gather (beats everything).
-//   - MLX_SERVE_MOE_BATCHED_DECODE=1 → hard force batched (for A/B on any arch).
+//   - LESTO_MOE_GATHER_DECODE=1  → hard force gather (beats everything).
+//   - LESTO_MOE_BATCHED_DECODE=1 → hard force batched (for A/B on any arch).
 //   - otherwise                      → stock gather, on every arch.
 //
 // an earlier default opted INTO the batched path on a 17→48 tok/s measurement
@@ -15074,7 +15307,7 @@ fn batchedExpertDecodePolicy(model_type: []const u8, gather_force: bool, batched
 var moe_gather_force_env: ?bool = null;
 var moe_batched_force_env: ?bool = null;
 /// PRESENCE semantics: `FOO=0` reads as ON. Never substitute this for
-/// `diagEnvOnCached` - a harness exporting `FOO=0` would arm the switch.
+/// `diagEnvOn` - a harness exporting `FOO=0` would arm the switch.
 fn envFlagCached(cache: *?bool, name: [*:0]const u8) bool {
     if (cache.*) |v| return v;
     const v = std.c.getenv(name) != null;
@@ -15091,25 +15324,18 @@ pub fn diagEnvValueOn(raw: ?[*:0]const u8) bool {
 fn diagEnvOn(name: [*:0]const u8) bool {
     return diagEnvValueOn(std.c.getenv(name));
 }
-/// `diagEnvOn` for a hot path: same semantics (absent or `0` = off), asked once.
-fn diagEnvOnCached(cache: *?bool, name: [*:0]const u8) bool {
-    if (cache.*) |v| return v;
-    const v = diagEnvOn(name);
-    cache.* = v;
-    return v;
-}
 fn useBatchedExpertDecode(self: *const Transformer) bool {
     return batchedExpertDecodePolicy(
         self.config.model_type,
-        envFlagCached(&moe_gather_force_env, "MLX_SERVE_MOE_GATHER_DECODE"),
-        envFlagCached(&moe_batched_force_env, "MLX_SERVE_MOE_BATCHED_DECODE"),
+        envFlagCached(&moe_gather_force_env, "LESTO_MOE_GATHER_DECODE"),
+        envFlagCached(&moe_batched_force_env, "LESTO_MOE_BATCHED_DECODE"),
     );
 }
 
-/// `MLX_SERVE_MOE_GATHER_DECODE=1` - force stock `gather_qmm` everywhere,
+/// `LESTO_MOE_GATHER_DECODE=1` - force stock `gather_qmm` everywhere,
 /// the A/B control arm for any arch wiring the gather-qmv kernels in.
 pub fn gatherDecodeForcedStock() bool {
-    return envFlagCached(&moe_gather_force_env, "MLX_SERVE_MOE_GATHER_DECODE");
+    return envFlagCached(&moe_gather_force_env, "LESTO_MOE_GATHER_DECODE");
 }
 
 /// Whether decode should try the in-place gather-qmv kernels at all.
@@ -15123,8 +15349,8 @@ pub fn gatherDecodeForcedStock() bool {
 /// So the eligibility predicate is deliberately NARROW - silu activation
 /// (baked into the kernel), matching quant geometry on gate and up - rather
 /// than a model_type list. An arch that does not meet it, gemma4's gelu MoE
-/// included, keeps stock gather and cannot regress. `MLX_SERVE_MOE_GATHER_DECODE=1`
-/// forces stock everywhere; `MLX_SERVE_MOE_GATEUP_FUSED=0` disables just the
+/// included, keeps stock gather and cannot regress. `LESTO_MOE_GATHER_DECODE=1`
+/// forces stock everywhere; `LESTO_MOE_GATEUP_FUSED=0` disables just the
 /// fused kernel, which also drops this predicate back to false.
 /// The `swiglu_limit` the fused SwiGLU epilogues clamp at: 0 for none, null for any limited
 /// activation: no served model type has a whole-number clamp a fused epilogue serves.
@@ -15134,7 +15360,7 @@ fn swigluClampLimit(cfg: *const ModelConfig) ?u32 {
 }
 
 fn useGatherQmvDecode(self: *const Transformer, gate_qp: QuantParams, up_qp: QuantParams) bool {
-    if (envFlagCached(&moe_gather_force_env, "MLX_SERVE_MOE_GATHER_DECODE")) return false;
+    if (envFlagCached(&moe_gather_force_env, "LESTO_MOE_GATHER_DECODE")) return false;
     if (useBatchedExpertDecode(self)) return true; // explicit batched opt-in still tries it first
     if (self.config.hidden_act != .silu) return false;
     // The fused kernel bakes in silu(gate)*up, clamped at a whole-number limit; others stay composed.
@@ -15150,106 +15376,13 @@ fn useGatherQmvDecode(self: *const Transformer, gate_qp: QuantParams, up_qp: Qua
 fn useGatherQmvRows(self: *const Transformer, gate_qp: QuantParams, up_qp: QuantParams) bool {
     if (useGatherQmvDecode(self, gate_qp, up_qp)) return true;
     if (self.config.hidden_act != .gelu_approx or !moeRowsActOk(self.config.hidden_act)) return false;
-    if (envFlagCached(&moe_gather_force_env, "MLX_SERVE_MOE_GATHER_DECODE")) return false;
+    if (envFlagCached(&moe_gather_force_env, "LESTO_MOE_GATHER_DECODE")) return false;
     // The rows kernels apply no clamp.
     if ((swigluClampLimit(&self.config) orelse 1) != 0) return false;
     if (!gatherQmvGateUpEnabled()) return false;
     return gate_qp.bits == up_qp.bits and
         gate_qp.group_size == up_qp.group_size and
         gate_qp.mode == up_qp.mode;
-}
-
-// ── Fused QKV projection (mlxfast item 1) ──
-//
-// q, k and v are three separate matmuls over the SAME activation. Concatenating
-// the three weights along their output axis turns them into one, which at
-// prefill is one pass over x instead of three (the arithmetic-intensity win the
-// handoff doc expected) and at decode is one dispatch instead of three.
-//
-// This is a WEIGHT-LAYOUT fusion, not a kernel: each output element is the same
-// independent dot product over the same contracted axis, in the same order, so
-// the result is bit-identical and no Metal is involved. The norm half of
-// mlxfast's fused norm-QKV projection is deliberately NOT folded in - 
-// `fusedAddRmsNorm` measured a null for exactly the reason it would here (a
-// 4 KB norm is not real work next to a 33 MB weight read), so the norm stays
-// MLX's tuned kernel.
-//
-// COSTS MEMORY: the concatenated copy is additive, since the originals stay
-// live for the prefix cache / other paths. The fused tensor is +33.6 MB per layer,
-// ~1.34 GB over 40 layers. That is why it is OPT-IN (MLX_SERVE_FUSED_QKV=1)
-// rather than default, independent of what it measures.
-const FusedQkv = struct {
-    /// What the matmul consumes. For dense weights this is a TRANSPOSED VIEW of
-    /// `base`, matching the layout `maybeTransposeForBf16` leaves the separate
-    /// weights in - see the note in buildFusedQkv on why that is load-bearing.
-    w: mlx.mlx_array,
-    base: mlx.mlx_array = .{ .ctx = null },
-    s: mlx.mlx_array = .{ .ctx = null },
-    b: mlx.mlx_array = .{ .ctx = null },
-    q_out: c_int,
-    k_out: c_int,
-    v_out: c_int,
-};
-
-var fused_qkv_engaged: bool = false;
-pub var fused_qkv_override: ?bool = null;
-var fused_qkv_env: ?bool = null;
-
-fn fusedQkvEnabled() bool {
-    if (fused_qkv_override) |v| return v;
-    if (fused_qkv_env) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_FUSED_QKV");
-    const enabled = raw != null and std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "1");
-    fused_qkv_env = enabled;
-    return enabled;
-}
-
-// ── Decode-only dense-attention requant (mlxfast native-affine class) ──
-//
-// A dense bf16/f16 attention projection reads its whole weight per decode
-// token at the DRAM wall; with bf16 attention over nvfp4 experts the
-// four projections are ~3 GB/token of a ~4 GB/token read. An INT8 group-32
-// affine side copy halves that traffic. LOSSY BY DESIGN - a real
-// requantization of weights the checkpoint ships dense, so this is a
-// user-facing toggle (--decode-attn-quant / app Settings), never a sanctioned
-// bit-identical class. Prefill, spec-verify and every other multi-token
-// forward keep the authoritative dense weight (a quality anchor: KV built by
-// prefill stays exact; only decode-step projections carry the perturbation).
-const AttnDqCopy = struct {
-    w: mlx.mlx_array, // packed codes, [out, in*bits/32] u32
-    s: mlx.mlx_array,
-    b: mlx.mlx_array, // null-ctx for nvfp4 (no biases by construction)
-    // The dispatch reads the copy's OWN geometry - a tail layer's nvfp4 copy
-    // and an early layer's int8 copy ride the same qmatmulBits call.
-    bits: u32 = 8,
-    group_size: u32 = 32,
-    mode: QuantMode = .affine,
-};
-
-/// Which side-copy quantization a layer gets under --decode-attn-quant. Late
-/// layers amplify quantization error far less (mlxfast measured ~15x lower on
-/// layers >= 32 of 40), so the tail can afford real nvfp4-g16 (half the int8
-/// bytes) while early layers keep int8-g32. Default tail = the last 20% of
-/// layers; MLX_SERVE_DECODE_ATTN_QUANT_NVFP4_FROM=<n> moves the boundary,
-/// `off` keeps the whole stack int8.
-fn attnDqUseNvfp4(layer: u32, num_layers: u32, from_override: ?i64) bool {
-    if (num_layers == 0) return false;
-    const from: i64 = from_override orelse @intCast((num_layers * 4) / 5);
-    if (from < 0) return false; // "off"
-    return @as(i64, layer) >= from;
-}
-
-var attn_dq_nvfp4_from_env: ??i64 = null; // outer null = unread; inner null = env unset
-fn attnDqNvfp4FromEnv() ?i64 {
-    if (attn_dq_nvfp4_from_env) |v| return v;
-    const parsed: ?i64 = blk: {
-        const raw = std.c.getenv("MLX_SERVE_DECODE_ATTN_QUANT_NVFP4_FROM") orelse break :blk null;
-        const s = std.mem.sliceTo(raw, 0);
-        if (std.mem.eql(u8, s, "off")) break :blk -1;
-        break :blk std.fmt.parseInt(i64, s, 10) catch null;
-    };
-    attn_dq_nvfp4_from_env = parsed;
-    return parsed;
 }
 
 const QkAngleSlot = struct {
@@ -15259,78 +15392,6 @@ const QkAngleSlot = struct {
     scale: f32 = 1.0,
     arr: mlx.mlx_array = .{ .ctx = null },
 };
-
-var attn_dq_engaged: bool = false;
-var attn_dq_nvfp4_engaged: bool = false;
-/// Set by the CLI (`--decode-attn-quant` / `--no-decode-attn-quant`) before
-/// any load; a transformer-level global so every serve path (headless
-/// included - the runHeadlessServe flag-eater class) sees one value.
-pub var decode_attn_quant_flag: ?bool = null;
-pub var decode_attn_quant_override: ?bool = null; // test seam
-var decode_attn_quant_cached: ?bool = null;
-
-/// Default ON (2026-07-29 characterization: decode forward
-/// 13.285 -> 10.205 ms median, 3/3 paired boots both orders; greedy outputs
-/// across six code/reasoning prompts reached identical answers with
-/// wording-level divergence only). Flip together with the mirrored Swift
-/// `ServerOptions` default.
-pub const DECODE_ATTN_QUANT_DEFAULT = true;
-
-/// LOSSY opt-in (`MLX_SERVE_DECODE_ATTN_QUANT_REQUANT=1`): 8-bit affine
-/// attention weights get nvfp4 decode copies too, halving their per-token read.
-var attn_dq_requant_cached: ?bool = null;
-fn attnDqRequantEnabled() bool {
-    return diagEnvOnCached(&attn_dq_requant_cached, "MLX_SERVE_DECODE_ATTN_QUANT_REQUANT");
-}
-
-pub fn decodeAttnQuantEnabled() bool {
-    if (decode_attn_quant_override) |v| return v;
-    if (decode_attn_quant_cached) |v| return v;
-    const enabled = blk: {
-        // Env wins over the flag: it is the bench scripts' A/B hand
-        // (fwd_ubench/prefill_ab pass env, not flags).
-        if (std.c.getenv("MLX_SERVE_DECODE_ATTN_QUANT")) |raw| {
-            break :blk std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1");
-        }
-        break :blk decode_attn_quant_flag orelse DECODE_ATTN_QUANT_DEFAULT;
-    };
-    decode_attn_quant_cached = enabled;
-    return enabled;
-}
-
-/// `attnProj` is reached only from the MoE forward, and not by its Gemma 4 arm.
-fn attnProjRouted(config: *const ModelConfig, moe_forward: bool) bool {
-    return moe_forward and !config.isGemma4Layers();
-}
-
-/// Whether `--decode-attn-quant` has anything to requantize: a text-trunk attention
-/// projection shipped dense. Fully quantized packs decode exactly as without it.
-pub fn weightsHaveDenseAttnProj(weights: *const Weights) bool {
-    const projs = [_][]const u8{ ".q_proj.weight", ".k_proj.weight", ".v_proj.weight", ".o_proj.weight" };
-    var it = weights.map.iterator();
-    while (it.next()) |e| {
-        const name = e.key_ptr.*;
-        if (std.mem.indexOf(u8, name, "attn") == null) continue;
-        if (std.mem.indexOf(u8, name, "vision") != null or std.mem.indexOf(u8, name, "visual") != null or std.mem.indexOf(u8, name, "audio") != null) continue;
-        for (projs) |suffix| {
-            if (!std.mem.endsWith(u8, name, suffix)) continue;
-            var buf: [512]u8 = undefined;
-            const scales = std.fmt.bufPrint(&buf, "{s}.scales", .{name[0 .. name.len - ".weight".len]}) catch break;
-            if (decodeAttnQuantEligible(mlx.getShape(e.value_ptr.*), mlx.mlx_array_dtype(e.value_ptr.*), weights.map.contains(scales))) return true;
-        }
-    }
-    return false;
-}
-
-/// Whether a loaded dense projection weight (pre-transposed [in, out]) can
-/// carry an INT8-g32 side copy. The conditions are the quantized dispatch's
-/// own: dense, a float dtype the requant helps, 2-D, in-dim in whole groups.
-fn decodeAttnQuantEligible(w_shape: []const c_int, dtype: mlx.mlx_dtype, has_scales: bool) bool {
-    if (has_scales) return false; // already quantized
-    if (dtype != .bfloat16 and dtype != .float16) return false;
-    if (w_shape.len != 2) return false;
-    return @rem(w_shape[0], 32) == 0;
-}
 
 // ── Fused decode QK-norm+RoPE (mlxfast 9e06de6 class) ──
 //
@@ -15343,7 +15404,7 @@ fn decodeAttnQuantEligible(w_shape: []const c_int, dtype: mlx.mlx_dtype, has_sca
 // kernel would use, cached per rope family for the forward (2 probe
 // dispatches replace ~160 removed ones). Bit-identity with the composed
 // chain is the acceptance bar (`qk norm rope fused` parity tests); kill
-// switch MLX_SERVE_QK_NORM_ROPE_FUSED=0.
+// switch LESTO_QK_NORM_ROPE_FUSED=0.
 var qk_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var qk_fused_engaged: bool = false;
 pub var qk_fused_override: ?bool = null;
@@ -15352,7 +15413,7 @@ var qk_fused_env: ?bool = null;
 fn qkNormRopeFusedEnabled() bool {
     if (qk_fused_override) |v| return v;
     if (qk_fused_env) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_QK_NORM_ROPE_FUSED");
+    const raw = std.c.getenv("LESTO_QK_NORM_ROPE_FUSED");
     const enabled = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
     qk_fused_env = enabled;
     return enabled;
@@ -15418,7 +15479,7 @@ fn getQkNormRopeKernel() !mlx.mlx_fast_metal_kernel {
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "mlxserve_qk_norm_rope",
+        "lesto_qk_norm_rope",
         in_vec,
         out_vec,
         QK_NORM_ROPE_SOURCE,
@@ -15438,7 +15499,7 @@ var qk_fused_next: usize = 0;
 
 /// True when the fused QK-norm+RoPE lever is on - exported so an out-of-file
 /// caller (tts.zig's talker) can skip building the angles row when the kill
-/// switch (MLX_SERVE_QK_NORM_ROPE_FUSED=0) has it declined anyway.
+/// switch (LESTO_QK_NORM_ROPE_FUSED=0) has it declined anyway.
 pub fn qkNormRopeFusedWanted() bool {
     return qkNormRopeFusedEnabled();
 }
@@ -15598,7 +15659,7 @@ pub fn ropeAngleRows(
 // (verify widths + one-chunk tiny-prompt prefills; challenge raised the same
 // gate 16 -> 32 in 033f622).
 // Bit-identity with the composed chain is the acceptance bar; same kill
-// switch as the 128 kernel (MLX_SERVE_QK_NORM_ROPE_FUSED=0).
+// switch as the 128 kernel (LESTO_QK_NORM_ROPE_FUSED=0).
 const QK_NORM_ROPE_256_SOURCE =
     \\constexpr uint HD = uint(HDT);
     \\constexpr uint half_rd = uint(RD) / 2;
@@ -15693,7 +15754,7 @@ fn getQkNormRope256Kernel() !mlx.mlx_fast_metal_kernel {
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "mlxserve_qk_norm_rope_256",
+        "lesto_qk_norm_rope_256",
         in_vec,
         out_vec,
         QK_NORM_ROPE_256_SOURCE,
@@ -15739,7 +15800,7 @@ fn getQkNormRope256KvInPlaceKernel() !mlx.mlx_fast_metal_kernel {
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "mlxserve_qk_norm_rope_256_kv_in_place",
+        "lesto_qk_norm_rope_256_kv_in_place",
         in_vec,
         out_vec,
         QK_NORM_ROPE_256_KV_IN_PLACE_SOURCE,
@@ -15755,7 +15816,7 @@ fn getQkNormRope256KvInPlaceKernel() !mlx.mlx_fast_metal_kernel {
 var kv_in_place_env: ?bool = null;
 fn kvInPlaceEnabled() bool {
     if (kv_in_place_env) |v| return v;
-    const on = std.c.getenv("MLX_SERVE_KV_WRITE_IN_PLACE_OFF") == null;
+    const on = std.c.getenv("LESTO_KV_WRITE_IN_PLACE_OFF") == null;
     kv_in_place_env = on;
     return on;
 }
@@ -15766,7 +15827,7 @@ fn kvInPlaceLogOnce(hd: u32) void {
     const flag = if (hd == 512) &kv_in_place_logged_512 else &kv_in_place_logged_256;
     if (flag.*) return;
     flag.* = true;
-    log.info("[kv-write-in-place] KV write fused into QK-norm+RoPE (hd={d}; MLX_SERVE_KV_WRITE_IN_PLACE_OFF=1 restores the slice_update path)\n", .{hd});
+    log.info("[kv-write-in-place] KV write fused into QK-norm+RoPE (hd={d}; LESTO_KV_WRITE_IN_PLACE_OFF=1 restores the slice_update path)\n", .{hd});
 }
 
 const Qk256CfgKey = struct { hq: c_int, hk: c_int, hv: c_int, seq: c_int, rd: c_int, hd: c_int, normed: bool, dtype: mlx.mlx_dtype };
@@ -15817,7 +15878,7 @@ fn fusedQkNormRope256Impl(
 ) !?[3]mlx.mlx_array {
     if (!qkNormRopeFusedEnabled() or !mlx.streamIsGpu(s)) return null;
     if (seq < 1 or seq > 32) return null;
-    // Head dim 256, or 512 unless MLX_SERVE_SEAM_ROUTER_NORM_OFF (one thread per 4 values, as MLX's rms_norm launches).
+    // Head dim 256, or 512 unless LESTO_SEAM_ROUTER_NORM_OFF (one thread per 4 values, as MLX's rms_norm launches).
     const hd: c_int = mlx.getShape(q_in)[3];
     if (hd != 256 and !(hd == 512 and !Transformer.seamRouterNormOff())) return null;
     if (mlx.getShape(k_in)[3] != hd) return null;
@@ -15904,66 +15965,6 @@ fn fusedQkNormRope256Impl(
     return outs;
 }
 
-/// Quantize a dense pre-transposed [in, out] weight into a side copy
-/// ([out, in] packed - served by `mlx_quantized_matmul` with transpose=true,
-/// same as any checkpoint-quantized linear). `nvfp4` picks real nvfp4-g16
-/// (half the int8 bytes, e4m3 scales, no biases) over the default INT8-g32
-/// affine. Materialized eagerly so the build never rides a token's graph.
-/// An 8-bit affine weight [out, in] back in the dense layout `buildAttnDqCopy`
-/// takes (bf16 [in, out]).
-fn denseFromAffine8(s: mlx.mlx_stream, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, group_size: u32) !mlx.mlx_array {
-    var deq = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(deq);
-    try mlx.check(mlx.mlx_dequantize(&deq, w, sc, bi, mlx.mlx_optional_int.some(@intCast(group_size)), mlx.mlx_optional_int.some(8), "affine", .{ .ctx = null }, .{ .value = .bfloat16, .has_value = true }, s));
-    var t = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(t);
-    try mlx.check(mlx.mlx_transpose_axes(&t, deq, &[_]c_int{ 1, 0 }, 2, s));
-    return t;
-}
-
-fn buildAttnDqCopy(s: mlx.mlx_stream, w: mlx.mlx_array, nvfp4: bool) !?AttnDqCopy {
-    var wt = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wt);
-    const perm = [_]c_int{ 1, 0 };
-    try mlx.check(mlx.mlx_transpose_axes(&wt, w, &perm, 2, s));
-    var wt_c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wt_c);
-    try mlx.check(mlx.mlx_contiguous(&wt_c, wt, false, s));
-    var parts = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(parts);
-    const gs: c_int = if (nvfp4) 16 else 32;
-    const bits: c_int = if (nvfp4) 4 else 8;
-    try mlx.check(mlx.mlx_quantize(
-        &parts,
-        wt_c,
-        mlx.mlx_optional_int.some(gs),
-        mlx.mlx_optional_int.some(bits),
-        if (nvfp4) "nvfp4" else "affine",
-        .{ .ctx = null },
-        s,
-    ));
-    if (mlx.mlx_vector_array_size(parts) != @as(usize, if (nvfp4) 2 else 3)) return null;
-    var copy = AttnDqCopy{
-        .w = mlx.mlx_array_new(),
-        .s = mlx.mlx_array_new(),
-        .b = if (nvfp4) .{ .ctx = null } else mlx.mlx_array_new(),
-        .bits = @intCast(bits),
-        .group_size = @intCast(gs),
-        .mode = if (nvfp4) .nvfp4 else .affine,
-    };
-    try mlx.check(mlx.mlx_vector_array_get(&copy.w, parts, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&copy.s, parts, 1));
-    if (!nvfp4) try mlx.check(mlx.mlx_vector_array_get(&copy.b, parts, 2));
-    _ = mlx.mlx_array_eval(copy.w);
-    _ = mlx.mlx_array_eval(copy.s);
-    if (copy.b.ctx != null) _ = mlx.mlx_array_eval(copy.b);
-    return copy;
-}
-
-/// Concatenate q/k/v into one projection. Dense weights are pre-transposed to
-/// [in, out] so they join on axis 1; quantized weights stay [out, in_packed]
-/// and join on axis 0 (with their scales and biases). Returns null when the
-/// three do not share a contraction dim, dtype or quant geometry.
 /// Quantized projections that read the same input, joined along their
 /// output rows so one matmul serves them all. `widths[i]` is part i's row
 /// count. A null `w` means the group was not built.
@@ -16141,109 +16142,7 @@ fn fuseRowsInPlace(
     return fused;
 }
 
-fn buildFusedQkv(
-    s: mlx.mlx_stream,
-    fa: *const FullAttnWeights,
-    q_qp: QuantParams,
-    k_qp: QuantParams,
-    v_qp: QuantParams,
-) !?FusedQkv {
-    if (fa.q_w.ctx == null or fa.k_w.ctx == null or fa.v_w.ctx == null) return null;
-    const dense = fa.q_s.ctx == null;
-    if (dense != (fa.k_s.ctx == null) or dense != (fa.v_s.ctx == null)) return null;
-    const dt = mlx.mlx_array_dtype(fa.q_w);
-    if (dt != mlx.mlx_array_dtype(fa.k_w) or dt != mlx.mlx_array_dtype(fa.v_w)) return null;
-
-    const qsh = mlx.getShape(fa.q_w);
-    const ksh = mlx.getShape(fa.k_w);
-    const vsh = mlx.getShape(fa.v_w);
-    if (qsh.len != 2 or ksh.len != 2 or vsh.len != 2) return null;
-
-    // The axis all three must agree on (the contracted dim).
-    const share_axis: usize = if (dense) 0 else 1;
-    if (qsh[share_axis] != ksh[share_axis] or qsh[share_axis] != vsh[share_axis]) return null;
-
-    if (!dense) {
-        // One dequant geometry, or the single matmul cannot describe all three.
-        if (q_qp.bits != k_qp.bits or q_qp.bits != v_qp.bits) return null;
-        if (q_qp.group_size != k_qp.group_size or q_qp.group_size != v_qp.group_size) return null;
-        if (q_qp.mode != k_qp.mode or q_qp.mode != v_qp.mode) return null;
-        const have_b = fa.q_b.ctx != null;
-        if (have_b != (fa.k_b.ctx != null) or have_b != (fa.v_b.ctx != null)) return null;
-    }
-
-    const cat = struct {
-        fn run(a: mlx.mlx_array, b: mlx.mlx_array, c: mlx.mlx_array, axis: c_int, str: mlx.mlx_stream) !mlx.mlx_array {
-            const parts = [_]mlx.mlx_array{ a, b, c };
-            const vec = mlx.mlx_vector_array_new_data(&parts, parts.len);
-            defer _ = mlx.mlx_vector_array_free(vec);
-            var joined = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(joined);
-            try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, axis, str));
-            // The matmul reads this as a contiguous buffer; a lazy concat view
-            // is the `splitPackedGateUp` trap in reverse.
-            var out = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(out);
-            try mlx.check(mlx.mlx_contiguous(&out, joined, false, str));
-            // Past the last fallible call: freeing `joined` earlier left the errdefer armed on a dangling handle.
-            try mlx.check(mlx.mlx_array_eval(out));
-            _ = mlx.mlx_array_free(joined);
-            return out;
-        }
-    }.run;
-
-    var base = mlx.mlx_array{ .ctx = null };
-    var w: mlx.mlx_array = undefined;
-    if (dense) {
-        // THE LAYOUT IS THE WHOLE CORRECTNESS ARGUMENT. The separate weights
-        // are lazy TRANSPOSE VIEWS of row-major [out, in] buffers, and mlx's
-        // matmul recognises that and dispatches the gemv that walks each
-        // output's row contiguously. Concatenating the VIEWS and materialising
-        // gives a row-major [in, out_total] matrix instead, which is a
-        // different kernel with a different accumulation order - the first
-        // version did exactly that, passed a small unit test, and diverged on
-        // the live model within ~40 tokens. So: transpose each back to
-        // [out, in], join on the OUTPUT axis, materialise, and hand back a
-        // transposed view of that. Row j of the joined buffer is then byte-
-        // identical to row j of the original, and the same kernel reads it.
-        const qt = try transposeBf16Weight(fa.q_w, s);
-        defer _ = mlx.mlx_array_free(qt);
-        const kt = try transposeBf16Weight(fa.k_w, s);
-        defer _ = mlx.mlx_array_free(kt);
-        const vt = try transposeBf16Weight(fa.v_w, s);
-        defer _ = mlx.mlx_array_free(vt);
-        base = try cat(qt, kt, vt, 0, s);
-        errdefer _ = mlx.mlx_array_free(base);
-        w = try transposeBf16Weight(base, s);
-    } else {
-        // Quantized weights are stored [out, in_packed] and consumed with
-        // transpose_w=true, so joining on axis 0 already preserves the layout.
-        w = try cat(fa.q_w, fa.k_w, fa.v_w, 0, s);
-    }
-    errdefer _ = mlx.mlx_array_free(w);
-
-    var sc = mlx.mlx_array{ .ctx = null };
-    var bi = mlx.mlx_array{ .ctx = null };
-    if (!dense) {
-        sc = try cat(fa.q_s, fa.k_s, fa.v_s, 0, s);
-        errdefer _ = mlx.mlx_array_free(sc);
-        if (fa.q_b.ctx != null) bi = try cat(fa.q_b, fa.k_b, fa.v_b, 0, s);
-    }
-
-    // Output widths read from the ORIGINAL handles: dense ones are [in, out].
-    const out_axis: usize = if (dense) 1 else 0;
-    return .{
-        .w = w,
-        .base = base,
-        .s = sc,
-        .b = bi,
-        .q_out = qsh[out_axis],
-        .k_out = ksh[out_axis],
-        .v_out = vsh[out_axis],
-    };
-}
-
-/// Slice `[B, S, total]` back into the three projections. At decode (B*S == 1)
+/// Slice a projection out of a joined [B, S, total] result. At decode (B*S == 1)
 /// every slice is contiguous memory; at prefill they are strided views whose
 /// later reshape to [B,S,H,D] splits the stride-1 axis, which MLX expresses as
 /// a view rather than a copy.
@@ -16364,7 +16263,7 @@ var residual_norm_engaged: bool = false;
 // unchanged; threadgroups 1..PF_TGS read the first PF_LINES 128-byte lines of `pf` once each, so the next
 // bandwidth-bound matmul finds them in the system cache, and return. `pfsink` is never read; the guarded store only
 // keeps the loads live, and is a relaxed atomic store because several prefetch threads may
-// write pfsink[0], which would be a data race with plain stores. MLX_SERVE_LAYER_PREFETCH_OFF=1 restores the plain seam kernel.
+// write pfsink[0], which would be a data race with plain stores. LESTO_LAYER_PREFETCH_OFF=1 restores the plain seam kernel.
 const PREFETCH_TGS: c_int = 8;
 const PREFETCH_BYTES: usize = 2 * 1024 * 1024;
 const PREFETCH_HEAD =
@@ -16386,7 +16285,7 @@ var prefetch_logged: [3]bool = @splat(false);
 
 fn prefetchOff() bool {
     if (prefetch_off) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_LAYER_PREFETCH_OFF");
+    const raw = std.c.getenv("LESTO_LAYER_PREFETCH_OFF");
     prefetch_off = raw != null and raw.?[0] == '1';
     return prefetch_off.?;
 }
@@ -16407,7 +16306,7 @@ fn getPrefetchKernel() !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new("mlxserve_residual_norm_prefetch", in_vec, out_vec, PREFETCH_SOURCE, RESIDUAL_NORM_HEADER, true, false);
+    const kernel = mlx.mlx_fast_metal_kernel_new("lesto_residual_norm_prefetch", in_vec, out_vec, PREFETCH_SOURCE, RESIDUAL_NORM_HEADER, true, false);
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     prefetch_kernel = kernel;
     return kernel;
@@ -16458,17 +16357,6 @@ fn prefetchConfig(base: ResidualNormCfgKey, ash: []const c_int, dt: mlx.mlx_dtyp
     prefetch_cfg_key[k] = key;
     return config;
 }
-pub var add_rmsnorm_override: ?bool = null;
-var add_rmsnorm_env: ?bool = null;
-
-fn addRmsNormFusedEnabled() bool {
-    if (add_rmsnorm_override) |v| return v;
-    if (add_rmsnorm_env) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_ADD_RMSNORM_FUSED");
-    const enabled = raw != null and std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "1");
-    add_rmsnorm_env = enabled;
-    return enabled;
-}
 
 fn getResidualNormKernel() !mlx.mlx_fast_metal_kernel {
     if (residual_norm_kernel) |k| return k;
@@ -16479,7 +16367,7 @@ fn getResidualNormKernel() !mlx.mlx_fast_metal_kernel {
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "mlxserve_residual_norm",
+        "lesto_residual_norm",
         in_vec,
         out_vec,
         RESIDUAL_NORM_SOURCE,
@@ -16492,19 +16380,19 @@ fn getResidualNormKernel() !mlx.mlx_fast_metal_kernel {
     return kernel;
 }
 
-/// Rows up to which MLX_SERVE_VERIFY_SEAMS=1 runs the layer tail's seams on a k-row forward (a drafter verify is 2 to 7).
+/// Rows up to which LESTO_VERIFY_SEAMS=1 runs the layer tail's seams on a k-row forward (a drafter verify is 2 to 7).
 pub const VERIFY_SEAMS_MAX_ROWS: c_int = 8;
 var verify_seams_cached: ?drafter_env.EnvValue = null;
 var verify_seams_logged = [2]u16{ 0, 0 }; // bit (rows - 2) set once that row count was logged
 /// Test seam: forces the switch without touching the process environment.
 pub var verify_seams_test_force: ?bool = null;
 
-/// The verify seams run on a drafter's verify forward on the MoE target unless MLX_SERVE_VERIFY_SEAMS=0 (any value other
+/// The verify seams run on a drafter's verify forward on the MoE target unless LESTO_VERIFY_SEAMS=0 (any value other
 /// than 1 is off); every other forward (a PLD verify, a prefill, a dense target) keeps them off unless the variable is 1.
 pub fn verifySeamsOn(drafter_verify_on_moe: bool) bool {
     if (verify_seams_test_force) |v| return v;
     const env = verify_seams_cached orelse blk: {
-        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_SEAMS"));
+        const e = drafter_env.parseEnv(std.c.getenv("LESTO_VERIFY_SEAMS"));
         verify_seams_cached = e;
         break :blk e;
     };
@@ -16663,7 +16551,7 @@ pub fn fusedResidualNorm(s: mlx.mlx_stream, a: mlx.mlx_array, b1: mlx.mlx_array,
     if (mlx.mlx_vector_array_size(outputs_vec) != @as(usize, if (pf_lines > 0) 5 else 4)) return error.MetalKernelBadOutputCount;
     if (pf_lines > 0 and o.pf_seam < prefetch_logged.len and !prefetch_logged[o.pf_seam]) {
         prefetch_logged[o.pf_seam] = true;
-        log.info("[layer-prefetch] seam{d} prefetch engaged: {d} lines of 128 B ({d} KB of {d} KB) by {d} extra threadgroups of {d} threads (MLX_SERVE_LAYER_PREFETCH_OFF=1 restores the plain seams)\n", .{ o.pf_seam, pf_lines, @divTrunc(pf_lines, 8), mlx.mlx_array_size(o.pf) * 4 / 1024, PREFETCH_TGS, tg });
+        log.info("[layer-prefetch] seam{d} prefetch engaged: {d} lines of 128 B ({d} KB of {d} KB) by {d} extra threadgroups of {d} threads (LESTO_LAYER_PREFETCH_OFF=1 restores the plain seams)\n", .{ o.pf_seam, pf_lines, @divTrunc(pf_lines, 8), mlx.mlx_array_size(o.pf) * 4 / 1024, PREFETCH_TGS, tg });
     }
     var outs: [4]mlx.mlx_array = undefined;
     // The outputs taken so far are freed when a later take fails (nothing after the loop can fail).
@@ -16698,193 +16586,13 @@ pub fn fusedResidualNorm(s: mlx.mlx_stream, a: mlx.mlx_array, b1: mlx.mlx_array,
     return .{ .sum = outs[0], .normed = outs[1], .normed2 = outs[2], .normed3 = outs[3] };
 }
 
-/// `sum = a + b` and `normed = rms_norm(sum, w, eps)` in one dispatch.
-/// Null → caller keeps the two ops. This wrapper carries the lever
-/// (opt-in - measured ~1% negative there, a bandwidth regime where one saved
-/// 4 KB read doesn't pay for leaving the metallib norm kernel).
-fn fusedAddRmsNorm(
-    s: mlx.mlx_stream,
-    a: mlx.mlx_array,
-    b: mlx.mlx_array,
-    w: mlx.mlx_array,
-    eps_arr: mlx.mlx_array,
-) !?AddNormResult {
-    if (!addRmsNormFusedEnabled()) return null;
-    return fusedAddRmsNormUngated(s, a, b, w, eps_arr);
-}
-
-/// The kernel minus the env gate - for callers with their OWN lever
-/// whose regime differs (tts.zig's frame loop is per-NODE CPU-bound, where
-/// one node replacing two is the point). Bit-identical to the composed pair;
-/// `eps_arr` must be a 0-dim f32 scalar.
-pub fn fusedAddRmsNormUngated(
-    s: mlx.mlx_stream,
-    a: mlx.mlx_array,
-    b: mlx.mlx_array,
-    w: mlx.mlx_array,
-    eps_arr: mlx.mlx_array,
-) !?AddNormResult {
-    if (w.ctx == null) return null;
-    return fusedResidualNorm(s, a, b, .{ .w_post = w, .eps = eps_arr });
-}
-
-// ── Fused per-head attention output gate ──
-//
-// A gated-attention trunk gates attention by `softplus(g_proj(x))` per head before o_proj. As
-// separate ops that is four dispatches a layer (cast to f32, logaddexp, cast
-// back, broadcast multiply) over tensors of a few KB - 160 launches per token
-// on a 40-layer model, priced by MLX_SERVE_DISPATCH_PROBE at ~1.7 us each.
-//
-// One kernel does all four. The arithmetic is MLX's, op for op: `LogAddExp`'s
-// exact max/min/log1p form from binary_ops.h (including the infinity
-// short-circuit), the same f32 -> output-dtype rounding of the gate before the
-// multiply, and the same promote-multiply-round for the product - pinned
-// bit-identical by the test below.
-//
-// MEASURED NEUTRAL, so it ships DEFAULT OFF (`MLX_SERVE_ATTN_GATE_FUSED=1`
-// opts in). Paired A/B, 3 pairs, ms/forward: off 13.112 / 13.098 /
-// 13.030 against on 13.117 / 13.116 / 13.160. Removing three dispatches a layer
-// is worth ~0.2 ms by the MLX_SERVE_DISPATCH_PROBE slope (~1.5 us each) and
-// none of it showed up, because THE GATE CHAIN IS NOT ON THE CRITICAL PATH: it
-// depends only on the layer input, so the GPU already overlaps it with the
-// q/k/v projections and SDPA. Only fusions that shorten the dependency chain
-// (router, expert gathers, lm_head) convert dispatch savings into time - price
-// a candidate by where it sits in the chain, not by counting its launches.
-// Shape is one thread per OUTPUT ELEMENT, not one threadgroup per row. The
-// first version staged the per-head gate in threadgroup memory and had a
-// single 256-thread group walk all 6144 activations of a row; at decode that
-// is one GPU core doing what the elementwise multiply it replaced spread over
-// the whole device, and it measured 2.3% SLOWER than the four-dispatch chain
-// on three consecutive pairs. Recomputing softplus once per element is ~10 ALU
-// ops against a value that is in cache - far cheaper than serializing.
-const ATTN_GATE_SOURCE =
-    \\uint i = thread_position_in_grid.x;
-    \\uint row = thread_position_in_grid.y;
-    \\if (i >= uint(NH * HD)) return;
-    \\
-    \\// softplus = logaddexp(0, g), computed in f32 and rounded to the
-    \\// activation dtype exactly where mlx_astype would round it.
-    \\float g = float(glogits[(size_t)row * NH + i / HD]);
-    \\float mx = metal::max(0.0f, g);
-    \\float mn = metal::min(0.0f, g);
-    \\float sp;
-    \\if (metal::isnan(g)) {
-    \\  sp = NAN;
-    \\} else if (metal::isinf(mx)) {
-    \\  sp = mx;
-    \\} else {
-    \\  sp = mx + log1p(metal::exp(mn - mx));
-    \\}
-    \\
-    \\size_t base = (size_t)row * (size_t)(NH * HD);
-    \\y[base + i] = T(float(attn[base + i]) * float(T(sp)));
-;
-
-var attn_gate_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var attn_gate_engaged: bool = false;
-pub var attn_gate_fused_override: ?bool = null;
-var attn_gate_fused_env: ?bool = null;
-
-fn attnGateFusedEnabled() bool {
-    if (attn_gate_fused_override) |v| return v;
-    if (attn_gate_fused_env) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_ATTN_GATE_FUSED");
-    const enabled = raw != null and std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "1");
-    attn_gate_fused_env = enabled;
-    return enabled;
-}
-
-fn getAttnGateKernel() !mlx.mlx_fast_metal_kernel {
-    if (attn_gate_kernel) |k| return k;
-    const input_names = [_][*:0]const u8{ "attn", "glogits" };
-    const output_names = [_][*:0]const u8{"y"};
-    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new(
-        "mlxserve_attn_out_gate",
-        in_vec,
-        out_vec,
-        ATTN_GATE_SOURCE,
-        "",
-        true,
-        false,
-    );
-    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    attn_gate_kernel = kernel;
-    return kernel;
-}
-
-const AttnGateCfgKey = struct { shape: ShapeKey, nh: c_int, dtype: mlx.mlx_dtype };
-var attn_gate_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
-var attn_gate_cfg_key: AttnGateCfgKey = std.mem.zeroes(AttnGateCfgKey);
-
-/// `attn_flat` [B,S,NH*HD] gated by softplus(`g_logits` [B,S,NH]) per head.
-/// Returns null (caller keeps the op chain) outside the supported shapes.
-fn fusedAttnGate(
-    s: mlx.mlx_stream,
-    attn_flat: mlx.mlx_array,
-    g_logits: mlx.mlx_array,
-    nh: c_int,
-    hd: c_int,
-) !?mlx.mlx_array {
-    if (!attnGateFusedEnabled()) return null;
-    const dt = mlx.mlx_array_dtype(attn_flat);
-    if (dt != mlx.mlx_array_dtype(g_logits)) return null;
-    if (dt != .bfloat16 and dt != .float16 and dt != .float32) return null;
-    const ash = mlx.getShape(attn_flat);
-    if (ash.len != 3 or ash[2] != nh * hd) return null;
-    const gsh = mlx.getShape(g_logits);
-    if (gsh.len != 3 or gsh[2] != nh or gsh[0] != ash[0] or gsh[1] != ash[1]) return null;
-    const rows = ash[0] * ash[1];
-    const width = nh * hd;
-    const tg: c_int = @min(@as(c_int, 256), @max(@as(c_int, 32), @divTrunc(width + 31, 32) * 32));
-    if (@rem(width, tg) != 0) return null;
-    const key = AttnGateCfgKey{ .shape = ShapeKey.from(ash), .nh = nh, .dtype = dt };
-    if (attn_gate_cfg == null or !std.meta.eql(attn_gate_cfg_key, key)) {
-        if (attn_gate_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
-        attn_gate_cfg = null; // never published after its free
-        const config = mlx.mlx_fast_metal_kernel_config_new();
-        errdefer if (attn_gate_cfg == null) {
-            _ = mlx.mlx_fast_metal_kernel_config_free(config); // unpublished
-        };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, ash.ptr, 3, dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, width, rows, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, tg, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NH", nh));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HD", hd));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TG", tg));
-        attn_gate_cfg = config;
-        attn_gate_cfg_key = key;
-    }
-
-    const inputs_arr = [_]mlx.mlx_array{ attn_flat, g_logits };
-    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
-    defer _ = mlx.mlx_vector_array_free(inputs_vec);
-    const kernel = try getAttnGateKernel();
-    var outputs_vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, attn_gate_cfg.?, s));
-    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
-    var y = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(y);
-    try mlx.check(mlx.mlx_vector_array_get(&y, outputs_vec, 0));
-    if (!attn_gate_engaged) {
-        attn_gate_engaged = true;
-        log.info("[attn] fused output-gate kernel engaged: heads={d} head_dim={d} tg={d}\n", .{ nh, hd, tg });
-    }
-    return y;
-}
-
 // ── Fused SwiGLU: silu(gate) * up in one dispatch ──
 //
 // `computeGeglu` only had a fused path for `gelu_approx`, so every SILU model - 
 // most of the matrix - ran sigmoid +
 // multiply + multiply as three dispatches, and a MoE layer pays it TWICE
 // (routed experts + shared expert). It sits on the expert chain's critical
-// path, so unlike the attention gate the launches are not overlapped: paired
+// path, so the launches are not overlapped: paired
 // A/B measured 13.12 -> 12.81 ms/forward, 3/3 pairs.
 //
 // Extending mlx_compile to the silu arm gets the same 2.4% but is NOT
@@ -16893,7 +16601,7 @@ fn fusedAttnGate(
 // rounding. This kernel does: MLX's `Sigmoid` (the two-sided form) evaluated
 // and ROUNDED TO T, then two `Multiply`s each promoting to float and rounding
 // back, exactly as the three op kernels do. Kill switch:
-// MLX_SERVE_SWIGLU_FUSED=0.
+// LESTO_SWIGLU_FUSED=0.
 // The sigmoid is a TABLE LOOKUP, not a recomputation, and that is the whole
 // trick. Writing MLX's `Sigmoid` source verbatim is not enough to reproduce it:
 // MLX's own kernels live in a metallib built with a different Metal math mode
@@ -16967,7 +16675,7 @@ var swiglu_fused_env: ?bool = null;
 fn swigluFusedEnabled() bool {
     if (swiglu_fused_override) |v| return v;
     if (swiglu_fused_env) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_SWIGLU_FUSED");
+    const raw = std.c.getenv("LESTO_SWIGLU_FUSED");
     const enabled = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
     swiglu_fused_env = enabled;
     return enabled;
@@ -17011,10 +16719,10 @@ const GateMulKind = enum(usize) {
     silu_clamp,
     fn name(self: GateMulKind) [*:0]const u8 {
         return switch (self) {
-            .silu => "mlxserve_swiglu",
-            .gelu_erf => "mlxserve_gelu_erf_mul",
-            .gelu_tanh => "mlxserve_gelu_tanh_mul",
-            .silu_clamp => "mlxserve_swiglu_clamp",
+            .silu => "lesto_swiglu",
+            .gelu_erf => "lesto_gelu_erf_mul",
+            .gelu_tanh => "lesto_gelu_tanh_mul",
+            .silu_clamp => "lesto_swiglu_clamp",
         };
     }
 };
@@ -17188,7 +16896,7 @@ fn stridedSigmoidGateMul(s: mlx.mlx_stream, x: mlx.mlx_array, g: mlx.mlx_array) 
         defer _ = mlx.mlx_vector_string_free(in_vec);
         const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
         defer _ = mlx.mlx_vector_string_free(out_vec);
-        const kh = mlx.mlx_fast_metal_kernel_new("mlxserve_strided_sigmoid_gate_mul", in_vec, out_vec, STRIDED_SIGMOID_GATE_MUL_SOURCE, "", false, false);
+        const kh = mlx.mlx_fast_metal_kernel_new("lesto_strided_sigmoid_gate_mul", in_vec, out_vec, STRIDED_SIGMOID_GATE_MUL_SOURCE, "", false, false);
         if (kh.ctx == null) return error.MetalKernelCompileFailed;
         strided_sig_gate_kernel = kh;
     }
@@ -17249,7 +16957,7 @@ fn fusedSigmoidGateMul(s: mlx.mlx_stream, x: mlx.mlx_array, g: mlx.mlx_array, he
         defer _ = mlx.mlx_vector_string_free(in_vec);
         const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
         defer _ = mlx.mlx_vector_string_free(out_vec);
-        const kh = mlx.mlx_fast_metal_kernel_new("mlxserve_sigmoid_gate_mul", in_vec, out_vec, SIGMOID_GATE_MUL_SOURCE, "", true, false);
+        const kh = mlx.mlx_fast_metal_kernel_new("lesto_sigmoid_gate_mul", in_vec, out_vec, SIGMOID_GATE_MUL_SOURCE, "", true, false);
         if (kh.ctx == null) return error.MetalKernelCompileFailed;
         sig_gate_kernel = kh;
     }
@@ -17368,7 +17076,7 @@ fn fusedGeluPleProj(s: mlx.mlx_stream, g: mlx.mlx_array, ple: mlx.mlx_array, tab
         defer _ = mlx.mlx_vector_string_free(in_vec);
         const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
         defer _ = mlx.mlx_vector_string_free(out_vec);
-        const kh = mlx.mlx_fast_metal_kernel_new("mlxserve_gelu_ple_proj", in_vec, out_vec, GELU_PLE_PROJ_SOURCE, "", true, false);
+        const kh = mlx.mlx_fast_metal_kernel_new("lesto_gelu_ple_proj", in_vec, out_vec, GELU_PLE_PROJ_SOURCE, "", true, false);
         if (kh.ctx == null) return error.MetalKernelCompileFailed;
         gelu_ple_kernel = kh;
     }
@@ -17449,7 +17157,7 @@ fn swigluJoined(s: mlx.mlx_stream, both: mlx.mlx_array) !?mlx.mlx_array {
         defer _ = mlx.mlx_vector_string_free(in_vec);
         const out_vec = mlx.mlx_vector_string_new_data(&out_names, out_names.len);
         defer _ = mlx.mlx_vector_string_free(out_vec);
-        const k = mlx.mlx_fast_metal_kernel_new("mlxserve_swiglu_joined", in_vec, out_vec, SWIGLU_JOINED_SOURCE, "", true, false);
+        const k = mlx.mlx_fast_metal_kernel_new("lesto_swiglu_joined", in_vec, out_vec, SWIGLU_JOINED_SOURCE, "", true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
         swiglu_joined_kernel = k;
     }
@@ -17491,11 +17199,11 @@ var gelu_tanh_tables: [2]?mlx.mlx_array = @splat(null);
 var gelu_tanh_declined: [2]bool = @splat(false);
 
 /// Extra per-MoE-layer elementwise dispatches injected by the sizing probe
-/// (`MLX_SERVE_DISPATCH_PROBE`). 0 = off, which is every non-diagnostic run.
+/// (`LESTO_DISPATCH_PROBE`). 0 = off, which is every non-diagnostic run.
 var dispatch_probe_cached: ?usize = null;
 pub fn dispatchProbeCount() usize {
     if (dispatch_probe_cached) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_DISPATCH_PROBE");
+    const raw = std.c.getenv("LESTO_DISPATCH_PROBE");
     const n: usize = if (raw) |r| std.fmt.parseInt(usize, std.mem.sliceTo(r, 0), 10) catch 0 else 0;
     dispatch_probe_cached = n;
     return n;
@@ -17578,7 +17286,7 @@ fn gatherQmvSource(comptime nvfp4: bool, comptime x_per_expert: bool) [:0]const 
         \\// serial dependency; VPW is 16/8/4 for bits 2/4/8, always a multiple of 4.
         \\float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         \\for (int pack = int(lane); pack < K_by_p; pack += 32) {{
-        \\  uint32_t packed = mlxserve_qpack<BITS>(w_q, wbase, pack);
+        \\  uint32_t packed = lesto_qpack<BITS>(w_q, wbase, pack);
         \\  int k_base = pack * VPW;
         \\  int gi = k_base / GS;                  // GS >= VPW, so one group per word
         \\{s}
@@ -17617,10 +17325,10 @@ const GQMV_BODY_AFFINE =
 // the word's four partial dot products are summed unscaled and the scale is
 // applied once per word rather than once per value.
 const GQMV_BODY_NVFP4 =
-    \\  float sj = mlxserve_e4m3(uint(scales[gbase + (size_t)gi]));
+    \\  float sj = lesto_e4m3(uint(scales[gbase + (size_t)gi]));
     \\  size_t xi = xoff + (size_t)k_base;
-    \\  float2 p0 = mlxserve_e2m1x2(packed, 0), p1 = mlxserve_e2m1x2(packed, 1);
-    \\  float2 p2 = mlxserve_e2m1x2(packed, 2), p3 = mlxserve_e2m1x2(packed, 3);
+    \\  float2 p0 = lesto_e2m1x2(packed, 0), p1 = lesto_e2m1x2(packed, 1);
+    \\  float2 p2 = lesto_e2m1x2(packed, 2), p3 = lesto_e2m1x2(packed, 3);
     \\  float d0 = float(x[xi + 0]) * p0.x + float(x[xi + 4]) * p0.y;
     \\  float d1 = float(x[xi + 1]) * p1.x + float(x[xi + 5]) * p1.y;
     \\  float d2 = float(x[xi + 2]) * p2.x + float(x[xi + 6]) * p2.y;
@@ -17641,7 +17349,7 @@ const GQMV_BODY_NVFP4 =
 // unit is a byte triple and the body's `>> (i * BITS)` walk is unchanged.
 pub const GQMV_AFFINE_HEADER =
     \\template <int B>
-    \\inline uint32_t mlxserve_qpack(const device uint32_t* w, size_t wbase_words, int pack) {
+    \\inline uint32_t lesto_qpack(const device uint32_t* w, size_t wbase_words, int pack) {
     \\  if (B == 3) {
     \\    const device uchar* wb = (const device uchar*)w + wbase_words * 4 + (size_t)pack * 3;
     \\    return uint32_t(wb[0]) | (uint32_t(wb[1]) << 8) | (uint32_t(wb[2]) << 16);
@@ -17651,7 +17359,7 @@ pub const GQMV_AFFINE_HEADER =
 ;
 
 const GQMV_NVFP4_HEADER = GQMV_AFFINE_HEADER ++ moe_fp4.E2M1_HEADER ++ moe_fp4.E2M1X2_HEADER ++
-    \\inline float mlxserve_e4m3(uint b) {
+    \\inline float lesto_e4m3(uint b) {
     \\  return float(as_type<half>(ushort(((b & 0x7Fu) << 7) | ((b & 0x80u) << 8))));
     \\}
 ;
@@ -17698,8 +17406,8 @@ fn gatherQmvGateUpSource(comptime nvfp4: bool) [:0]const u8 {
         \\uint32_t pu[IT];
         \\for (int i = 0; i < IT; ++i) {{
         \\  int pack = int(lane) + 32 * i;
-        \\  pg[i] = (pack < KP) ? mlxserve_qpack<BITS>(wg_q, wbase, pack) : 0u;
-        \\  pu[i] = (pack < KP) ? mlxserve_qpack<BITS>(wu_q, wbase, pack) : 0u;
+        \\  pg[i] = (pack < KP) ? lesto_qpack<BITS>(wg_q, wbase, pack) : 0u;
+        \\  pu[i] = (pack < KP) ? lesto_qpack<BITS>(wu_q, wbase, pack) : 0u;
         \\}}
         \\// Two independent 4-way accumulator sets: the gate chain and the up
         \\// chain never wait on each other.
@@ -17760,15 +17468,15 @@ const GQMV_GATEUP_BODY_AFFINE =
 ;
 
 const GQMV_GATEUP_BODY_NVFP4 =
-    \\  float sjg = mlxserve_e4m3(uint(g_scales[gbase + (size_t)gi]));
-    \\  float sju = mlxserve_e4m3(uint(u_scales[gbase + (size_t)gi]));
+    \\  float sjg = lesto_e4m3(uint(g_scales[gbase + (size_t)gi]));
+    \\  float sju = lesto_e4m3(uint(u_scales[gbase + (size_t)gi]));
     \\  float dg[4], du[4];
     \\  size_t xi = xrow + (size_t)k_base;
     \\  for (int j = 0; j < 4; ++j) {
     \\    const float xa = float(x[xi + j]);
     \\    const float xb = float(x[xi + j + 4]);
-    \\    const float2 pg2 = mlxserve_e2m1x2(packed_g, j);
-    \\    const float2 pu2 = mlxserve_e2m1x2(packed_u, j);
+    \\    const float2 pg2 = lesto_e2m1x2(packed_g, j);
+    \\    const float2 pu2 = lesto_e2m1x2(packed_u, j);
     \\    dg[j] = xa * pg2.x + xb * pg2.y;
     \\    du[j] = xa * pu2.x + xb * pu2.y;
     \\  }
@@ -17779,7 +17487,7 @@ const GQMV_GATEUP_BODY_NVFP4 =
 ;
 
 const GQMV_GATEUP_SOURCES = [2][:0]const u8{ gatherQmvGateUpSource(false), gatherQmvGateUpSource(true) };
-const GQMV_GATEUP_NAMES = [2][*:0]const u8{ "mlxserve_moe_gather_qmv_gateup", "mlxserve_moe_gather_qmv_gateup_nvfp4" };
+const GQMV_GATEUP_NAMES = [2][*:0]const u8{ "lesto_moe_gather_qmv_gateup", "lesto_moe_gather_qmv_gateup_nvfp4" };
 var gqmv_gateup_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 fn getGatherQmvGateUpKernel(nvfp4: bool) !mlx.mlx_fast_metal_kernel {
@@ -17833,7 +17541,7 @@ var gqmv_gateup_env: ?bool = null;
 fn gatherQmvGateUpEnabled() bool {
     if (gqmv_gateup_override) |v| return v;
     if (gqmv_gateup_env) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_MOE_GATEUP_FUSED");
+    const raw = std.c.getenv("LESTO_MOE_GATEUP_FUSED");
     const enabled = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
     gqmv_gateup_env = enabled;
     return enabled;
@@ -17859,7 +17567,7 @@ pub fn gatherQmvGateUp(
     limit: u32,
 ) !?mlx.mlx_array {
     if (!gatherQmvGateUpEnabled()) return null;
-    if (!mlx.streamIsGpu(s) or envFlagCached(&gqmv_disabled_env, "MLX_SERVE_MOE_GATHER_QMV_OFF")) return null;
+    if (!mlx.streamIsGpu(s) or envFlagCached(&gqmv_disabled_env, "LESTO_MOE_GATHER_QMV_OFF")) return null;
     const nvfp4 = switch (mode) {
         .affine => false,
         .nvfp4 => true,
@@ -17970,8 +17678,8 @@ fn gatherQmvGateUpRowsSource(comptime nvfp4: bool) [:0]const u8 {
         \\uint32_t pu[IT];
         \\for (int i = 0; i < IT; ++i) {{
         \\  int pack = int(lane) + 32 * i;
-        \\  pg[i] = (pack < KP) ? mlxserve_qpack<BITS>(wg_q, wbase, pack) : 0u;
-        \\  pu[i] = (pack < KP) ? mlxserve_qpack<BITS>(wu_q, wbase, pack) : 0u;
+        \\  pg[i] = (pack < KP) ? lesto_qpack<BITS>(wg_q, wbase, pack) : 0u;
+        \\  pu[i] = (pack < KP) ? lesto_qpack<BITS>(wu_q, wbase, pack) : 0u;
         \\}}
         \\float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
         \\float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
@@ -18009,7 +17717,7 @@ fn gatherQmvGateUpRowsSource(comptime nvfp4: bool) [:0]const u8 {
 }
 
 pub const GQMV_GATEUP_ROWS_SOURCES = [2][:0]const u8{ gatherQmvGateUpRowsSource(false), gatherQmvGateUpRowsSource(true) };
-const GQMV_GATEUP_ROWS_NAMES = [2][*:0]const u8{ "mlxserve_moe_gather_qmv_gateup_rows", "mlxserve_moe_gather_qmv_gateup_rows_nvfp4" };
+const GQMV_GATEUP_ROWS_NAMES = [2][*:0]const u8{ "lesto_moe_gather_qmv_gateup_rows", "lesto_moe_gather_qmv_gateup_rows_nvfp4" };
 var gqmv_gateup_rows_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 fn getGatherQmvGateUpRowsKernel(nvfp4: bool) !mlx.mlx_fast_metal_kernel {
@@ -18051,17 +17759,17 @@ fn getGatherQmvGateUpRowsKernel(nvfp4: bool) !mlx.mlx_fast_metal_kernel {
 //            (0 served: (tile, row); 1: (row, tile)). The served triple runs the served kernel; any other runs the
 //            scalar-body source, the served per-slot body inside a loop over a simdgroup's slots.
 // A device without an entry, an NVFP4 bank, or a shape a layout does not divide keeps the served layout, logged
-// once. The switch: unset, it is on exactly when the device has a table entry; MLX_SERVE_MOE_ROWS_LAYOUT=1
+// once. The switch: unset, it is on exactly when the device has a table entry; LESTO_MOE_ROWS_LAYOUT=1
 // turns it on on any device (a device without an entry then serves only what the two overrides below name); any
-// other value (MLX_SERVE_MOE_ROWS_LAYOUT=0) turns it off. Off is the served dispatch call for call. The decision is logged
-// once at the first MoE model's load (`[moe-rows-layout] switch ...`, then the plan line when on). MLX_SERVE_MOE_ROWS_LAYOUT_GATEUP
-// and MLX_SERVE_MOE_ROWS_LAYOUT_DOWN override a device's entry in the search harness's parameter format (its `joint` lines),
+// other value (LESTO_MOE_ROWS_LAYOUT=0) turns it off. Off is the served dispatch call for call. The decision is logged
+// once at the first MoE model's load (`[moe-rows-layout] switch ...`, then the plan line when on). LESTO_MOE_ROWS_LAYOUT_GATEUP
+// and LESTO_MOE_ROWS_LAYOUT_DOWN override a device's entry in the search harness's parameter format (its `joint` lines),
 // for example
 // "dd=0 sg=32 nr=1 pf=0 ax=1" and "dd=0 sps=6 tpt=1 nr=1 pf=0 ax=1"; dd, nr and pf, when given, must be the served
 // 0, 1 and 0 (the served body has no other), and a refused value keeps the served layout for that kernel.
-// The local table (`lesto tune`, src/kernel_table.zig): a valid ~/.mlx-serve/tune/kernel-plans.json, or the file named by
-// MLX_SERVE_KERNEL_TABLE (`off` or empty skips it), replaces the device's entry as a whole, "served" for a kernel
-// included, and decides the switch when MLX_SERVE_MOE_ROWS_LAYOUT is unset (`on_local`, or `off_local` when both kernels are
+// The local table (`lesto tune`, src/kernel_table.zig): a valid ~/.lesto/tune/kernel-plans.json, or the file named by
+// LESTO_KERNEL_TABLE (`off` or empty skips it), replaces the device's entry as a whole, "served" for a kernel
+// included, and decides the switch when LESTO_MOE_ROWS_LAYOUT is unset (`on_local`, or `off_local` when both kernels are
 // "served"). A refused table is logged once and treated as absent. A plan from the local table applies only to the shape
 // it was tuned at; every other call gets the served layout. The decision is `moeRowsLayoutDecideSources`, pure over its inputs,
 // and is made once per process: a table written later applies at the next start.
@@ -18114,12 +17822,12 @@ pub var moe_rows_layout_cfg_rebuilds_down: u64 = 0;
 pub var moe_rows_layout_tg_threads_override: ?c_int = null;
 var moe_rows_layout_down_fallback_logged: bool = false;
 
-/// How the switch was decided, from MLX_SERVE_MOE_ROWS_LAYOUT and whether the device has a table entry.
+/// How the switch was decided, from LESTO_MOE_ROWS_LAYOUT and whether the device has a table entry.
 pub const MoeRowsLayoutSwitch = enum {
     on_default, // unset, the device has an entry
     off_default, // unset, no entry: the served layouts
-    on_env, // MLX_SERVE_MOE_ROWS_LAYOUT=1
-    off_env, // any other value, MLX_SERVE_MOE_ROWS_LAYOUT=0 among them
+    on_env, // LESTO_MOE_ROWS_LAYOUT=1
+    off_env, // any other value, LESTO_MOE_ROWS_LAYOUT=0 among them
     on_local, // unset, a valid local table names a layout for at least one kernel
     off_local, // unset, a valid local table names "served" for both kernels
 
@@ -18128,7 +17836,7 @@ pub const MoeRowsLayoutSwitch = enum {
     }
 };
 
-/// Pure over its inputs: `raw` is MLX_SERVE_MOE_ROWS_LAYOUT's value (null when unset), `has_plan` whether the device's
+/// Pure over its inputs: `raw` is LESTO_MOE_ROWS_LAYOUT's value (null when unset), `has_plan` whether the device's
 /// table entry names a layout for either kernel.
 pub fn moeRowsLayoutDecide(raw: ?[]const u8, has_plan: bool) MoeRowsLayoutSwitch {
     const r = raw orelse return if (has_plan) .on_default else .off_default;
@@ -18142,10 +17850,10 @@ pub fn moeRowsLayoutHasPlan(p: MoeRowsLayoutPlan) bool {
 /// The once-logged switch line, without its newline.
 pub fn moeRowsLayoutSwitchLine(buf: []u8, sw: MoeRowsLayoutSwitch, g: DeviceGen) []const u8 {
     return switch (sw) {
-        .on_default => std.fmt.bufPrint(buf, "[moe-rows-layout] switch on (default: gpu gen={d} phone={} has a table entry; MLX_SERVE_MOE_ROWS_LAYOUT=0 turns it off)", .{ g.gen, g.phone }),
+        .on_default => std.fmt.bufPrint(buf, "[moe-rows-layout] switch on (default: gpu gen={d} phone={} has a table entry; LESTO_MOE_ROWS_LAYOUT=0 turns it off)", .{ g.gen, g.phone }),
         .off_default => std.fmt.bufPrint(buf, "[moe-rows-layout] switch off (default: no table entry for gpu gen={d} phone={}): the served MoE rows layouts", .{ g.gen, g.phone }),
-        .on_env => std.fmt.bufPrint(buf, "[moe-rows-layout] switch on (MLX_SERVE_MOE_ROWS_LAYOUT=1, gpu gen={d} phone={})", .{ g.gen, g.phone }),
-        .off_env => std.fmt.bufPrint(buf, "[moe-rows-layout] switch off (MLX_SERVE_MOE_ROWS_LAYOUT set and not 1): the served MoE rows layouts", .{}),
+        .on_env => std.fmt.bufPrint(buf, "[moe-rows-layout] switch on (LESTO_MOE_ROWS_LAYOUT=1, gpu gen={d} phone={})", .{ g.gen, g.phone }),
+        .off_env => std.fmt.bufPrint(buf, "[moe-rows-layout] switch off (LESTO_MOE_ROWS_LAYOUT set and not 1): the served MoE rows layouts", .{}),
         // the two local lines name the table and its date, which only `moeRowsLayoutDecideSources` knows
         .on_local, .off_local => buf[0..0],
     } catch buf[0..0];
@@ -18244,7 +17952,7 @@ pub fn moeRowsLayoutDecideSources(in: MoeRowsLayoutInputs) MoeRowsLayoutDecision
         .line_lens = @splat(0),
         .n_lines = 0,
     };
-    // 1: MLX_SERVE_MOE_ROWS_LAYOUT set to anything but 1 reads neither table.
+    // 1: LESTO_MOE_ROWS_LAYOUT set to anything but 1 reads neither table.
     const reads_tables = if (in.moe_rows_layout_raw) |r| std.mem.eql(u8, r, "1") else true;
 
     // 3 and 4: the local table when valid, as a whole, else the built-in entry.
@@ -18254,7 +17962,7 @@ pub fn moeRowsLayoutDecideSources(in: MoeRowsLayoutInputs) MoeRowsLayoutDecision
     var local_tuned: ?[]const u8 = null;
     if (reads_tables) {
         switch (in.table_switch) {
-            .off, .empty => d.push("[moe-rows-layout] local table skipped (MLX_SERVE_KERNEL_TABLE=off)", .{}),
+            .off, .empty => d.push("[moe-rows-layout] local table skipped (LESTO_KERNEL_TABLE=off)", .{}),
             .unset, .path => switch (in.local) {
                 .absent => {},
                 .refused => |det| {
@@ -18304,7 +18012,7 @@ pub fn moeRowsLayoutDecideSources(in: MoeRowsLayoutInputs) MoeRowsLayoutDecision
         } else |e| {
             p.gateup = null;
             gu_src = .env_refused;
-            d.push("[moe-rows-layout] MLX_SERVE_MOE_ROWS_LAYOUT_GATEUP refused ({s}): the served gate/up layout serves", .{@errorName(e)});
+            d.push("[moe-rows-layout] LESTO_MOE_ROWS_LAYOUT_GATEUP refused ({s}): the served gate/up layout serves", .{@errorName(e)});
         }
     }
     if (in.down_env) |raw| {
@@ -18314,7 +18022,7 @@ pub fn moeRowsLayoutDecideSources(in: MoeRowsLayoutInputs) MoeRowsLayoutDecision
         } else |e| {
             p.down = null;
             dn_src = .env_refused;
-            d.push("[moe-rows-layout] MLX_SERVE_MOE_ROWS_LAYOUT_DOWN refused ({s}): the served down layout serves", .{@errorName(e)});
+            d.push("[moe-rows-layout] LESTO_MOE_ROWS_LAYOUT_DOWN refused ({s}): the served down layout serves", .{@errorName(e)});
         }
     }
     const gu = p.gateup orelse MOE_ROWS_LAYOUT_GATEUP_SERVED;
@@ -18360,10 +18068,10 @@ pub fn moeRowsLayoutEnvFromProcess(alloc: std.mem.Allocator) !MoeRowsLayoutEnv {
     return .{
         .home = home,
         .tune_root = try kernel_table.tuneRoot(alloc, home),
-        .table_switch = kernel_table.tableSwitchFromEnv(moeRowsLayoutGetenv("MLX_SERVE_KERNEL_TABLE")),
-        .moe_rows_layout_raw = moeRowsLayoutGetenv("MLX_SERVE_MOE_ROWS_LAYOUT"),
-        .gateup_env = moeRowsLayoutGetenv("MLX_SERVE_MOE_ROWS_LAYOUT_GATEUP"),
-        .down_env = moeRowsLayoutGetenv("MLX_SERVE_MOE_ROWS_LAYOUT_DOWN"),
+        .table_switch = kernel_table.tableSwitchFromEnv(moeRowsLayoutGetenv("LESTO_KERNEL_TABLE")),
+        .moe_rows_layout_raw = moeRowsLayoutGetenv("LESTO_MOE_ROWS_LAYOUT"),
+        .gateup_env = moeRowsLayoutGetenv("LESTO_MOE_ROWS_LAYOUT_GATEUP"),
+        .down_env = moeRowsLayoutGetenv("LESTO_MOE_ROWS_LAYOUT_DOWN"),
     };
 }
 
@@ -18426,7 +18134,7 @@ fn moeRowsLayoutResolved() MoeRowsLayoutResolved {
     defer arena.deinit();
     const a = arena.allocator();
     const in: MoeRowsLayoutInputs = moe_rows_layout_inputs_override orelse blk: {
-        const env = moeRowsLayoutEnvFromProcess(a) catch MoeRowsLayoutEnv{ .home = null, .tune_root = null, .table_switch = .unset, .moe_rows_layout_raw = moeRowsLayoutGetenv("MLX_SERVE_MOE_ROWS_LAYOUT"), .gateup_env = moeRowsLayoutGetenv("MLX_SERVE_MOE_ROWS_LAYOUT_GATEUP"), .down_env = moeRowsLayoutGetenv("MLX_SERVE_MOE_ROWS_LAYOUT_DOWN") };
+        const env = moeRowsLayoutEnvFromProcess(a) catch MoeRowsLayoutEnv{ .home = null, .tune_root = null, .table_switch = .unset, .moe_rows_layout_raw = moeRowsLayoutGetenv("LESTO_MOE_ROWS_LAYOUT"), .gateup_env = moeRowsLayoutGetenv("LESTO_MOE_ROWS_LAYOUT_GATEUP"), .down_env = moeRowsLayoutGetenv("LESTO_MOE_ROWS_LAYOUT_DOWN") };
         const io = std.Io.Threaded.global_single_threaded.io();
         break :blk moeRowsLayoutGatherInputs(a, io, env) catch MoeRowsLayoutInputs{
             .moe_rows_layout_raw = env.moe_rows_layout_raw,
@@ -18615,7 +18323,7 @@ fn getGatherQmvGateUpRowsLayoutKernel() !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new("mlxserve_moe_gather_qmv_gateup_rows_layout", in_vec, out_vec, GQMV_GATEUP_ROWS_LAYOUT_SOURCE, GQMV_AFFINE_HEADER, true, false);
+    const kernel = mlx.mlx_fast_metal_kernel_new("lesto_moe_gather_qmv_gateup_rows_layout", in_vec, out_vec, GQMV_GATEUP_ROWS_LAYOUT_SOURCE, GQMV_AFFINE_HEADER, true, false);
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     gqmv_gateup_rows_layout_kernel = kernel;
     return kernel;
@@ -18633,7 +18341,7 @@ pub var moe_sorted_layers: u32 = 0;
 fn moeRowsFusedEnabled() bool {
     if (moe_rows_fused_override) |v| return v;
     if (moe_rows_fused_env) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_MOE_ROWS_FUSED");
+    const raw = std.c.getenv("LESTO_MOE_ROWS_FUSED");
     const enabled = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
     moe_rows_fused_env = enabled;
     return enabled;
@@ -18644,11 +18352,11 @@ var moe_verify_rows_cached: ?bool = null;
 var moe_verify_rows_logged: bool = false;
 
 /// Single-slot verify widths (B == 1, 2 <= S <= 8) through the rows arm, on by
-/// default (M4 Max Flash Next S=2 26.9 -> 23.5 ms); MLX_SERVE_MOE_VERIFY_ROWS=0 keeps the sorted path.
+/// default (M4 Max Flash Next S=2 26.9 -> 23.5 ms); LESTO_MOE_VERIFY_ROWS=0 keeps the sorted path.
 fn moeVerifyRowsEnabled() bool {
     if (moe_verify_rows_override) |v| return v;
     if (moe_verify_rows_cached) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_MOE_VERIFY_ROWS");
+    const raw = std.c.getenv("LESTO_MOE_VERIFY_ROWS");
     const on = moeVerifyRowsFor(if (raw) |r| std.mem.sliceTo(r, 0) else null);
     moe_verify_rows_cached = on;
     return on;
@@ -18663,12 +18371,12 @@ pub var moe_rows_gelu_off_override: ?bool = null; // test seam
 var moe_rows_gelu_off_cached: ?bool = null;
 var moe_rows_gelu_logged: bool = false;
 
-/// MLX_SERVE_MOE_ROWS_GELU_OFF=1 keeps gelu_approx (Gemma 4) off the MoE rows arm, so 2 to 8 rows
+/// LESTO_MOE_ROWS_GELU_OFF=1 keeps gelu_approx (Gemma 4) off the MoE rows arm, so 2 to 8 rows
 /// take the sorted chain as before the GELU table.
 fn moeRowsGeluOff() bool {
     if (moe_rows_gelu_off_override) |v| return v;
     if (moe_rows_gelu_off_cached) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_MOE_ROWS_GELU_OFF");
+    const raw = std.c.getenv("LESTO_MOE_ROWS_GELU_OFF");
     const off = moeRowsGeluOffFor(if (raw) |r| std.mem.sliceTo(r, 0) else null);
     moe_rows_gelu_off_cached = off;
     return off;
@@ -18681,9 +18389,9 @@ fn moeRowsGeluOffFor(env: ?[]const u8) bool {
 
 /// The attention side: a block of 2 to VERIFY_BLOCK_MAX_ROWS rows at batch 1 (a draft verify) takes the
 /// one-row decode step's attention paths widened to the block, each part behind its own off switch so one
-/// binary times them apart: `qk` the fused QK-norm+RoPE kernel (MLX_SERVE_VERIFY_BLOCK_QK_OFF), `kv` its in-place
-/// K/V write (MLX_SERVE_VERIFY_BLOCK_KV_OFF; needs `qk`), `sdpa` MLX's vector kernel on the head-dim-512 global
-/// layers (MLX_SERVE_VERIFY_BLOCK_SDPA_OFF). Each switch set to anything but "0" restores the prefill path.
+/// binary times them apart: `qk` the fused QK-norm+RoPE kernel (LESTO_VERIFY_BLOCK_QK_OFF), `kv` its in-place
+/// K/V write (LESTO_VERIFY_BLOCK_KV_OFF; needs `qk`), `sdpa` MLX's vector kernel on the head-dim-512 global
+/// layers (LESTO_VERIFY_BLOCK_SDPA_OFF). Each switch set to anything but "0" restores the prefill path.
 pub const VERIFY_BLOCK_MAX_ROWS: c_int = 8;
 const VerifyBlockPart = enum(u2) { qk = 0, kv = 1, sdpa = 2 };
 pub var verify_block_off_override: [3]?bool = .{ null, null, null }; // test seam
@@ -18695,9 +18403,9 @@ fn verifyBlockOff(part: VerifyBlockPart) bool {
     if (verify_block_off_override[i]) |v| return v;
     if (verify_block_off_cached[i]) |v| return v;
     const name: [*:0]const u8 = switch (part) {
-        .qk => "MLX_SERVE_VERIFY_BLOCK_QK_OFF",
-        .kv => "MLX_SERVE_VERIFY_BLOCK_KV_OFF",
-        .sdpa => "MLX_SERVE_VERIFY_BLOCK_SDPA_OFF",
+        .qk => "LESTO_VERIFY_BLOCK_QK_OFF",
+        .kv => "LESTO_VERIFY_BLOCK_KV_OFF",
+        .sdpa => "LESTO_VERIFY_BLOCK_SDPA_OFF",
     };
     const raw = std.c.getenv(name);
     const off = moeRowsGeluOffFor(if (raw) |r| std.mem.sliceTo(r, 0) else null);
@@ -18709,7 +18417,7 @@ fn verifyBlockLogOnce(part: VerifyBlockPart, rows: c_int) void {
     const i = @intFromEnum(part);
     if (verify_block_logged[i]) return;
     verify_block_logged[i] = true;
-    log.info("[verify-block] {s} serves a {d}-row block (MLX_SERVE_VERIFY_BLOCK_{s}_OFF=1 restores the prefill path)\n", .{ @tagName(part), rows, switch (part) {
+    log.info("[verify-block] {s} serves a {d}-row block (LESTO_VERIFY_BLOCK_{s}_OFF=1 restores the prefill path)\n", .{ @tagName(part), rows, switch (part) {
         .qk => "QK",
         .kv => "KV",
         .sdpa => "SDPA",
@@ -18739,7 +18447,7 @@ fn verifyBlockSdpaVector(batch: c_int, seq_len: c_int, head_dim: c_int, hq: c_in
     return !verifyBlockOff(.sdpa);
 }
 
-/// Row-exact verify attention (MLX_SERVE_VERIFY_ROW_ATTN, on by default in a drafter verify on the MoE target): a 2-to-8-row block runs one SDPA call
+/// Row-exact verify attention (LESTO_VERIFY_ROW_ATTN, on by default in a drafter verify on the MoE target): a 2-to-8-row block runs one SDPA call
 /// per row, each shaped exactly as the one-row decode step at that row's position (one query, the same keys, the
 /// same mask), so every row computes the bits one-row decode computes. A multi-query call does not: MLX sizes the
 /// vector kernel's 2-pass split from the query count (scaled_dot_product_attention.cpp sdpa_vector_2pass `blocks`),
@@ -18748,7 +18456,7 @@ pub var verify_row_attn_override: ?bool = null; // test seam
 var verify_row_attn_env: ?drafter_env.EnvValue = null;
 var verify_row_attn_logged: bool = false;
 
-/// Row-exact verify projections (MLX_SERVE_VERIFY_ROW_QMM, on by default in a drafter verify on the MoE target): an affine projection of 2 to 8 rows
+/// Row-exact verify projections (LESTO_VERIFY_ROW_QMM, on by default in a drafter verify on the MoE target): an affine projection of 2 to 8 rows
 /// runs MLX's quantized matmul with Lesto's row-exact flag (ops.cpp set_quantized_matmul_row_exact), which keeps it
 /// on the one-row qmv kernel (no qmv_wide, no matrix kernel): every row gets its own threadgroups and the one-row
 /// reduction, as one decode row (M = 1) runs it.
@@ -18756,12 +18464,12 @@ pub var verify_row_qmm_override: ?bool = null; // test seam
 var verify_row_qmm_env: ?drafter_env.EnvValue = null;
 var verify_row_qmm_logged: bool = false;
 
-/// On in a drafter's verify on the MoE target (`row_exact_verify_moe`) unless MLX_SERVE_VERIFY_ROW_QMM=0; "1" turns it
+/// On in a drafter's verify on the MoE target (`row_exact_verify_moe`) unless LESTO_VERIFY_ROW_QMM=0; "1" turns it
 /// on for any drafter verify, any other value is off.
 pub fn verifyRowQmm() bool {
     if (verify_row_qmm_override) |v| return v;
     const env = verify_row_qmm_env orelse blk: {
-        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ROW_QMM"));
+        const e = drafter_env.parseEnv(std.c.getenv("LESTO_VERIFY_ROW_QMM"));
         verify_row_qmm_env = e;
         break :blk e;
     };
@@ -18777,16 +18485,16 @@ fn verifyRowQmmFor(x: mlx.mlx_array) bool {
     const on = rows >= 2 and rows <= VERIFY_BLOCK_MAX_ROWS;
     if (on and !verify_row_qmm_logged) {
         verify_row_qmm_logged = true;
-        log.info("[verify-row-qmm] a {d}-row projection takes MLX's qmv as one decode row does (MLX_SERVE_VERIFY_ROW_QMM=0 restores the verify lanes)\n", .{rows});
+        log.info("[verify-row-qmm] a {d}-row projection takes MLX's qmv as one decode row does (LESTO_VERIFY_ROW_QMM=0 restores the verify lanes)\n", .{rows});
     }
     return on;
 }
 
-/// The 2-bit shortlist scan on MLX's qmv_wide (MLX_SERVE_HEAD_WIDE_ROWS, on by default since lab row c19rel; "0" or any
+/// The 2-bit shortlist scan on MLX's qmv_wide (LESTO_HEAD_WIDE_ROWS, on by default since lab row c19rel; "0" or any
 /// value other than "1" restores qmv): its 1 to 3 rows take qmv_wide under
 /// Lesto's wide-rows flag (ops.cpp set_quantized_matmul_wide_rows), so one decode row and a 3-row verify share one
 /// reduction and the verify reads the 2-bit copy once (M4 head shape: 1 row 657 us against qmv's 704, 3 rows 1192 against
-/// 2107 for three qmv rows). It acts only under MLX_SERVE_HEAD_SHORTLIST=1 (the 2-bit copy exists only there), with or
+/// 2107 for three qmv rows). It acts only under LESTO_HEAD_SHORTLIST=1 (the 2-bit copy exists only there), with or
 /// without a drafter: decode and verify must share it, so it is not scoped to the verify. It changes decode's rounding
 /// against qmv; served with and without a drafter, its replies were byte-identical to shortlist decode on qmv on the
 /// benchmark's general text.
@@ -18797,7 +18505,7 @@ var head_wide_rows_logged: bool = false;
 pub fn headWideRows() bool {
     if (head_wide_rows_override) |v| return v;
     if (head_wide_rows_cached) |v| return v;
-    const on = headWideRowsValue(std.c.getenv("MLX_SERVE_HEAD_WIDE_ROWS"));
+    const on = headWideRowsValue(std.c.getenv("LESTO_HEAD_WIDE_ROWS"));
     head_wide_rows_cached = on;
     return on;
 }
@@ -18810,14 +18518,14 @@ pub fn headWideRowsValue(raw: ?[*:0]const u8) bool {
     };
 }
 
-test "head-wide rows: the switch MLX_SERVE_HEAD_WIDE_ROWS is on when unset or 1, off for 0, empty or anything else" {
+test "head-wide rows: the switch LESTO_HEAD_WIDE_ROWS is on when unset or 1, off for 0, empty or anything else" {
     try testing.expect(headWideRowsValue(null));
     try testing.expect(headWideRowsValue("1"));
     for ([_][*:0]const u8{ "0", "", "true", "11", "1 " }) |v| try testing.expect(!headWideRowsValue(v));
 }
 
-/// One-row decode on the verify lanes (MLX_SERVE_DECODE_LANES, on by default for a drafting request on the MoE target once
-/// MLX_SERVE_VERIFY_QMV_ROWS=0, which is on by default there and turns the lanes off, `decodeLanesSwitch`): a one-row 4-bit projection whose
+/// One-row decode on the verify lanes (LESTO_DECODE_LANES, on by default for a drafting request on the MoE target once
+/// LESTO_VERIFY_QMV_ROWS=0, which is on by default there and turns the lanes off, `decodeLanesSwitch`): a one-row 4-bit projection whose
 /// shape verifyQmm serves with its split-K tile at 2 and 3 rows runs that tile at 1 row, with the same column tile
 /// and K parts, so each output's reduction order is the one the verify uses and a 3-row verify computes decode's bits
 /// on these shapes without a per-row replay (lab diag175dr3vmb2: 0 differing values on every 4-bit verify shape).
@@ -18838,14 +18546,14 @@ pub fn decodeLanes() bool {
 }
 
 /// Whether a drafting request takes the decode lanes (its ForwardCtx.decode_lanes, generate.zig lanesRequest): on for a
-/// drafter on the MoE target unless MLX_SERVE_DECODE_LANES=0; "1" turns it on for any target, any other value is off.
-/// MLX_SERVE_VERIFY_QMV_ROWS wins over it: on by default with a drafter on the MoE target (lab row c19rel), so the lanes
-/// serve only where MLX_SERVE_VERIFY_QMV_ROWS=0 (configuration C9) or on a target where the qmv rows switch is off.
+/// drafter on the MoE target unless LESTO_DECODE_LANES=0; "1" turns it on for any target, any other value is off.
+/// LESTO_VERIFY_QMV_ROWS wins over it: on by default with a drafter on the MoE target (lab row c19rel), so the lanes
+/// serve only where LESTO_VERIFY_QMV_ROWS=0 (configuration C9) or on a target where the qmv rows switch is off.
 pub fn decodeLanesSwitch(target_is_moe: bool) bool {
     // C14: the served multi-row verify replaces the lanes, so decode stays on MLX's one-row qmv.
     if (verifyQmvRowsSwitch(target_is_moe)) return false;
     const env = decode_lanes_env orelse blk: {
-        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_DECODE_LANES"));
+        const e = drafter_env.parseEnv(std.c.getenv("LESTO_DECODE_LANES"));
         decode_lanes_env = e;
         break :blk e;
     };
@@ -18869,14 +18577,14 @@ fn leadingRows(xs: []const c_int) c_int {
 
 /// The split-K launch verifyQmm makes for this shape at 2 and 3 rows (the verify block and its replay), or null when
 /// either width takes another lane, another tile, or stock.
-/// Diagnostic filter for served probes (`MLX_SERVE_DECODE_LANES_N`, comma-separated output widths, at most 8): the lanes
+/// Diagnostic filter for served probes (`LESTO_DECODE_LANES_N`, comma-separated output widths, at most 8): the lanes
 /// take only those N, so a probe can price each served shape. Unset: every N. A drafter run must leave it unset, since
 /// a filtered decode no longer matches the verify.
 var decode_lanes_n_cache: ?[8]c_int = null;
 fn decodeLanesNAllowed(N: c_int) bool {
     const list = decode_lanes_n_cache orelse blk: {
         var l: [8]c_int = @splat(0);
-        if (std.c.getenv("MLX_SERVE_DECODE_LANES_N")) |p| {
+        if (std.c.getenv("LESTO_DECODE_LANES_N")) |p| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(p), ',');
             var i: usize = 0;
             while (it.next()) |tok| : (i += 1) {
@@ -18955,12 +18663,12 @@ fn decodeLanesQmm(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx
     const N = mlx.getShape(w)[0];
     if (!decode_lanes_logged) {
         decode_lanes_logged = true;
-        log.info("[decode-lanes] one-row decode takes the verify lanes' split-K tile: K={d} N={d} bn={d} k_parts={d} (MLX_SERVE_DECODE_LANES=0 restores qmv)\n", .{ K, N, plan.bn, plan.k_parts });
+        log.info("[decode-lanes] one-row decode takes the verify lanes' split-K tile: K={d} N={d} bn={d} k_parts={d} (LESTO_DECODE_LANES=0 restores qmv)\n", .{ K, N, plan.bn, plan.k_parts });
     }
     return try runVerifyQmmSplitk(s, x, w, sc, bi, bits, group_size, 1, K, N, xd, xsh, plan.bn, plan.k_parts);
 }
 
-/// Configuration C14's verify (MLX_SERVE_VERIFY_QMV_ROWS; on by default for a drafter on the MoE target since lab row c19rel,
+/// Configuration C14's verify (LESTO_VERIFY_QMV_ROWS; on by default for a drafter on the MoE target since lab row c19rel,
 /// "0" or any value other than "1" turns it off, "1" turns it on for any target):
 /// one-row decode keeps MLX's stock qmv / qmv_fast, and the drafter's 2- and 3-row verify runs its bf16 4-bit group-64
 /// projections, on the shapes C9's decode lanes serve and joined as C9 joins them (Q|K|V 8192x2816, sliding O 2816x4096,
@@ -18971,13 +18679,13 @@ fn decodeLanesQmm(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx
 /// measured +0.250 ms a verify over the split-K lanes (+0.681 for the earlier pick).
 /// Any other projection keeps its existing route.
 ///
-/// The switch turns the decode lanes off by itself (`decodeLanesSwitch`), whatever MLX_SERVE_DECODE_LANES says, and acts
-/// only inside a row-exact verify (MLX_SERVE_VERIFY_ROW_QMM, on by default in a drafter verify on the MoE target): a
-/// server without a drafter (C0) runs as before, and a drafter server with MLX_SERVE_VERIFY_QMV_ROWS=0 runs C9.
+/// The switch turns the decode lanes off by itself (`decodeLanesSwitch`), whatever LESTO_DECODE_LANES says, and acts
+/// only inside a row-exact verify (LESTO_VERIFY_ROW_QMM, on by default in a drafter verify on the MoE target): a
+/// server without a drafter (C0) runs as before, and a drafter server with LESTO_VERIFY_QMV_ROWS=0 runs C9.
 ///
-/// C14's served switch set: C9's (C5's drafter arm with MLX_SERVE_VERIFY_ROW_ATTN=1 MLX_SERVE_VERIFY_ROW_QMM=1
-/// MLX_SERVE_VERIFY_ROW_MOE=1 MLX_SERVE_VERIFY_ROW_HEAD=1, plus MLX_SERVE_VERIFY_ATTN_ROWS=1 MLX_SERVE_GATEUP_ROWS_SWAP=1
-/// MLX_SERVE_HEAD_WIDE_ROWS=1) with MLX_SERVE_DECODE_LANES=0 in place of =1, plus MLX_SERVE_VERIFY_QMV_ROWS=1.
+/// C14's served switch set: C9's (C5's drafter arm with LESTO_VERIFY_ROW_ATTN=1 LESTO_VERIFY_ROW_QMM=1
+/// LESTO_VERIFY_ROW_MOE=1 LESTO_VERIFY_ROW_HEAD=1, plus LESTO_VERIFY_ATTN_ROWS=1 LESTO_GATEUP_ROWS_SWAP=1
+/// LESTO_HEAD_WIDE_ROWS=1) with LESTO_DECODE_LANES=0 in place of =1, plus LESTO_VERIFY_QMV_ROWS=1.
 pub var verify_qmv_rows_override: ?bool = null; // test seam
 var verify_qmv_rows_env: ?drafter_env.EnvValue = null;
 var verify_qmv_rows_logged: bool = false;
@@ -18992,7 +18700,7 @@ pub fn verifyQmvRows() bool {
 pub fn verifyQmvRowsSwitch(target_is_moe: bool) bool {
     if (verify_qmv_rows_override) |v| return v;
     const env = verify_qmv_rows_env orelse blk: {
-        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_QMV_ROWS"));
+        const e = drafter_env.parseEnv(std.c.getenv("LESTO_VERIFY_QMV_ROWS"));
         verify_qmv_rows_env = e;
         break :blk e;
     };
@@ -19004,7 +18712,7 @@ pub fn verifyQmvRowsValue(env: drafter_env.EnvValue, moe_default: bool) bool {
     return drafter_env.switchOn(env, moe_default);
 }
 
-test "qmv rows rps: each row's switch MLX_SERVE_VERIFY_QMV_ROWS: unset follows the MoE default, on for exactly 1, off for empty, 0 or anything else" {
+test "qmv rows rps: each row's switch LESTO_VERIFY_QMV_ROWS: unset follows the MoE default, on for exactly 1, off for empty, 0 or anything else" {
     const P = drafter_env.parseEnv;
     try testing.expect(verifyQmvRowsValue(P(null), true));
     try testing.expect(!verifyQmvRowsValue(P(null), false));
@@ -19027,16 +18735,70 @@ fn verifyQmvRowsServes(rows: c_int) bool {
     return verifyRowQmm() and row_exact_verify;
 }
 
-/// Whether this projection takes C14's served multi-row kernel: a served block (`verifyQmvRowsServes`), bf16
-/// activations, 4-bit at group size 64, and a shape C9's lanes serve (`lanesShapePlan`).
+/// Gemma 4 26B-A4B word-head shapes served by the read-once multi-row kernel:
+/// full vocabulary (262,144 words) and Latin-script keep list (162,489 words), 2,816 inputs, 4-bit group 64.
+pub const VERIFY_HEAD_K: c_int = 2816;
+pub const VERIFY_HEAD_NS = [_]c_int{ 262144, 162489 };
+
+pub var verify_head_read_once_override: ?bool = null; // test seam
+var verify_head_read_once_cached: ?bool = null;
+var verify_head_read_once_logged: bool = false;
+
+/// LESTO_VERIFY_HEAD_READ_ONCE (on by default wherever `verifyQmvRows` is on: unset or exactly "1" is on;
+/// "0", empty or anything else turns only the word head's read-once path off).
+pub fn verifyHeadReadOnce() bool {
+    if (verify_head_read_once_override) |v| return v;
+    if (verify_head_read_once_cached) |v| return v;
+    const on = verifyHeadReadOnceValue(drafter_env.parseEnv(std.c.getenv("LESTO_VERIFY_HEAD_READ_ONCE")));
+    verify_head_read_once_cached = on;
+    return on;
+}
+
+/// The switch's value: unset or exactly "1" is on, "0", empty or anything else is off.
+pub fn verifyHeadReadOnceValue(env: drafter_env.EnvValue) bool {
+    return drafter_env.switchOn(env, true);
+}
+
+/// Whether `(x, w)` at `(bits, group_size)` has one of the served word-head shapes (262,144 or 162,489 words by
+/// 2,816 inputs at 4 bits, group 64) with matching packed geometry.
+fn verifyHeadReadOnceShape(x: mlx.mlx_array, w: mlx.mlx_array, bits: u32, group_size: u32) bool {
+    if (bits != 4 or group_size != 64) return false;
+    if (x.ctx == null or w.ctx == null) return false;
+    if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32) return false;
+    const xs = mlx.getShape(x);
+    const ws = mlx.getShape(w);
+    if (xs.len < 2 or xs.len > 8 or ws.len != 2) return false;
+    const k = xs[xs.len - 1];
+    if (k != VERIFY_HEAD_K) return false;
+    if (@as(i64, ws[1]) * 32 != @as(i64, k) * @as(i64, bits)) return false;
+    const n = ws[0];
+    return n == VERIFY_HEAD_NS[0] or n == VERIFY_HEAD_NS[1];
+}
+
+test "head read once: LESTO_VERIFY_HEAD_READ_ONCE is on when unset or 1, off for anything else, and decode lanes never serve the head" {
+    const P = drafter_env.parseEnv;
+    try testing.expect(verifyHeadReadOnceValue(P(null)));
+    try testing.expect(verifyHeadReadOnceValue(P("1")));
+    for ([_][*:0]const u8{ "", "0", "2", "true", "on", "11", "1 ", " 1" }) |v| try testing.expect(!verifyHeadReadOnceValue(P(v)));
+    const src = @embedFile("transformer.zig");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    const on = verifyHeadReadOnceValue(drafter_env.parseEnv(std.c.getenv(\"LESTO_VERIFY_HEAD_READ_ONCE\")));\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n        log.info(\"[verify-head-read-once] "));
+    for (VERIFY_HEAD_NS) |n| try testing.expect(decodeLanesPlan(VERIFY_HEAD_K, n, 4, 64) == null);
+}
+
+/// Whether this projection takes the served multi-row kernel: a served block (`verifyQmvRowsServes`), bf16
+/// activations, 4-bit at group size 64, and either a lanes shape (`lanesShapePlan`) or, when
+/// `LESTO_VERIFY_HEAD_READ_ONCE` is on, one of the served word-head shapes (`verifyHeadReadOnceShape`).
 /// It is also the shape half of `joinedServes`' lanes-off decision, which src/qmv_rows_rps.zig tests on the joined shapes.
 pub fn verifyQmvRowsFor(x: mlx.mlx_array, w: mlx.mlx_array, bits: u32, group_size: u32) bool {
     if (bits != 4 or group_size != 64) return false;
+    if (x.ctx == null or w.ctx == null) return false;
     if (mlx.mlx_array_dtype(x) != .bfloat16) return false;
     const xs = mlx.getShape(x);
     if (xs.len < 2 or xs.len > 8) return false;
     if (!verifyQmvRowsServes(leadingRows(xs))) return false;
-    return lanesShapePlan(x, w, bits, group_size) != null;
+    if (lanesShapePlan(x, w, bits, group_size) != null) return true;
+    return verifyHeadReadOnce() and verifyHeadReadOnceShape(x, w, bits, group_size);
 }
 
 test "qmv rows rps: each row of a C14 verify block: the served gate needs the switch, the decode lanes off, a row-exact verify and 2 or 3 rows" {
@@ -19077,19 +18839,19 @@ var verify_row_head_env: ?drafter_env.EnvValue = null;
 var verify_row_head_logged: bool = false;
 var verify_row_head_shared_logged: bool = false;
 
-/// On in a drafter's verify on the MoE target (`row_exact_verify_moe`) unless MLX_SERVE_VERIFY_ROW_HEAD=0; "1" turns it
+/// On in a drafter's verify on the MoE target (`row_exact_verify_moe`) unless LESTO_VERIFY_ROW_HEAD=0; "1" turns it
 /// on for any drafter verify, any other value is off.
 pub fn verifyRowHead() bool {
     if (verify_row_head_override) |v| return v;
     const env = verify_row_head_env orelse blk: {
-        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ROW_HEAD"));
+        const e = drafter_env.parseEnv(std.c.getenv("LESTO_VERIFY_ROW_HEAD"));
         verify_row_head_env = e;
         break :blk e;
     };
     return drafter_env.switchOn(env, row_exact_verify_moe);
 }
 
-/// A [1, 2..8, d] verify block under row_exact_verify with MLX_SERVE_VERIFY_ROW_HEAD=1.
+/// A [1, 2..8, d] verify block under row_exact_verify with LESTO_VERIFY_ROW_HEAD=1.
 fn verifyRowHeadFor(x: mlx.mlx_array) bool {
     if (!verifyRowHead() or !row_exact_verify) return false;
     const xs = mlx.getShape(x);
@@ -19097,13 +18859,13 @@ fn verifyRowHeadFor(x: mlx.mlx_array) bool {
     const on = xs[1] >= 2 and xs[1] <= VERIFY_BLOCK_MAX_ROWS;
     if (on and !verify_row_head_logged) {
         verify_row_head_logged = true;
-        log.info("[verify-row-head] a {d}-row block scores each row through the head shortlist as one decode row does (MLX_SERVE_VERIFY_ROW_HEAD=0 restores the full head)\n", .{xs[1]});
+        log.info("[verify-row-head] a {d}-row block scores each row through the head shortlist as one decode row does (LESTO_VERIFY_ROW_HEAD=0 restores the full head)\n", .{xs[1]});
     }
     return on;
 }
 
 /// Set only around a model drafter's verify forward and its accepted-prefix replay (Generator.nextDrafter), a PLD verify
-/// and its rollback re-forward under MLX_SERVE_PLD_ROW_EXACT=1 (Generator.nextPld), and the row probe's k-row forward:
+/// and its rollback re-forward under LESTO_PLD_ROW_EXACT=1 (Generator.nextPld), and the row probe's k-row forward:
 /// the row-exact switches serve those and nothing else (no prompt chunk, batched decode, PLD with the switch off,
 /// forced-token commit or embedding).
 pub var row_exact_verify: bool = false;
@@ -19117,7 +18879,7 @@ pub var verify_row_moe_override: ?bool = null; // test seam
 var verify_row_moe_env: ?drafter_env.EnvValue = null;
 var verify_row_moe_logged: bool = false;
 
-/// Lab row 175dr3vrt, MLX_SERVE_VERIFY_ROUTER_ROWS (on by default in a drafter's verify on the MoE target since lab row
+/// Lab row 175dr3vrt, LESTO_VERIFY_ROUTER_ROWS (on by default in a drafter's verify on the MoE target since lab row
 /// c19rel; "0" or any value other than "1" is off, "1" turns it on for any drafter verify): the row-exact MoE
 /// (`moeRowsBatched`) routes all of a block's rows in one router dispatch, `routerQmv8TopKRows`, instead of one
 /// `routerQmv8TopK` dispatch a row; each row's indices, weights and logits are the one-row kernel's bit for bit.
@@ -19127,7 +18889,7 @@ var verify_router_rows_env: ?drafter_env.EnvValue = null;
 fn verifyRouterRows() bool {
     if (verify_router_rows_override) |v| return v;
     const env = verify_router_rows_env orelse blk: {
-        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ROUTER_ROWS"));
+        const e = drafter_env.parseEnv(std.c.getenv("LESTO_VERIFY_ROUTER_ROWS"));
         verify_router_rows_env = e;
         break :blk e;
     };
@@ -19139,35 +18901,35 @@ fn verifyRouterRowsFrom(env: drafter_env.EnvValue, moe_default: bool) bool {
     return drafter_env.switchOn(env, moe_default);
 }
 
-/// MLX_SERVE_VERIFY_ROW_MOE_FUSED=0: the row-exact MoE runs one moeMLP2 per row instead of the shared dispatches.
+/// LESTO_VERIFY_ROW_MOE_FUSED=0: the row-exact MoE runs one moeMLP2 per row instead of the shared dispatches.
 fn verifyRowMoeFusedOff() bool {
     const S = struct {
         var v: ?bool = null;
     };
     if (S.v) |b| return b;
-    const raw = std.c.getenv("MLX_SERVE_VERIFY_ROW_MOE_FUSED");
+    const raw = std.c.getenv("LESTO_VERIFY_ROW_MOE_FUSED");
     S.v = raw != null and raw.?[0] == '0';
     return S.v.?;
 }
 
-/// On in a drafter's verify on the MoE target (`row_exact_verify_moe`) unless MLX_SERVE_VERIFY_ROW_MOE=0; "1" turns it
+/// On in a drafter's verify on the MoE target (`row_exact_verify_moe`) unless LESTO_VERIFY_ROW_MOE=0; "1" turns it
 /// on for any drafter verify, any other value is off.
 pub fn verifyRowMoe() bool {
     if (verify_row_moe_override) |v| return v;
     const env = verify_row_moe_env orelse blk: {
-        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ROW_MOE"));
+        const e = drafter_env.parseEnv(std.c.getenv("LESTO_VERIFY_ROW_MOE"));
         verify_row_moe_env = e;
         break :blk e;
     };
     return drafter_env.switchOn(env, row_exact_verify_moe);
 }
 
-/// On in a drafter's verify on the MoE target (`row_exact_verify_moe`) unless MLX_SERVE_VERIFY_ROW_ATTN=0; "1" turns it
+/// On in a drafter's verify on the MoE target (`row_exact_verify_moe`) unless LESTO_VERIFY_ROW_ATTN=0; "1" turns it
 /// on for any drafter verify, any other value is off.
 pub fn verifyRowAttn() bool {
     if (verify_row_attn_override) |v| return v;
     const env = verify_row_attn_env orelse blk: {
-        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ROW_ATTN"));
+        const e = drafter_env.parseEnv(std.c.getenv("LESTO_VERIFY_ROW_ATTN"));
         verify_row_attn_env = e;
         break :blk e;
     };
@@ -19178,7 +18940,7 @@ pub var verify_attn_rows_override: ?bool = null; // test seam
 var verify_attn_rows_env: ?drafter_env.EnvValue = null;
 var verify_attn_rows_logged: bool = false;
 
-/// MLX_SERVE_VERIFY_ATTN_ROWS (lab row 175dr3va; on by default in a drafter's verify on the MoE target since lab row
+/// LESTO_VERIFY_ATTN_ROWS (lab row 175dr3va; on by default in a drafter's verify on the MoE target since lab row
 /// c19rel): the row-exact verify's attention runs
 /// all rows together (`verify_attn_rows.sdpa`: MLX's two-pass pair as two dispatches, or its one-pass kernel as one,
 /// each row bit-identical to its decode call) wherever every row takes MLX's sdpa_vector route of one kind (all two-pass,
@@ -19187,7 +18949,7 @@ var verify_attn_rows_logged: bool = false;
 pub fn verifyAttnRows() bool {
     if (verify_attn_rows_override) |v| return v;
     const env = verify_attn_rows_env orelse blk: {
-        const e = drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ATTN_ROWS"));
+        const e = drafter_env.parseEnv(std.c.getenv("LESTO_VERIFY_ATTN_ROWS"));
         verify_attn_rows_env = e;
         break :blk e;
     };
@@ -19203,24 +18965,24 @@ pub fn verifyAttnRowsFrom(env: drafter_env.EnvValue, moe_default: bool) bool {
 fn verifyAttnRowsLogOnce(rows: c_int, route: verify_attn_rows.Route) void {
     if (verify_attn_rows_logged) return;
     verify_attn_rows_logged = true;
-    log.info("[verify-attn-rows] a {d}-row block runs all rows' decode-shaped attention together, {s} (MLX_SERVE_VERIFY_ATTN_ROWS=0 restores one call a row)\n", .{ rows, if (route == .two_pass) "two-pass: 2 dispatches" else "one-pass: 1 dispatch" });
+    log.info("[verify-attn-rows] a {d}-row block runs all rows' decode-shaped attention together, {s} (LESTO_VERIFY_ATTN_ROWS=0 restores one call a row)\n", .{ rows, if (route == .two_pass) "two-pass: 2 dispatches" else "one-pass: 1 dispatch" });
 }
 
 pub var verify_attn_pass1_paired_override: ?bool = null; // test seam
 var verify_attn_pass1_paired_cached: ?bool = null;
 var verify_attn_pass1_paired_logged: bool = false;
 
-/// MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED (on by default: unset or exactly "1" is on; "0", empty or anything else is off),
+/// LESTO_VERIFY_ATTN_PASS1_PAIRED (on by default: unset or exactly "1" is on; "0", empty or anything else is off),
 /// read once: the two-pass verify attention's pass 1 (`verify_attn_rows.runPass1`) offers each call to the paired-head
 /// kernel (`verify_attn_race_kernel.zig`: one SIMD group computes both query heads of a pair from one load of each K and V
 /// element), which takes 2 and 3 rows on the sliding and global shapes and declines anything else to the current kernel.
 /// Each partial, sum and max stays bit-identical to the current pass 1, and the switch acts only inside the row-exact
-/// verify's fused attention (`verifyAttnRows`), so its default changes no reply; MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED=0
+/// verify's fused attention (`verifyAttnRows`), so its default changes no reply; LESTO_VERIFY_ATTN_PASS1_PAIRED=0
 /// keeps the current pass 1.
 pub fn verifyAttnPass1Paired() bool {
     if (verify_attn_pass1_paired_override) |v| return v;
     if (verify_attn_pass1_paired_cached) |v| return v;
-    const on = verifyAttnPass1PairedFrom(drafter_env.parseEnv(std.c.getenv("MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED")));
+    const on = verifyAttnPass1PairedFrom(drafter_env.parseEnv(std.c.getenv("LESTO_VERIFY_ATTN_PASS1_PAIRED")));
     verify_attn_pass1_paired_cached = on;
     return on;
 }
@@ -19230,20 +18992,20 @@ pub fn verifyAttnPass1PairedFrom(env: drafter_env.EnvValue) bool {
     return drafter_env.switchOn(env, true);
 }
 
-test "verify-attn-pass1-paired: the switch MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED is on when unset or exactly 1, off for 0, empty or anything else" {
+test "verify-attn-pass1-paired: the switch LESTO_VERIFY_ATTN_PASS1_PAIRED is on when unset or exactly 1, off for 0, empty or anything else" {
     const P = drafter_env.parseEnv;
     try testing.expect(verifyAttnPass1PairedFrom(P(null)));
     try testing.expect(verifyAttnPass1PairedFrom(P("1")));
     for ([_][*:0]const u8{ "", "0", "true", "on", "11", " 1", "1 " }) |v| try testing.expect(!verifyAttnPass1PairedFrom(P(v)));
     // the reader resolves through this function (whole line pinned)
     const src = @embedFile("transformer.zig");
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    const on = verifyAttnPass1PairedFrom(drafter_env.parseEnv(std.c.getenv(\"MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED\")));\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    const on = verifyAttnPass1PairedFrom(drafter_env.parseEnv(std.c.getenv(\"LESTO_VERIFY_ATTN_PASS1_PAIRED\")));\n"));
 }
 
 fn verifyAttnPass1PairedLogOnce(rows: c_int) void {
     if (verify_attn_pass1_paired_logged) return;
     verify_attn_pass1_paired_logged = true;
-    log.info("[verify-attn-pass1-paired] a {d}-row block's two-pass pass 1 runs the paired-head kernel (MLX_SERVE_VERIFY_ATTN_PASS1_PAIRED=0 restores the current pass 1)\n", .{rows});
+    log.info("[verify-attn-pass1-paired] a {d}-row block's two-pass pass 1 runs the paired-head kernel (LESTO_VERIFY_ATTN_PASS1_PAIRED=0 restores the current pass 1)\n", .{rows});
 }
 
 
@@ -19301,7 +19063,7 @@ fn sdpaRowsAsDecode(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: ml
     try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 2, s));
     if (!verify_row_attn_logged) {
         verify_row_attn_logged = true;
-        log.info("[verify-row-attn] a {d}-row block runs one decode-shaped attention call per row (MLX_SERVE_VERIFY_ROW_ATTN=0 restores the block path)\n", .{rows});
+        log.info("[verify-row-attn] a {d}-row block runs one decode-shaped attention call per row (LESTO_VERIFY_ROW_ATTN=0 restores the block path)\n", .{rows});
     }
     return out;
 }
@@ -19543,7 +19305,7 @@ test "verify-attn-rows: unset follows the MoE verify default, on for exactly \"1
     // the reader resolves through this function with the MoE verify flag (whole line pinned)
     const src = @embedFile("transformer.zig");
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    return verifyAttnRowsFrom(env, row_exact_verify_moe);\n"));
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "drafter_env.parseEnv(std.c.getenv(\"MLX_SERVE_VERIFY_ATTN_ROWS\"))"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "drafter_env.parseEnv(std.c.getenv(\"LESTO_VERIFY_ATTN_ROWS\"))"));
 }
 
 // Lab row 175dr3va's timing test (cost sheet 2026-11-29-verify-attn-rows, A1 A12). Not a pass or fail: it prints the
@@ -19805,7 +19567,7 @@ test "verify-block: the k-row attention arms and their off switches" {
 }
 
 /// The activations the rows kernels apply: SiLU (sigmoid table), and GELU-tanh read from
-/// its own table unless MLX_SERVE_MOE_ROWS_GELU_OFF=1.
+/// its own table unless LESTO_MOE_ROWS_GELU_OFF=1.
 fn moeRowsActOk(hidden_act: anytype) bool {
     return hidden_act == .silu or (hidden_act == .gelu_approx and !moeRowsGeluOff());
 }
@@ -19872,7 +19634,7 @@ pub fn gatherQmvGateUpRowsAct(
     if (!gatherQmvGateUpEnabled()) return null;
     if (!moeRowsFusedEnabled()) return null;
     if (gate_scale != null and mode != .nvfp4) return null;
-    if (!mlx.streamIsGpu(s) or envFlagCached(&gqmv_disabled_env, "MLX_SERVE_MOE_GATHER_QMV_OFF")) return null;
+    if (!mlx.streamIsGpu(s) or envFlagCached(&gqmv_disabled_env, "LESTO_MOE_GATHER_QMV_OFF")) return null;
     const nvfp4 = switch (mode) {
         .affine => false,
         .nvfp4 => true,
@@ -19984,8 +19746,8 @@ const GQMV_SOURCES = [2][2][:0]const u8{
     .{ gatherQmvSource(true, false), gatherQmvSource(true, true) },
 };
 const GQMV_NAMES = [2][2][*:0]const u8{
-    .{ "mlxserve_moe_gather_qmv", "mlxserve_moe_gather_qmv_px" },
-    .{ "mlxserve_moe_gather_qmv_nvfp4", "mlxserve_moe_gather_qmv_nvfp4_px" },
+    .{ "lesto_moe_gather_qmv", "lesto_moe_gather_qmv_px" },
+    .{ "lesto_moe_gather_qmv_nvfp4", "lesto_moe_gather_qmv_nvfp4_px" },
 };
 var gqmv_kernels: [2][2]?mlx.mlx_fast_metal_kernel = @splat(@splat(null));
 
@@ -20074,7 +19836,7 @@ pub fn gatherQmvAct(
     x_per_expert: bool,
     act_relu2: bool,
 ) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or envFlagCached(&gqmv_disabled_env, "MLX_SERVE_MOE_GATHER_QMV_OFF")) return null;
+    if (!mlx.streamIsGpu(s) or envFlagCached(&gqmv_disabled_env, "LESTO_MOE_GATHER_QMV_OFF")) return null;
     // Two dequant arithmetics, one kernel shape. Any other mode (mxfp4/mxfp8,
     // whose scales are e8m0 over different group sizes) falls back - running a
     // bank through the wrong dequant is silently wrong, not a crash.
@@ -20178,7 +19940,7 @@ pub fn gatherQmvAct(
 //
 // Each simdgroup owns one top-K slot and computes ROWS consecutive output
 // rows for it (mlxfast tuned 1-vs-4 rows per simd; 4 won). Kill switch
-// MLX_SERVE_MOE_DOWN_REDUCE_FUSED=0; bit-identity pinned by the
+// LESTO_MOE_DOWN_REDUCE_FUSED=0; bit-identity pinned by the
 // "down+reduce" parity tests.
 fn gatherQmvDownReduceSource(comptime nvfp4: bool) [:0]const u8 {
     // LPR lanes share one output row and ROWS = 32 / LPR rows ride one simdgroup
@@ -20211,7 +19973,7 @@ fn gatherQmvDownReduceSource(comptime nvfp4: bool) [:0]const u8 {
         \\uint32_t pw[IT];
         \\for (int i = 0; i < IT; ++i) {{
         \\  int pack = int(sub) + LPR * i;
-        \\  pw[i] = (pack < KP) ? mlxserve_qpack<BITS>(w_q, wbase, pack) : 0u;
+        \\  pw[i] = (pack < KP) ? lesto_qpack<BITS>(w_q, wbase, pack) : 0u;
         \\}}
         \\for (int i = 0; i < IT; ++i) {{
         \\  int pack = int(sub) + LPR * i;
@@ -20244,7 +20006,7 @@ fn gatherQmvDownReduceSource(comptime nvfp4: bool) [:0]const u8 {
 }
 
 const GQMV_DOWNRED_SOURCES = [2][:0]const u8{ gatherQmvDownReduceSource(false), gatherQmvDownReduceSource(true) };
-const GQMV_DOWNRED_NAMES = [2][*:0]const u8{ "mlxserve_moe_gather_qmv_downred", "mlxserve_moe_gather_qmv_downred_nvfp4" };
+const GQMV_DOWNRED_NAMES = [2][*:0]const u8{ "lesto_moe_gather_qmv_downred", "lesto_moe_gather_qmv_downred_nvfp4" };
 var gqmv_downred_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 fn getGatherQmvDownReduceKernel(nvfp4: bool) !mlx.mlx_fast_metal_kernel {
@@ -20294,7 +20056,7 @@ var downred_env: ?bool = null;
 fn downReduceFusedEnabled() bool {
     if (downred_override) |v| return v;
     if (downred_env) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_MOE_DOWN_REDUCE_FUSED");
+    const raw = std.c.getenv("LESTO_MOE_DOWN_REDUCE_FUSED");
     const enabled = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
     downred_env = enabled;
     return enabled;
@@ -20318,7 +20080,7 @@ pub fn gatherQmvDownReduce(
     mode: QuantMode,
 ) !?mlx.mlx_array {
     if (!downReduceFusedEnabled()) return null;
-    if (!mlx.streamIsGpu(s) or envFlagCached(&gqmv_disabled_env, "MLX_SERVE_MOE_GATHER_QMV_OFF")) return null;
+    if (!mlx.streamIsGpu(s) or envFlagCached(&gqmv_disabled_env, "LESTO_MOE_GATHER_QMV_OFF")) return null;
     const nvfp4 = switch (mode) {
         .affine => false,
         .nvfp4 => true,
@@ -20430,7 +20192,7 @@ fn gatherQmvDownReduceRowsSource(comptime nvfp4: bool) [:0]const u8 {
         \\uint32_t pw[IT];
         \\for (int i = 0; i < IT; ++i) {{
         \\  int pack = int(sub) + LPR * i;
-        \\  pw[i] = (pack < KP) ? mlxserve_qpack<BITS>(w_q, wbase, pack) : 0u;
+        \\  pw[i] = (pack < KP) ? lesto_qpack<BITS>(w_q, wbase, pack) : 0u;
         \\}}
         \\for (int i = 0; i < IT; ++i) {{
         \\  int pack = int(sub) + LPR * i;
@@ -20462,7 +20224,7 @@ fn gatherQmvDownReduceRowsSource(comptime nvfp4: bool) [:0]const u8 {
 }
 
 pub const GQMV_DOWNRED_ROWS_SOURCES = [2][:0]const u8{ gatherQmvDownReduceRowsSource(false), gatherQmvDownReduceRowsSource(true) };
-const GQMV_DOWNRED_ROWS_NAMES = [2][*:0]const u8{ "mlxserve_moe_gather_qmv_downred_rows", "mlxserve_moe_gather_qmv_downred_rows_nvfp4" };
+const GQMV_DOWNRED_ROWS_NAMES = [2][*:0]const u8{ "lesto_moe_gather_qmv_downred_rows", "lesto_moe_gather_qmv_downred_rows_nvfp4" };
 var gqmv_downred_rows_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 fn getGatherQmvDownReduceRowsKernel(nvfp4: bool) !mlx.mlx_fast_metal_kernel {
@@ -20528,7 +20290,7 @@ pub const GQMV_DOWNRED_ROWS_LAYOUT_SOURCE: [:0]const u8 = std.fmt.comptimePrint(
     \\  uint32_t pw[IT];
     \\  for (int i = 0; i < IT; ++i) {{
     \\    int pack = int(sub) + LPR * i;
-    \\    pw[i] = (pack < KP) ? mlxserve_qpack<BITS>(w_q, wbase, pack) : 0u;
+    \\    pw[i] = (pack < KP) ? lesto_qpack<BITS>(w_q, wbase, pack) : 0u;
     \\  }}
     \\  for (int i = 0; i < IT; ++i) {{
     \\    int pack = int(sub) + LPR * i;
@@ -20564,7 +20326,7 @@ fn getGatherQmvDownReduceRowsLayoutKernel() !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new("mlxserve_moe_gather_qmv_downred_rows_layout", in_vec, out_vec, GQMV_DOWNRED_ROWS_LAYOUT_SOURCE, GQMV_AFFINE_HEADER, true, false);
+    const kernel = mlx.mlx_fast_metal_kernel_new("lesto_moe_gather_qmv_downred_rows_layout", in_vec, out_vec, GQMV_DOWNRED_ROWS_LAYOUT_SOURCE, GQMV_AFFINE_HEADER, true, false);
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     gqmv_downred_rows_layout_kernel = kernel;
     return kernel;
@@ -20613,7 +20375,7 @@ pub const GQMV_DOWNRED_ROWS_ARRAY_SOURCE: [:0]const u8 =
     \\      int i = c0 + j;
     \\      int pack = int(sub) + LPR * i;
     \\      for (int t = 0; t < NR; ++t) {
-    \\        pw[t][j] = (i < IT && pack < KP) ? mlxserve_qpack<BITS>(w_q, wbase[t], pack) : 0u;
+    \\        pw[t][j] = (i < IT && pack < KP) ? lesto_qpack<BITS>(w_q, wbase[t], pack) : 0u;
     \\      }
     \\    }
     \\    for (int j = 0; j < PFE; ++j) {
@@ -20674,7 +20436,7 @@ fn getGatherQmvDownReduceRowsArrayKernel() !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new("mlxserve_moe_gather_qmv_downred_rows_array", in_vec, out_vec, GQMV_DOWNRED_ROWS_ARRAY_SOURCE, GQMV_AFFINE_HEADER, true, false);
+    const kernel = mlx.mlx_fast_metal_kernel_new("lesto_moe_gather_qmv_downred_rows_array", in_vec, out_vec, GQMV_DOWNRED_ROWS_ARRAY_SOURCE, GQMV_AFFINE_HEADER, true, false);
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     gqmv_downred_rows_array_kernel = kernel;
     return kernel;
@@ -20690,7 +20452,7 @@ var downred_rows_engaged: bool = false;
 fn gatherQmvDownReduceRowsEligible(hidden_act: anytype, gate_qp: anytype, up_qp: anytype, down_qp: anytype, N: c_int) bool {
     if (!downReduceFusedEnabled()) return false;
     if (!moeRowsFusedEnabled()) return false;
-    if (envFlagCached(&gqmv_disabled_env, "MLX_SERVE_MOE_GATHER_QMV_OFF")) return false;
+    if (envFlagCached(&gqmv_disabled_env, "LESTO_MOE_GATHER_QMV_OFF")) return false;
     if (!moeRowsActOk(hidden_act)) return false;
     if (gate_qp.bits != up_qp.bits or gate_qp.group_size != up_qp.group_size or gate_qp.mode != up_qp.mode) return false;
     switch (down_qp.mode) {
@@ -20724,7 +20486,7 @@ pub fn gatherQmvDownReduceRows(
 ) !?mlx.mlx_array {
     if (!downReduceFusedEnabled()) return null;
     if (!moeRowsFusedEnabled()) return null;
-    if (!mlx.streamIsGpu(s) or envFlagCached(&gqmv_disabled_env, "MLX_SERVE_MOE_GATHER_QMV_OFF")) return null;
+    if (!mlx.streamIsGpu(s) or envFlagCached(&gqmv_disabled_env, "LESTO_MOE_GATHER_QMV_OFF")) return null;
     const nvfp4 = switch (mode) {
         .affine => false,
         .nvfp4 => true,
@@ -21018,7 +20780,7 @@ fn splitPackedGateUp(arr: mlx.mlx_array, s: mlx.mlx_stream) !struct { gate: mlx.
 // allocator cache recycles it; numerics differ from in-kernel dequant only
 // by the bf16 rounding of w = s*q + b (pinned no-worse-than-stock by test).
 // Decode (M=1) and spec-verify widths never route. Kill switch:
-// MLX_SERVE_PREFILL_DQ_GEMM=0.
+// LESTO_PREFILL_DQ_GEMM=0.
 pub const PREFILL_DQ_GEMM_MIN_M: usize = 2048;
 
 /// Rows from which `prefillDqGemm` takes over from stock qmm. 2-bit qmm loses
@@ -21076,7 +20838,7 @@ var prefill_dq_gemm_env_cached: ?bool = null;
 pub fn prefillDqGemmEnabled() bool {
     if (prefill_dq_gemm_override) |v| return v;
     if (prefill_dq_gemm_env_cached) |v| return v;
-    const raw = std.c.getenv("MLX_SERVE_PREFILL_DQ_GEMM");
+    const raw = std.c.getenv("LESTO_PREFILL_DQ_GEMM");
     const enabled = if (raw) |r| !std.mem.eql(u8, std.mem.sliceTo(r, 0), "0") else true;
     prefill_dq_gemm_env_cached = enabled;
     return enabled;
@@ -21090,7 +20852,7 @@ test "prefillDqGemm defaults on" {
     }
     prefill_dq_gemm_override = null;
     prefill_dq_gemm_env_cached = null;
-    if (std.c.getenv("MLX_SERVE_PREFILL_DQ_GEMM") != null) return error.SkipZigTest;
+    if (std.c.getenv("LESTO_PREFILL_DQ_GEMM") != null) return error.SkipZigTest;
     try std.testing.expect(prefillDqGemmEnabled());
 }
 
@@ -21126,13 +20888,13 @@ var verify_expert_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const ExpertReduceCfgs = KernelCfgCache4([4]c_int, 1);
 var prefill_expert_reduce_cfgs = ExpertReduceCfgs{};
 
-/// MLX_SERVE_MOE_PREFILL_REDUCE_2816_OFF=1 keeps the fused expert reduce off the 26B-A4B's (8, 2816).
+/// LESTO_MOE_PREFILL_REDUCE_2816_OFF=1 keeps the fused expert reduce off the 26B-A4B's (8, 2816).
 fn moePrefillReduce2816Off() bool {
     const S = struct {
         var v: ?bool = null;
     };
     if (S.v) |v| return v;
-    S.v = std.c.getenv("MLX_SERVE_MOE_PREFILL_REDUCE_2816_OFF") != null;
+    S.v = std.c.getenv("LESTO_MOE_PREFILL_REDUCE_2816_OFF") != null;
     return S.v.?;
 }
 
@@ -21592,16 +21354,17 @@ pub fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     }
 
     // Row-exact verify: a 2-to-8-row block takes MLX's qmv like one decode row (each row its own threadgroups, the
-    // one-row reduction), not the batched lanes below. Under MLX_SERVE_DECODE_LANES a shape the lanes serve at every
+    // one-row reduction), not the batched lanes below. Under LESTO_DECODE_LANES a shape the lanes serve at every
     // width keeps the lanes: decode runs them too, so the verify rows already match decode's.
     if (try decodeLanesQmm(s, x, w, sc, bi, bits, group_size)) |y| return y;
     const lanes_plan = if (mlx.streamIsGpu(s) and sc.ctx != null and bi.ctx != null) decodeLanesPlanFor(x, w, bits, group_size) else null;
     const row_exact_qmm = verifyRowQmmFor(x) and lanes_plan == null;
-    // C14 (MLX_SERVE_VERIFY_QMV_ROWS): a row-exact 2- or 3-row block on a lanes shape takes the served multi-row kernel.
+    // Served multi-row verify: a row-exact 2- or 3-row block on a lanes shape or served word-head shape takes qmv_fast_rows.
     const served_rows = row_exact_qmm and bi.ctx != null and mlx.streamIsGpu(s) and verifyQmvRowsFor(x, w, bits, group_size);
-    if (served_rows and !verify_qmv_rows_logged) {
+    const served_head = served_rows and verifyHeadReadOnceShape(x, w, bits, group_size);
+    if (served_rows and !served_head and !verify_qmv_rows_logged) {
         verify_qmv_rows_logged = true;
-        log.info("[verify-qmv-rows] the verify's {d}-row projections on the lanes shapes take MLX's served load-once multi-row qmv (MLX_SERVE_VERIFY_QMV_ROWS=1; decode lanes off)\n", .{leadingRows(mlx.getShape(x))});
+        log.info("[verify-qmv-rows] the verify's {d}-row projections on the lanes shapes take MLX's served load-once multi-row qmv (LESTO_VERIFY_QMV_ROWS=1; decode lanes off)\n", .{leadingRows(mlx.getShape(x))});
     }
     // A planned 2- or 3-row block goes to verifyQmm below, never to the SIMD decode kernel.
     if (bi.ctx != null and !row_exact_qmm and lanes_plan == null) {
@@ -21676,6 +21439,12 @@ pub fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
         "affine",
         s,
     ));
+    if (served_head and !verify_head_read_once_logged) {
+        verify_head_read_once_logged = true;
+        const xs = mlx.getShape(x);
+        const ws = mlx.getShape(w);
+        log.info("[verify-head-read-once] word head takes served multi-row qmv: rows={d} N={d} K={d} bits={d} gs={d} (LESTO_VERIFY_HEAD_READ_ONCE=0 restores stock qmv)\n", .{ leadingRows(xs), ws[0], xs[xs.len - 1], bits, group_size });
+    }
     return result;
 }
 
@@ -21692,6 +21461,7 @@ fn prefillDqGemm(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.
     const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(last));
     const n: usize = @intCast(mlx.getShape(w)[0]);
     if (rows < prefillDqGemmRowFloorNow(bits, n, @intCast(last))) return null;
+    if (router_split_pin_active) return null; // Only MLX's quantized matmul captures the pin.
     const xd = mlx.mlx_array_dtype(x);
     if (xd != .bfloat16 and xd != .float16) return null;
 
@@ -23262,12 +23032,12 @@ test "qkv decode kernel declines non-decode widths and missing triples" {
     try testing.expectEqual(@as(?mlx.mlx_array, null), try qkvAttnDecodeKernel(s, q2, &view, 1.0, "", .{ .ctx = null }));
 }
 
-test "qkv packed-attention surface µbench (env-gated: MLX_SERVE_KVQ_UBENCH=1)" {
+test "qkv packed-attention surface µbench (env-gated: LESTO_KVQ_UBENCH=1)" {
     // Per (t_q, kv): (a) packed kernel, (b) dequant + dense sdpa, (c) bf16
     // sdpa with no dequant. Arms interleave in one process and the cell order
     // reverses per pass; BATCH launches share one eval so the sync barrier
     // does not price the cell.
-    if (!diagEnvOn("MLX_SERVE_KVQ_UBENCH")) return;
+    if (!diagEnvOn("LESTO_KVQ_UBENCH")) return;
     const old_ver = qkv_ver_override;
     qkv_ver_override = true;
     defer qkv_ver_override = old_ver;
@@ -24982,90 +24752,6 @@ test "fused softmax router: a router with no spare simdgroup routes without the 
     }
 }
 
-test "fused attention output gate is bit-identical to the softplus op chain" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    // Same bar as the router: the kernel replaces four dispatches, so it has
-    // to replace their arithmetic exactly or it is a different model. Covers
-    // the negative/positive/extreme branches of MLX's LogAddExp.
-    const s = mlx.gpuStream();
-    const allocator = testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0xA11CE00D);
-    const rnd = prng.random();
-    attn_gate_fused_override = true;
-    defer attn_gate_fused_override = null;
-
-    const B: c_int = 1;
-    const NH: c_int = 48;
-    const HD: c_int = 128;
-    for ([_]c_int{ 1, 7 }) |S| {
-        const an: usize = @intCast(B * S * NH * HD);
-        const gn: usize = @intCast(B * S * NH);
-
-        const abuf = try allocator.alloc(f32, an);
-        defer allocator.free(abuf);
-        for (abuf) |*v| v.* = (rnd.float(f32) - 0.5) * 3.0;
-        const gbuf = try allocator.alloc(f32, gn);
-        defer allocator.free(gbuf);
-        // Span the branches: large negative (softplus ~ 0), around 0, large
-        // positive (softplus ~ x), plus random.
-        for (gbuf, 0..) |*v, i| v.* = switch (i % 4) {
-            0 => -40.0,
-            1 => (rnd.float(f32) - 0.5) * 0.5,
-            2 => 30.0,
-            else => (rnd.float(f32) - 0.5) * 12.0,
-        };
-
-        const ash = [_]c_int{ B, S, NH * HD };
-        const a32 = mlx.mlx_array_new_data(abuf.ptr, &ash, 3, .float32);
-        defer _ = mlx.mlx_array_free(a32);
-        var attn = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(attn);
-        try mlx.check(mlx.mlx_astype(&attn, a32, .bfloat16, s));
-
-        const gsh = [_]c_int{ B, S, NH };
-        const g32 = mlx.mlx_array_new_data(gbuf.ptr, &gsh, 3, .float32);
-        defer _ = mlx.mlx_array_free(g32);
-        var glog = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(glog);
-        try mlx.check(mlx.mlx_astype(&glog, g32, .bfloat16, s));
-
-        // Reference: the exact op chain the attention path used before the kernel.
-        var g_f32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(g_f32);
-        try mlx.check(mlx.mlx_astype(&g_f32, glog, .float32, s));
-        const zero = mlx.mlx_array_new_float(0.0);
-        defer _ = mlx.mlx_array_free(zero);
-        var g_sp = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(g_sp);
-        try mlx.check(mlx.mlx_logaddexp(&g_sp, zero, g_f32, s));
-        var g_bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(g_bf);
-        try mlx.check(mlx.mlx_astype(&g_bf, g_sp, .bfloat16, s));
-        const g4 = [_]c_int{ B, S, NH, 1 };
-        var g_r = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(g_r);
-        try mlx.check(mlx.mlx_reshape(&g_r, g_bf, &g4, 4, s));
-        const a4 = [_]c_int{ B, S, NH, HD };
-        var attn4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(attn4);
-        try mlx.check(mlx.mlx_reshape(&attn4, attn, &a4, 4, s));
-        var ref4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ref4);
-        try mlx.check(mlx.mlx_multiply(&ref4, attn4, g_r, s));
-
-        const got = (try fusedAttnGate(s, attn, glog, NH, HD)) orelse return error.FusedGateDeclined;
-        defer _ = mlx.mlx_array_free(got);
-
-        const ref_host = try allocator.alloc(f32, an);
-        defer allocator.free(ref_host);
-        const got_host = try allocator.alloc(f32, an);
-        defer allocator.free(got_host);
-        try testReadF32(ref4, ref_host, s);
-        try testReadF32(got, got_host, s);
-        try testing.expectEqualSlices(f32, ref_host, got_host);
-    }
-}
-
 test "fused SwiGLU is bit-identical to the sigmoid+multiply+multiply chain" {
     // The reason this kernel exists instead of extending mlx_compile to the
     // silu arm: the compiled fusion is NOT bit-identical (greedy diverged at
@@ -25162,190 +24848,6 @@ test "fused SwiGLU config cache keys on the SHAPE, not the element count (restor
         try mlx.check(mlx.mlx_array_eval(got));
         const osh = mlx.getShape(got);
         try testing.expectEqualSlices(c_int, &sh, osh);
-    }
-}
-
-test "fused QKV concatenation is bit-identical to three separate projections" {
-    // A weight-layout fusion, so the bar is exact equality, not no-worse-than:
-    // each output element is the same dot product over the same contracted axis
-    // in the same order. Covers the dense-bf16 layout (weights pre-transposed
-    // to [in, out], joined on axis 1) and the quantized layout ([out, in_packed]
-    // with scales and biases, joined on axis 0).
-    const s = mlx.gpuStream();
-    const allocator = testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0x9BC1D3F7);
-    const rnd = prng.random();
-    fused_qkv_override = true;
-    defer fused_qkv_override = null;
-
-    // A WIDE contraction dim on purpose: the layout bug this pins changes the
-    // gemv's accumulation order, and over 256 terms the two orders happened to
-    // agree in bf16. At 2048 they do not.
-    const IN: c_int = 2048;
-    const Q_OUT: c_int = 128;
-    const KV_OUT: c_int = 64;
-    const S_LEN: c_int = 5; // > 1 so the prefill slice/reshape path is exercised
-
-    for ([_]bool{ true, false }) |dense| {
-        const mk = struct {
-            fn dense_w(out_dim: c_int, in_dim: c_int, r: std.Random, alloc: std.mem.Allocator, str: mlx.mlx_stream) !mlx.mlx_array {
-                // Loaded [out, in] then pre-transposed to [in, out], as
-                // maybeTransposeForBf16 leaves it.
-                const buf = try alloc.alloc(f32, @intCast(out_dim * in_dim));
-                defer alloc.free(buf);
-                for (buf) |*v| v.* = (r.float(f32) - 0.5) * 0.4;
-                const sh = [_]c_int{ out_dim, in_dim };
-                const a32 = mlx.mlx_array_new_data(buf.ptr, &sh, 2, .float32);
-                defer _ = mlx.mlx_array_free(a32);
-                var bf = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(bf);
-                try mlx.check(mlx.mlx_astype(&bf, a32, .bfloat16, str));
-                return transposeBf16Weight(bf, str);
-            }
-        };
-
-        var qw: mlx.mlx_array = undefined;
-        var kw: mlx.mlx_array = undefined;
-        var vw: mlx.mlx_array = undefined;
-        var qs = mlx.mlx_array{ .ctx = null };
-        var ks = mlx.mlx_array{ .ctx = null };
-        var vs = mlx.mlx_array{ .ctx = null };
-        var qb = mlx.mlx_array{ .ctx = null };
-        var kb = mlx.mlx_array{ .ctx = null };
-        var vb = mlx.mlx_array{ .ctx = null };
-        defer {
-            for ([_]mlx.mlx_array{ qw, kw, vw, qs, ks, vs, qb, kb, vb }) |h| {
-                if (h.ctx != null) _ = mlx.mlx_array_free(h);
-            }
-        }
-
-        if (dense) {
-            qw = try mk.dense_w(Q_OUT, IN, rnd, allocator, s);
-            kw = try mk.dense_w(KV_OUT, IN, rnd, allocator, s);
-            vw = try mk.dense_w(KV_OUT, IN, rnd, allocator, s);
-        } else {
-            const outs = [_]c_int{ Q_OUT, KV_OUT, KV_OUT };
-            var made: [3]struct { w: mlx.mlx_array, s: mlx.mlx_array, b: mlx.mlx_array } = undefined;
-            for (outs, 0..) |od, i| {
-                const buf = try allocator.alloc(f32, @intCast(od * IN));
-                defer allocator.free(buf);
-                for (buf) |*v| v.* = (rnd.float(f32) - 0.5) * 0.4;
-                const sh = [_]c_int{ od, IN };
-                const a32 = mlx.mlx_array_new_data(buf.ptr, &sh, 2, .float32);
-                defer _ = mlx.mlx_array_free(a32);
-                var bf = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(bf);
-                try mlx.check(mlx.mlx_astype(&bf, a32, .bfloat16, s));
-                var triple = mlx.mlx_vector_array_new();
-                defer _ = mlx.mlx_vector_array_free(triple);
-                try mlx.check(mlx.mlx_quantize(&triple, bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
-                var w = mlx.mlx_array_new();
-                mlx.check(mlx.mlx_vector_array_get(&w, triple, 0)) catch |e| {
-                    _ = mlx.mlx_array_free(w); // a failed op frees its own output
-                    return e;
-                };
-                var sc = mlx.mlx_array_new();
-                mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1)) catch |e| {
-                    _ = mlx.mlx_array_free(sc); // a failed op frees its own output
-                    return e;
-                };
-                var bi = mlx.mlx_array_new();
-                mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2)) catch |e| {
-                    _ = mlx.mlx_array_free(bi); // a failed op frees its own output
-                    return e;
-                };
-                made[i] = .{ .w = w, .s = sc, .b = bi };
-            }
-            qw = made[0].w;
-            qs = made[0].s;
-            qb = made[0].b;
-            kw = made[1].w;
-            ks = made[1].s;
-            kb = made[1].b;
-            vw = made[2].w;
-            vs = made[2].s;
-            vb = made[2].b;
-        }
-
-        const fa = FullAttnWeights{
-            .q_w = qw,
-            .q_s = qs,
-            .q_b = qb,
-            .k_w = kw,
-            .k_s = ks,
-            .k_b = kb,
-            .v_w = vw,
-            .v_s = vs,
-            .v_b = vb,
-            .o_w = .{ .ctx = null },
-            .o_s = .{ .ctx = null },
-            .o_b = .{ .ctx = null },
-            .q_norm = .{ .ctx = null },
-            .k_norm = .{ .ctx = null },
-        };
-        const qp = QuantParams{ .bits = 4, .group_size = 64, .mode = .affine };
-        const fused = (try buildFusedQkv(s, &fa, qp, qp, qp)) orelse return error.FusedQkvDeclined;
-        defer _ = mlx.mlx_array_free(fused.w);
-        defer if (fused.base.ctx != null) {
-            _ = mlx.mlx_array_free(fused.base);
-        };
-        defer if (fused.s.ctx != null) {
-            _ = mlx.mlx_array_free(fused.s);
-        };
-        defer if (fused.b.ctx != null) {
-            _ = mlx.mlx_array_free(fused.b);
-        };
-
-        const xn: usize = @intCast(S_LEN * IN);
-        const xbuf = try allocator.alloc(f32, xn);
-        defer allocator.free(xbuf);
-        for (xbuf) |*v| v.* = (rnd.float(f32) - 0.5) * 2.0;
-        const xsh = [_]c_int{ 1, S_LEN, IN };
-        const x32 = mlx.mlx_array_new_data(xbuf.ptr, &xsh, 3, .float32);
-        defer _ = mlx.mlx_array_free(x32);
-        var x = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x);
-        try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
-
-        var joined = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(joined);
-        if (dense) {
-            try mlx.check(mlx.mlx_matmul(&joined, x, fused.w, s));
-        } else {
-            const got = try qmatmulBits(x, fused.w, fused.s, fused.b, 4, 64, .affine, s);
-            _ = mlx.mlx_array_free(joined);
-            joined = got;
-        }
-
-        const widths = [_]c_int{ Q_OUT, KV_OUT, KV_OUT };
-        const ws = [_]mlx.mlx_array{ qw, kw, vw };
-        const ss = [_]mlx.mlx_array{ qs, ks, vs };
-        const bs = [_]mlx.mlx_array{ qb, kb, vb };
-        var off: c_int = 0;
-        for (widths, ws, ss, bs) |width, w, sc, bi| {
-            var ref = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ref);
-            if (dense) {
-                try mlx.check(mlx.mlx_matmul(&ref, x, w, s));
-            } else {
-                const r = try qmatmulBits(x, w, sc, bi, 4, 64, .affine, s);
-                _ = mlx.mlx_array_free(ref);
-                ref = r;
-            }
-            var part = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(part);
-            try sliceQkvPart(&part, joined, off, width, s);
-
-            const cnt: usize = @intCast(S_LEN * width);
-            const h1 = try allocator.alloc(f32, cnt);
-            defer allocator.free(h1);
-            const h2 = try allocator.alloc(f32, cnt);
-            defer allocator.free(h2);
-            try testReadF32(ref, h1, s);
-            try testReadF32(part, h2, s);
-            try testing.expectEqualSlices(f32, h1, h2);
-            off += width;
-        }
     }
 }
 
@@ -25879,9 +25381,6 @@ test "fused residual+RMSNorm is bit-identical to mlx_add + mlx_fast_rms_norm" {
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x0DDBA11);
     const rnd = prng.random();
-    add_rmsnorm_override = true;
-    defer add_rmsnorm_override = null;
-
     const EPS: f32 = 1e-6;
     const eps_arr = mlx.mlx_array_new_float(EPS);
     defer _ = mlx.mlx_array_free(eps_arr);
@@ -25925,7 +25424,7 @@ test "fused residual+RMSNorm is bit-identical to mlx_add + mlx_fast_rms_norm" {
                 defer _ = mlx.mlx_array_free(ref_norm);
                 try mlx.check(mlx.mlx_fast_rms_norm(&ref_norm, ref_sum, w, EPS, s));
 
-                const got = (try fusedAddRmsNorm(s, a, b, w, eps_arr)) orelse return error.FusedAddNormDeclined;
+                const got = (try fusedResidualNorm(s, a, b, .{ .w_post = w, .eps = eps_arr })) orelse return error.FusedAddNormDeclined;
                 defer _ = mlx.mlx_array_free(got.sum);
                 defer _ = mlx.mlx_array_free(got.normed);
 
@@ -25946,8 +25445,6 @@ test "fused residual+RMSNorm is bit-identical to mlx_add + mlx_fast_rms_norm" {
 
 test "fused residual+RMSNorm declines what it cannot reproduce" {
     const s = mlx.gpuStream();
-    add_rmsnorm_override = true;
-    defer add_rmsnorm_override = null;
     // mlx_array_new_data COPIES shape-worth of bytes - the buffer must really
     // hold 8192 floats (a 16-float buffer here "passed" by overreading the
     // stack until a layout shift put the guard page in range).
@@ -25962,12 +25459,12 @@ test "fused residual+RMSNorm declines what it cannot reproduce" {
     defer _ = mlx.mlx_array_free(w);
     const eps = mlx.mlx_array_new_float(1e-6);
     defer _ = mlx.mlx_array_free(eps);
-    try testing.expect((try fusedAddRmsNorm(s, a, a, w, eps)) == null);
+    try testing.expect((try fusedResidualNorm(s, a, a, .{ .w_post = w, .eps = eps })) == null);
     // Mismatched shapes must decline rather than read out of bounds.
     const s2 = [_]c_int{ 1, 4 };
     const small = mlx.mlx_array_new_data(&buf, &s2, 2, .float32);
     defer _ = mlx.mlx_array_free(small);
-    try testing.expect((try fusedAddRmsNorm(s, a, small, w, eps)) == null);
+    try testing.expect((try fusedResidualNorm(s, a, small, .{ .w_post = w, .eps = eps })) == null);
 }
 
 test "fused gate+up+SwiGLU expert kernel is bit-identical to the split gatherQmv path" {
@@ -26344,7 +25841,7 @@ fn moeRowsFusedCase(s: mlx.mlx_stream, rnd: std.Random, E: c_int, hid: c_int, in
     }
 }
 
-test "moe-rows-gelu: MLX_SERVE_MOE_ROWS_GELU_OFF keeps gelu_approx off the MoE rows arm, silu unchanged" {
+test "moe-rows-gelu: LESTO_MOE_ROWS_GELU_OFF keeps gelu_approx off the MoE rows arm, silu unchanged" {
     moe_rows_fused_override = true;
     defer moe_rows_fused_override = null;
     moe_verify_rows_override = true;
@@ -26583,7 +26080,7 @@ fn moeRowsGeluGeluRowsCase(s: mlx.mlx_stream, rnd: std.Random, gate: MoeRowsGelu
         defer _ = mlx.mlx_array_free(ir);
         const sr = try moeRowsSliceRow(s, scores, r);
         defer _ = mlx.mlx_array_free(sr);
-        const solo = (try moe_affine4.decodeAct(s, xr, moe_affine4.Bank{ .w = gate.w, .s = gate.sc, .b = gate.bi }, moe_affine4.Bank{ .w = up.w, .s = up.sc, .b = up.bi }, moe_affine4.Bank{ .w = down.w, .s = down.sc, .b = down.bi }, null, null, null, ir, sr, table, 64, true, null)) orelse return error.OneRowDeclined;
+        const solo = (try moe_affine4.decodeAct(s, xr, moe_affine4.Bank{ .w = gate.w, .s = gate.sc, .b = gate.bi }, moe_affine4.Bank{ .w = up.w, .s = up.sc, .b = up.bi }, moe_affine4.Bank{ .w = down.w, .s = down.sc, .b = down.bi }, null, null, ir, sr, table, 64, true, null)) orelse return error.OneRowDeclined;
         defer _ = mlx.mlx_array_free(solo);
         const rr = try moeRowsSliceRow(s, rows, r);
         defer _ = mlx.mlx_array_free(rr);
@@ -28180,9 +27677,9 @@ test "batchedExpertDecodePolicy: stock gather is the default on EVERY arch" {
     // by env for A/B - the finding is about the DEFAULT, and the next arch
     // with a genuinely bank-dominated decode can be measured back in.
     try testing.expect(!batchedExpertDecodePolicy("gemma4_text", false, false));
-    // MLX_SERVE_MOE_BATCHED_DECODE forces it on for any arch (experimentation A/B).
+    // LESTO_MOE_BATCHED_DECODE forces it on for any arch (experimentation A/B).
     try testing.expect(batchedExpertDecodePolicy("gemma4_text", false, true));
-    // MLX_SERVE_MOE_GATHER_DECODE is the hard override: still beats the force.
+    // LESTO_MOE_GATHER_DECODE is the hard override: still beats the force.
     try testing.expect(!batchedExpertDecodePolicy("gemma4_text", true, true));
 }
 
@@ -28491,7 +27988,7 @@ fn expectVerifyQmmNoWorseThanStock(
     const cos_stock = dot_s / (@sqrt(ns) * @sqrt(nt));
     const cos_kern = dot_k / (@sqrt(nk) * @sqrt(nt));
 
-    if (std.c.getenv("MLX_SERVE_VQMM_PARITY_DEBUG") != null) {
+    if (std.c.getenv("LESTO_VQMM_PARITY_DEBUG") != null) {
         std.debug.print(
             "[vqmm-parity] {s:>16}: n={d} max {d:.5}/{d:.5} rms {d:.6}/{d:.6} (ratio {d:.3}) cos {d:.7}/{d:.7}\n",
             .{ label, count, stock_max, kern_max, rms_stock, rms_kern, if (rms_stock > 0) rms_kern / rms_stock else 0, cos_stock, cos_kern },
@@ -28678,7 +28175,7 @@ test "verify-router-splitk: the router launch equals stock qmm bit for bit, and 
     const rnd = prng.random();
     vqmm_nax_probe_override = false;
     defer vqmm_nax_probe_override = null;
-    // the master verify-qmm switch on whatever MLX_SERVE_VERIFY_QMM holds, since verifyQmm returns null before the
+    // the master verify-qmm switch on whatever LESTO_VERIFY_QMM holds, since verifyQmm returns null before the
     // router branch when it is off
     const saved_master = verify_qmm_override;
     verify_qmm_override = true;
@@ -28859,7 +28356,7 @@ test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit
             try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
 
             // Kernel path - must ENGAGE for every listed M, at EVERY column
-            // tile the sweep can force. `MLX_SERVE_VQMM_BN` is an A/B lever,
+            // tile the sweep can force. `LESTO_VQMM_BN` is an A/B lever,
             // so a tile that silently computed the wrong thing would only
             // show up mid-measurement; null forces the shipped per-M default.
             for ([_]?c_int{null} ++ [_]?c_int{ 2, 4, 8 }) |bn_force| {
@@ -29120,7 +28617,7 @@ test "vqmmLaneFor: NAX dispatch table (M 8..16 route to the m16 tile only when t
     try testing.expectEqual(VqmmLane.none, vqmmLaneFor(1, 5120, 17408, nax_on, 8, false)); // M=1 stays qmv
     try testing.expectEqual(VqmmLane.none, vqmmLaneFor(8, 5120, 480, nax_on, 8, false)); // tiny-N floor holds for NAX too
 
-    // The M5-day A/B knob (MLX_SERVE_VERIFY_QMM_NAX_MIN_M=5): M 5..7 route
+    // The M5-day A/B knob (LESTO_VERIFY_QMM_NAX_MIN_M=5): M 5..7 route
     // to NAX, M 4 keeps split-K, and the tile geometry is still required - 
     // a lowered width never bypasses it, it falls back to the SIMD lanes.
     try testing.expectEqual(VqmmLane.nax, vqmmLaneFor(5, 5120, 17408, nax_on, 5, false));
@@ -29352,7 +28849,7 @@ test "NAX availability probe: G17 prefix + macOS 26.2 floor + fallback rehearsal
     try testing.expect(naxAvailableFrom(false, "applegpu_g17d", "26.2"));
     try testing.expect(!naxAvailableFrom(false, "applegpu_g16", "26.2"));
     try testing.expect(!naxAvailableFrom(false, "applegpu_g17d", "26.1"));
-    // MLX_SERVE_FORCE_GPU_FAMILY_FALLBACK=1 QA rehearsal: an M5 pretends the
+    // LESTO_FORCE_GPU_FAMILY_FALLBACK=1 QA rehearsal: an M5 pretends the
     // units are absent so the exact M1-M4 plain-SIMD path runs there.
     try testing.expect(!naxAvailableFrom(true, "applegpu_g17d", "26.4"));
 }
@@ -29505,19 +29002,19 @@ test "NAX host scaffolding: zero-pad to 16 rows + slice-back are exact (runs off
     }
 }
 
-test "MoE decode gather µbench (MLX_SERVE_MOE_GATHER_UBENCH=1)" {
+test "MoE decode gather µbench (LESTO_MOE_GATHER_UBENCH=1)" {
     // Reproduces the decode expert-gather with OUR self-built MLX, to
     // compare against the pip-MLX Python sim (single gather ~133us, 47-layer
     // MoE ~7.5ms). If this is far slower, the gap is our MLX build/runtime;
     // if it matches, the gap is the live server context (stream/alloc/pipeline).
-    if (std.c.getenv("MLX_SERVE_MOE_GATHER_UBENCH") == null) return error.SkipZigTest;
+    if (std.c.getenv("LESTO_MOE_GATHER_UBENCH") == null) return error.SkipZigTest;
     const io_util = @import("io_util.zig");
     const tio = testing.io;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     // Trace mode: run the gather and qmv sections in long sustained bursts so an
     // Instruments Metal System Trace shows a clean, comparable GPU timeline.
-    const gather_trace = std.c.getenv("MLX_SERVE_MOE_GATHER_TRACE") != null;
+    const gather_trace = std.c.getenv("LESTO_MOE_GATHER_TRACE") != null;
     const E: c_int = 256;
     const N: c_int = 1024; // moe_intermediate (gate/up out)
     const K: c_int = 3072; // hidden
@@ -30149,14 +29646,14 @@ test "MoE decode gather µbench (MLX_SERVE_MOE_GATHER_UBENCH=1)" {
     }
 }
 
-test "spec-verify width sweep µbench (MLX_SERVE_VERIFY_WIDTH_UBENCH=1)" {
+test "spec-verify width sweep µbench (LESTO_VERIFY_WIDTH_UBENCH=1)" {
     // What does one spec-verify forward cost as a function of the block width?
     // MLX routes transposed qmm by `get_qmv_batch_limit(K, N)`: below it the
     // weight-reuse qmv kernel runs (cost ~flat in M, bandwidth-bound), at and
     // above it the 32x32-tiled qmm_splitk runs (compute-bound, and a width of
     // 16 wastes half the 32-row tile). The limit is a per-shape number, so the
     // cliff is what this prints - a whole-model per-round estimate at each M.
-    if (std.c.getenv("MLX_SERVE_VERIFY_WIDTH_UBENCH") == null) return error.SkipZigTest;
+    if (std.c.getenv("LESTO_VERIFY_WIDTH_UBENCH") == null) return error.SkipZigTest;
     const io_util = @import("io_util.zig");
     const tio = testing.io;
     const s = mlx.gpuStream();
@@ -30253,8 +29750,8 @@ test "spec-verify width sweep µbench (MLX_SERVE_VERIFY_WIDTH_UBENCH=1)" {
     }
 }
 
-test "verifyQmm µbench: kernel vs stock per 27B shape (MLX_SERVE_VQMM_UBENCH=1)" {
-    if (std.c.getenv("MLX_SERVE_VQMM_UBENCH") == null) return error.SkipZigTest;
+test "verifyQmm µbench: kernel vs stock per 27B shape (LESTO_VQMM_UBENCH=1)" {
+    if (std.c.getenv("LESTO_VQMM_UBENCH") == null) return error.SkipZigTest;
     const io_util = @import("io_util.zig");
     const tio = testing.io;
     const s = mlx.gpuStream();
@@ -30394,8 +29891,8 @@ test "verifyQmm µbench: kernel vs stock per 27B shape (MLX_SERVE_VQMM_UBENCH=1)
     }
 }
 
-test "verifyQmm Flash Next shapes µbench: stock vs plain vs NAX per width (MLX_SERVE_VQMM_FN_UBENCH=1)" {
-    if (std.c.getenv("MLX_SERVE_VQMM_FN_UBENCH") == null) return error.SkipZigTest;
+test "verifyQmm Flash Next shapes µbench: stock vs plain vs NAX per width (LESTO_VQMM_FN_UBENCH=1)" {
+    if (std.c.getenv("LESTO_VQMM_FN_UBENCH") == null) return error.SkipZigTest;
     const io_util = @import("io_util.zig");
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xF1A5);
@@ -30479,8 +29976,8 @@ test "verifyQmm Flash Next shapes µbench: stock vs plain vs NAX per width (MLX_
     }
 }
 
-test "verifyQmm mixed-width NAX µbench (MLX_SERVE_VQMM_MIXED_UBENCH=1)" {
-    if (std.c.getenv("MLX_SERVE_VQMM_MIXED_UBENCH") == null) return error.SkipZigTest;
+test "verifyQmm mixed-width NAX µbench (LESTO_VQMM_MIXED_UBENCH=1)" {
+    if (std.c.getenv("LESTO_VQMM_MIXED_UBENCH") == null) return error.SkipZigTest;
     if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
     const io_util = @import("io_util.zig");
     const tio = testing.io;
@@ -30629,8 +30126,8 @@ test "verifyQmm mixed-width NAX µbench (MLX_SERVE_VQMM_MIXED_UBENCH=1)" {
     }
 }
 
-test "prefill qmm µbench: stock qmm vs dequant+GEMM at 27B prefill shapes (MLX_SERVE_PREFILL_QMM_UBENCH=1)" {
-    if (std.c.getenv("MLX_SERVE_PREFILL_QMM_UBENCH") == null) return error.SkipZigTest;
+test "prefill qmm µbench: stock qmm vs dequant+GEMM at 27B prefill shapes (LESTO_PREFILL_QMM_UBENCH=1)" {
+    if (std.c.getenv("LESTO_PREFILL_QMM_UBENCH") == null) return error.SkipZigTest;
     const io_util = @import("io_util.zig");
     const tio = testing.io;
     const s = mlx.gpuStream();
@@ -30752,6 +30249,24 @@ test "prefill qmm µbench: stock qmm vs dequant+GEMM at 27B prefill shapes (MLX_
     }
 }
 
+test "sliding ring review: dense cadence counts the full global context" {
+    const cfg = ModelConfig{
+        .model_type = "gemma4",
+        .sliding_ring = true,
+        .sliding_window = 1024,
+        .num_attention_heads = 16,
+        .head_dim = 256,
+        .global_head_dim = 512,
+    };
+    const chunk = 2048;
+    const offset = 32768;
+    // Unfused global scores: 16 heads * 2048 queries * 2 bytes per key.
+    // The 5120 resident keys give 320 MiB. The offset alone gives exactly
+    // 2 GiB; including the new queries' keys takes the forward over budget.
+    try testing.expectEqual(@as(u32, 48), Transformer.standardPrefillEvalCadence(&cfg, cfg.slidingRingKeep(), chunk, false));
+    try testing.expectEqual(@as(u32, 1), Transformer.standardPrefillEvalCadence(&cfg, offset, chunk, false));
+}
+
 test "prefillEvalCadence: small transients keep the coarse cadence" {
     const t = std.testing;
     fused256_override = false;
@@ -30849,7 +30364,7 @@ test "moePrefillEvalCadenceApplies: a warm turn's short MoE prefill runs one eva
 
 test "moeShortPrefillSkipsCadence: MoE only" {
     // The switch turns the predicate off for the whole process (cached env read): nothing to test then.
-    if (std.c.getenv("MLX_SERVE_MOE_SHORT_PREFILL_ONE_EVAL_OFF") != null) return error.SkipZigTest;
+    if (std.c.getenv("LESTO_MOE_SHORT_PREFILL_ONE_EVAL_OFF") != null) return error.SkipZigTest;
     const t = std.testing;
     var moe = ModelConfig{};
     moe.num_hidden_layers = 30;
@@ -31081,6 +30596,80 @@ test "splitMaskedSdpa256: verify-width array-mask rows split through the vector 
     try std.testing.expect((try splitMaskedSdpa256(s, q2, k, v, scale, m2)) == null);
 }
 
+test "sliding ring band prefill is bit-identical across chunked cache compactions" {
+    const s = mlx.gpuStream();
+    const old_ring = sliding_ring_override;
+    const old_fused = fused256_override;
+    const old_trim = sliding_block_trim_cached;
+    defer {
+        sliding_ring_override = old_ring;
+        fused256_override = old_fused;
+        sliding_block_trim_cached = old_trim;
+    }
+    sliding_ring_override = true;
+    fused256_override = true;
+    sliding_block_trim_cached = true;
+    var cfg = ModelConfig{ .model_type = "gemma4", .num_hidden_layers = 1 };
+    cfg.sliding_ring = resolveSlidingRing(&cfg, s, 1);
+    try testing.expect(cfg.sliding_ring);
+    var ring = try KVCache.init(testing.allocator, 1);
+    defer ring.deinit();
+    var full = try KVCache.init(testing.allocator, 1);
+    defer full.deinit();
+    var prng = std.Random.DefaultPrng.init(0x5a17);
+    var tally = @import("bit_identity.zig").Bf16Tally{};
+    var last_base: usize = 0;
+    var bases: usize = 0;
+    for ([_]c_int{ 2048, 2048, 2048, 2048, 2048, 87, 2048 }) |width| {
+        const k = try testRandUniformBf16(prng.random(), &.{ 1, 2, width, 256 }, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try testRandUniformBf16(prng.random(), &.{ 1, 2, width, 256 }, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(v);
+        const total = @as(c_int, @intCast(full.step)) + width;
+        const local = slidingViewFor(&cfg, ring.slidingForwardLen(&cfg, total, width), width);
+        try testing.expect(local.band_in_kernel and local.span == 0);
+        var rv = try ring.update(0, k, v, s, local.span);
+        defer rv.deinit();
+        var fv = try full.update(0, k, v, s, 0);
+        defer fv.deinit();
+        try testing.expectEqual(local.kv_len, mlx.getShape(rv.k)[2]);
+        const base = ring.entries[0].base;
+        if (base == 0) continue; // Only shorter views count towards the tally.
+        try testing.expect(base % 32 == 0);
+        if (base != last_base) bases += 1;
+        last_base = base;
+        const q = try testRandUniformBf16(prng.random(), &.{ 1, 4, width, 256 }, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(q);
+        const got = (try slidingBandPrefill(&cfg, s, q, rv.k, rv.v, 1.0)) orelse return error.FusedDeclined;
+        defer _ = mlx.mlx_array_free(got);
+        const ref = (try fusedSdpa256Prefill(s, q, fv.k, fv.v, 1.0, 1024)) orelse return error.FusedDeclined;
+        defer _ = mlx.mlx_array_free(ref);
+        try tally.add(got, ref, s);
+    }
+    try testing.expect(bases >= 4);
+    try tally.expectIdentical("sliding ring vs full band prefill");
+}
+
+test "sliding ring a band decline fails closed but short blocks still use their trimmed path" {
+    const s = mlx.gpuStream();
+    const saved = fused256_override;
+    defer fused256_override = saved;
+    fused256_override = false;
+    var cfg = ModelConfig{ .model_type = "gemma4", .sliding_ring = true };
+    for ([_]c_int{ 8, 16 }) |width| {
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_zeros(&x, &[_]c_int{ 1, 1, width, 256 }, 4, .bfloat16, s));
+        if (width < FUSED256_MIN_Q_LEN) {
+            try testing.expect((try slidingBandPrefill(&cfg, s, x, x, x, 1.0)) == null);
+        } else {
+            try testing.expectError(error.SlidingRingBandDeclined, slidingBandPrefill(&cfg, s, x, x, x, 1.0));
+            cfg.sliding_ring = false;
+            try testing.expect((try slidingBandPrefill(&cfg, s, x, x, x, 1.0)) == null);
+        }
+    }
+}
+
 test "fusedSdpa256Prefill: sliding-band parity vs composed 'array' mask (Gemma local layers)" {
     const s = mlx.gpuStream();
     fused256_override = true;
@@ -31183,7 +30772,7 @@ test "fusedSdpa256Prefill: both arms FUSED off NAX, causal yields to stock ON NA
     // preemption class - with the kv-chunk dispatch budget it wins live
     // (2026-07-22 same-session A/B: +2.9%/+2.3%/+4.6% at 8K/16K/32K on the
     // 27B), so causal is default-on now.
-    // MLX_SERVE_FUSED_256_CAUSAL=0 restores composed causal.
+    // LESTO_FUSED_256_CAUSAL=0 restores composed causal.
     std.debug.assert(fused256_override == null);
     const q_shape = [_]c_int{ 1, 6, 64, 256 };
     const q = try attn256RandBf16(rnd, &q_shape, s);
@@ -31671,7 +31260,7 @@ test "KV growth does not ratchet the MLX buffer pool" {
     // 4 layers x 2 kv heads x 64 head_dim, bf16 = 2 KiB per token across all K
     // and V buffers. Under the old +256 policy the walk to 20_000 allocates
     // ~810_000 token-slots and frees all but the last ≈ 41 MB. Measured peak
-    // pool: 1544 MB linear vs 274 MB proportional (`MLX_SERVE_KV_GROW=linear`
+    // pool: 1544 MB linear vs 274 MB proportional (`LESTO_KV_GROW=linear`
     // reproduces the former), so the bar sits between them with ~2x margin
     // either side rather than on top of the passing number.
     const s = mlx.gpuStream();
@@ -31836,13 +31425,13 @@ test "dtypeTraceArm latches one trace per forward path" {
     // The trace must fire on the FIRST forward of each path and then cost
     // nothing - a per-layer FFI dtype read on every token would be a real
     // (small) tax, and repeated identical lines would bury the one that
-    // matters. Distinct paths latch independently so a vision tower and its
-    // text trunk both get traced in the same boot.
+    // matters. Distinct paths latch independently, so two of them
+    // both get traced in the same boot.
     mlx.resetDtypeTraceForTest();
     try std.testing.expect(mlx.dtypeTraceArm("moe"));
     try std.testing.expect(!mlx.dtypeTraceArm("moe"));
-    try std.testing.expect(mlx.dtypeTraceArm("vision"));
-    try std.testing.expect(!mlx.dtypeTraceArm("vision"));
+    try std.testing.expect(mlx.dtypeTraceArm("other"));
+    try std.testing.expect(!mlx.dtypeTraceArm("other"));
     try std.testing.expect(!mlx.dtypeTraceArm("moe"));
 }
 
@@ -31881,124 +31470,6 @@ test "every transformer forward path is watched by a dtype trace" {
     }
     // standard, MoE.
     try std.testing.expectEqual(@as(usize, 2), checked);
-}
-
-test "decode-attn-quant: eligibility is the dispatch's own conditions" {
-    const t = std.testing;
-    // o_proj shape, loaded pre-transposed [in, out].
-    try t.expect(decodeAttnQuantEligible(&.{ 8192, 2048 }, .bfloat16, false));
-    try t.expect(decodeAttnQuantEligible(&.{ 2048, 8192 }, .float16, false));
-    // Already quantized: the side copy would be a re-quantization of a
-    // requantization - decline.
-    try t.expect(!decodeAttnQuantEligible(&.{ 8192, 2048 }, .bfloat16, true));
-    // f32 dense weights stay put (VAE-class tensors; never attention).
-    try t.expect(!decodeAttnQuantEligible(&.{ 8192, 2048 }, .float32, false));
-    // Partial trailing group / non-matrix shapes decline.
-    try t.expect(!decodeAttnQuantEligible(&.{ 8190, 2048 }, .bfloat16, false));
-    try t.expect(!decodeAttnQuantEligible(&.{8192}, .bfloat16, false));
-}
-
-test "decode-attn-quant: ships ON (measured); the override seam reaches the gate" {
-    const t = std.testing;
-    // The shipped default is a single constant the Swift ServerOptions default
-    // mirrors - flip both together.
-    try t.expect(DECODE_ATTN_QUANT_DEFAULT == true);
-    decode_attn_quant_override = false;
-    defer decode_attn_quant_override = null;
-    try t.expect(!decodeAttnQuantEnabled());
-}
-
-test "decode-attn-quant: int8 side copy tracks the dense projection (and is honestly lossy)" {
-    const s = mlx.gpuStream();
-    var prng = std.Random.DefaultPrng.init(0xDA9);
-    const rnd = prng.random();
-
-    // Dense pre-transposed [in, out] = [256, 192], decode row x = [1, 1, 256].
-    const w_shape = [_]c_int{ 256, 192 };
-    const w = try attn256RandBf16(rnd, &w_shape, s);
-    defer _ = mlx.mlx_array_free(w);
-    const x_shape = [_]c_int{ 1, 1, 256 };
-    const x = try attn256RandBf16(rnd, &x_shape, s);
-    defer _ = mlx.mlx_array_free(x);
-
-    var dense = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dense);
-    try mlx.check(mlx.mlx_matmul(&dense, x, w, s));
-
-    for ([_]bool{ false, true }) |nvfp4| {
-        const copy = (try buildAttnDqCopy(s, w, nvfp4)) orelse return error.SideCopyDeclined;
-        defer {
-            _ = mlx.mlx_array_free(copy.w);
-            _ = mlx.mlx_array_free(copy.s);
-            if (copy.b.ctx != null) _ = mlx.mlx_array_free(copy.b);
-        }
-        try std.testing.expectEqual(@as(u32, if (nvfp4) 4 else 8), copy.bits);
-        try std.testing.expectEqual(@as(u32, if (nvfp4) 16 else 32), copy.group_size);
-        try std.testing.expect(copy.mode == (if (nvfp4) QuantMode.nvfp4 else QuantMode.affine));
-        try std.testing.expect((copy.b.ctx == null) == nvfp4);
-        const quant = try qmatmulBits(x, copy.w, copy.s, copy.b, copy.bits, copy.group_size, copy.mode, s);
-        defer _ = mlx.mlx_array_free(quant);
-
-        // A transposed or mis-grouped side copy produces garbage at ~output
-        // magnitude; int8-g32 error on a 256-wide dot is a couple of percent
-        // and nvfp4-g16 a few times that. |dense| here is ~4 (256
-        // uniform(-.5,.5) products), so the bands are loose lossy bands that
-        // still fail loudly on orientation bugs.
-        const max_diff = try attn256MaxDiff(dense, quant, s);
-        const band: f32 = if (nvfp4) 0.6 else 0.15;
-        try std.testing.expect(max_diff < band);
-        // And it must actually be the quantized path: bit-identical output
-        // would mean the hook silently dispatched the dense weight.
-        try std.testing.expect(max_diff > 0.0);
-    }
-}
-
-test "decode-attn-quant: an 8-bit affine weight's nvfp4 copy tracks its own projection" {
-    const s = mlx.gpuStream();
-    var prng = std.Random.DefaultPrng.init(0xA8);
-    // Packed weights are [out, in] = [192, 256], read transposed.
-    const w = try attn256RandBf16(prng.random(), &[_]c_int{ 192, 256 }, s);
-    defer _ = mlx.mlx_array_free(w);
-    const x = try attn256RandBf16(prng.random(), &[_]c_int{ 1, 1, 256 }, s);
-    defer _ = mlx.mlx_array_free(x);
-    var parts = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(parts);
-    try mlx.check(mlx.mlx_quantize(&parts, w, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{ .ctx = null }, s));
-    var q8: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
-    defer for (q8) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    for (&q8, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, parts, i));
-    const ref = try qmatmulBits(x, q8[0], q8[1], q8[2], 8, 64, .affine, s);
-    defer _ = mlx.mlx_array_free(ref);
-
-    const dense = try denseFromAffine8(s, q8[0], q8[1], q8[2], 64);
-    defer _ = mlx.mlx_array_free(dense);
-    const copy = (try buildAttnDqCopy(s, dense, true)) orelse return error.SideCopyDeclined;
-    defer {
-        _ = mlx.mlx_array_free(copy.w);
-        _ = mlx.mlx_array_free(copy.s);
-    }
-    const quant = try qmatmulBits(x, copy.w, copy.s, copy.b, copy.bits, copy.group_size, copy.mode, s);
-    defer _ = mlx.mlx_array_free(quant);
-    // Same lossy band as the dense nvfp4 copy; a transposed copy is off by the output's magnitude.
-    const max_diff = try attn256MaxDiff(ref, quant, s);
-    try std.testing.expect(max_diff < 0.6 and max_diff > 0.0);
-}
-
-test "decode-attn-quant: nvfp4 tail boundary is the last 20% of layers; env moves or kills it" {
-    const t = std.testing;
-    // 40 layers -> nvfp4 from layer 32 (mlxfast's measured split).
-    try t.expect(!attnDqUseNvfp4(31, 40, null));
-    try t.expect(attnDqUseNvfp4(32, 40, null));
-    try t.expect(attnDqUseNvfp4(39, 40, null));
-    // Explicit boundary wins.
-    try t.expect(attnDqUseNvfp4(10, 40, 10));
-    try t.expect(!attnDqUseNvfp4(9, 40, 10));
-    // "off" (-1 sentinel): int8 everywhere.
-    try t.expect(!attnDqUseNvfp4(39, 40, -1));
-    // Degenerate layer count never divides by zero or engages.
-    try t.expect(!attnDqUseNvfp4(0, 0, null));
 }
 
 test "moe down+reduce fused: no worse than gatherQmv + multiply + sum vs fp32 truth (nvfp4 + affine)" {
@@ -32869,219 +32340,7 @@ test "every optional arch-module pointer on Transformer is a declared module-own
     try testing.expectEqual(Transformer.module_owned_state_fields.len + Transformer.module_shared_readonly_fields.len, found);
 }
 
-test "every generative forward arm splices vision embeddings" {
-    // `forwardWith` fans out to one arm per architecture family, and the
-    // vision splice lives in each arm rather than above the fan-out. An arm
-    // without one spliced NOTHING and the model answered from identical
-    // `<image>` placeholder embeddings. Nothing errors in that failure; the
-    // shapes, the token accounting and the encoder log line are all correct,
-    // so it reads as a bad IMAGE rather than a missing splice.
-    //
-    // Every forward arm is required to splice, so a new arch cannot inherit the hole. A
-    // text-only arm would be exempt BY NAME in the list below.
-    const src = @embedFile("transformer.zig");
-    const exempt = [_][]const u8{};
-    const needle = "fn forward";
-    var checked: usize = 0;
-    var i: usize = 0;
-    while (std.mem.indexOfPos(u8, src, i, needle)) |at| {
-        i = at + needle.len;
-        const line_end = std.mem.indexOfScalarPos(u8, src, at, '(') orelse continue;
-        const name = src[at + 3 .. line_end]; // "forwardXWith"
-        if (!std.mem.endsWith(u8, name, "With")) continue;
-        if (std.mem.eql(u8, name, "forwardWith")) continue; // the dispatcher itself
-        var is_exempt = false;
-        for (exempt) |e| {
-            if (std.mem.eql(u8, name, e)) is_exempt = true;
-        }
-        if (is_exempt) continue;
-        // Each arm is well under 200 lines from its signature to the splice.
-        const body_end = @min(src.len, at + 8000);
-        const body = src[at..body_end];
-        testing.expect(std.mem.indexOf(u8, body, "applyVisionEmbeddingsWith") != null) catch |e| {
-            std.debug.print("{s} never calls applyVisionEmbeddingsWith\n", .{name});
-            return e;
-        };
-        checked += 1;
-    }
-    // A scan that matches nothing passes vacuously: the standard and MoE forwards remain.
-    try testing.expect(checked >= 2);
-}
-
-// ── Chunked vision splice (issue #197) ───────────────────────────────────────
-// A vision prompt prefills in chunks; the splice's row lookup is a cumsum over
-// the CURRENT forward's placeholder mask, so each chunk passes the rows earlier
-// chunks consumed as `row_offset` - a restarted scatter silently reuses the
-// first image rows in every chunk (coherent output, wrong image content).
-
-test "spliceVisionRows: two chunks with row offsets equal the whole-prompt splice" {
-    const s = mlx.mlx_default_gpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-
-    const hidden: c_int = 4;
-    const seq: c_int = 6;
-    const img_id: u32 = 99;
-    // token ids: [7, 99, 99, 8, 99, 9] - placeholders at 1, 2 (chunk A) and 4
-    // (chunk B), so the boundary lands INSIDE the image row sequence.
-    const ids = [_]i32{ 7, 99, 99, 8, 99, 9 };
-    // h rows: row i filled with i+1 (bf16-exact values).
-    var h_data: [6 * 4]f32 = undefined;
-    for (0..6) |r| for (0..4) |c| {
-        h_data[r * 4 + c] = @floatFromInt(r + 1);
-    };
-    // vision rows: row k filled with 100+k - distinct per row, so a restarted
-    // scatter (row 0 reused in chunk B) produces different bytes.
-    var ve_data: [3 * 4]f32 = undefined;
-    for (0..3) |r| for (0..4) |c| {
-        ve_data[r * 4 + c] = @floatFromInt(100 + r);
-    };
-    const ve_shape = [_]c_int{ 1, 3, hidden };
-    const ve = mlx.mlx_array_new_data(&ve_data, &ve_shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(ve);
-
-    const readRow = struct {
-        fn f(arr: mlx.mlx_array, row: usize, out: *[4]f32, st: mlx.mlx_stream) !void {
-            var f32arr = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(f32arr);
-            try mlx.check(mlx.mlx_astype(&f32arr, arr, .float32, st));
-            try mlx.check(mlx.mlx_array_eval(f32arr));
-            const ptr = mlx.mlx_array_data_float32(f32arr).?;
-            for (0..4) |c| out[c] = ptr[row * 4 + c];
-        }
-    }.f;
-
-    // Whole-prompt splice (the reference: what the unchunked path computes).
-    var full_rows: [6][4]f32 = undefined;
-    {
-        const h_shape = [_]c_int{ 1, seq, hidden };
-        const h = mlx.mlx_array_new_data(&h_data, &h_shape, 3, .float32);
-        const ids_shape = [_]c_int{ 1, seq };
-        const tid = mlx.mlx_array_new_data(&ids, &ids_shape, 2, .int32);
-        defer _ = mlx.mlx_array_free(tid);
-        const spliced = try Transformer.spliceVisionRows(h, tid, ve, img_id, 0, 0, 0, s);
-        defer _ = mlx.mlx_array_free(spliced);
-        for (0..6) |r| try readRow(spliced, r, &full_rows[r], s);
-    }
-
-    // Chunk A = tokens [0..3), offset 0; chunk B = tokens [3..6), offset 2
-    // (chunk A consumed 2 placeholder rows).
-    const chunks = [_]struct { start: usize, len: c_int, off: usize }{
-        .{ .start = 0, .len = 3, .off = 0 },
-        .{ .start = 3, .len = 3, .off = 2 },
-    };
-    for (chunks) |ck| {
-        const h_shape = [_]c_int{ 1, ck.len, hidden };
-        const h = mlx.mlx_array_new_data(h_data[ck.start * 4 ..].ptr, &h_shape, 3, .float32);
-        const ids_shape = [_]c_int{ 1, ck.len };
-        const tid = mlx.mlx_array_new_data(ids[ck.start..].ptr, &ids_shape, 2, .int32);
-        defer _ = mlx.mlx_array_free(tid);
-        const spliced = try Transformer.spliceVisionRows(h, tid, ve, img_id, 0, 0, ck.off, s);
-        defer _ = mlx.mlx_array_free(spliced);
-        for (0..@intCast(ck.len)) |r| {
-            var got: [4]f32 = undefined;
-            try readRow(spliced, r, &got, s);
-            for (0..4) |c| try std.testing.expectEqual(full_rows[ck.start + r][c], got[c]);
-        }
-    }
-}
-
-test "spliceVisionRows: video placeholders are scattered like image rows (video_token_id)" {
-    // Live 2026-08-26 (4-frame clip): 690 <|video_pad|> tokens were
-    // inserted and the tower encoded 690 rows, but the mask keyed on image |
-    // audio ids only, so no video row ever reached the prompt and the model
-    // described a clip it never saw. Same hole (its e2e bar of
-    // >= 2 of 4 generic subjects was passing on hallucination).
-    const s = mlx.mlx_default_gpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    const hidden: c_int = 4;
-    const img_id: u32 = 99;
-    const vid_id: u32 = 77;
-    // [99, 7, 77, 77] - one image row, text, two video rows from ONE source.
-    const ids = [_]i32{ 99, 7, 77, 77 };
-    var h_data: [16]f32 = @splat(0);
-    var ve_data: [3 * 4]f32 = undefined;
-    for (0..3) |r| for (0..4) |c| {
-        ve_data[r * 4 + c] = @floatFromInt(50 + r);
-    };
-    const ve_shape = [_]c_int{ 1, 3, hidden };
-    const ve = mlx.mlx_array_new_data(&ve_data, &ve_shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(ve);
-    const h_shape = [_]c_int{ 1, 4, hidden };
-    const h = mlx.mlx_array_new_data(&h_data, &h_shape, 3, .float32);
-    const ids_shape = [_]c_int{ 1, 4 };
-    const tid = mlx.mlx_array_new_data(&ids, &ids_shape, 2, .int32);
-    defer _ = mlx.mlx_array_free(tid);
-    const spliced = try Transformer.spliceVisionRows(h, tid, ve, img_id, 0, vid_id, 0, s);
-    defer _ = mlx.mlx_array_free(spliced);
-    var f32arr = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(f32arr);
-    try mlx.check(mlx.mlx_astype(&f32arr, spliced, .float32, s));
-    try mlx.check(mlx.mlx_array_eval(f32arr));
-    const ptr = mlx.mlx_array_data_float32(f32arr).?;
-    try std.testing.expectEqual(@as(f32, 50), ptr[0]); // image row 0
-    try std.testing.expectEqual(@as(f32, 0), ptr[4]); // text untouched
-    try std.testing.expectEqual(@as(f32, 51), ptr[8]); // video row 1
-    try std.testing.expectEqual(@as(f32, 52), ptr[12]); // video row 2
-}
-
-test "spliceVisionRows: audio placeholders share the row stream in prompt order" {
-    const s = mlx.mlx_default_gpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    const hidden: c_int = 4;
-    const img_id: u32 = 99;
-    const aud_id: u32 = 88;
-    // [99, 7, 88] - image row then audio row from ONE concatenated source.
-    const ids = [_]i32{ 99, 7, 88 };
-    var h_data: [12]f32 = @splat(0);
-    var ve_data: [2 * 4]f32 = undefined;
-    for (0..2) |r| for (0..4) |c| {
-        ve_data[r * 4 + c] = @floatFromInt(50 + r);
-    };
-    const ve_shape = [_]c_int{ 1, 2, hidden };
-    const ve = mlx.mlx_array_new_data(&ve_data, &ve_shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(ve);
-    const h_shape = [_]c_int{ 1, 3, hidden };
-    const h = mlx.mlx_array_new_data(&h_data, &h_shape, 3, .float32);
-    const ids_shape = [_]c_int{ 1, 3 };
-    const tid = mlx.mlx_array_new_data(&ids, &ids_shape, 2, .int32);
-    defer _ = mlx.mlx_array_free(tid);
-    const spliced = try Transformer.spliceVisionRows(h, tid, ve, img_id, aud_id, 0, 0, s);
-    defer _ = mlx.mlx_array_free(spliced);
-    var f32arr = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(f32arr);
-    try mlx.check(mlx.mlx_astype(&f32arr, spliced, .float32, s));
-    try mlx.check(mlx.mlx_array_eval(f32arr));
-    const ptr = mlx.mlx_array_data_float32(f32arr).?;
-    try std.testing.expectEqual(@as(f32, 50), ptr[0]); // image row 0
-    try std.testing.expectEqual(@as(f32, 0), ptr[4]); // text untouched
-    try std.testing.expectEqual(@as(f32, 51), ptr[8]); // audio row 1
-}
-
-test "spliceVisionRows: an unset placeholder id (0) never claims token 0" {
-    // An audio-only model has no image token: token 0 ("!") stays text.
-    const s = mlx.mlx_default_gpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    const hidden: c_int = 4;
-    const ids = [_]i32{ 0, 88, 7 };
-    var h_data: [12]f32 = @splat(0);
-    var ve_data: [4]f32 = @splat(50);
-    const ve = mlx.mlx_array_new_data(&ve_data, &[_]c_int{ 1, 1, hidden }, 3, .float32);
-    defer _ = mlx.mlx_array_free(ve);
-    const h = mlx.mlx_array_new_data(&h_data, &[_]c_int{ 1, 3, hidden }, 3, .float32);
-    const tid = mlx.mlx_array_new_data(&ids, &[_]c_int{ 1, 3 }, 2, .int32);
-    defer _ = mlx.mlx_array_free(tid);
-    const spliced = try Transformer.spliceVisionRows(h, tid, ve, 0, 88, 0, 0, s);
-    defer _ = mlx.mlx_array_free(spliced);
-    var f32arr = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(f32arr);
-    try mlx.check(mlx.mlx_astype(&f32arr, spliced, .float32, s));
-    try mlx.check(mlx.mlx_array_eval(f32arr));
-    const ptr = mlx.mlx_array_data_float32(f32arr).?;
-    try std.testing.expectEqual(@as(f32, 0), ptr[0]); // token 0 untouched
-    try std.testing.expectEqual(@as(f32, 50), ptr[4]); // audio row
-}
-
-test "naxSdpaPreferredFrom: default follows NAX availability, MLX_SERVE_NAX_SDPA overrides both ways" {
+test "naxSdpaPreferredFrom: default follows NAX availability, LESTO_NAX_SDPA overrides both ways" {
     try testing.expect(naxSdpaPreferredFrom(true, null));
     try testing.expect(!naxSdpaPreferredFrom(false, null));
     try testing.expect(!naxSdpaPreferredFrom(true, "0"));
@@ -33622,14 +32881,6 @@ test "diagEnvValueOn: absent or 0 is off" {
     try testing.expectEqual(true, diagEnvValueOn("on"));
 }
 
-test "diagEnvOnCached answers once and latches" {
-    var cache: ?bool = null;
-    try testing.expectEqual(false, diagEnvOnCached(&cache, "MLX_SERVE_NO_SUCH_DIAG_SWITCH_PROBE"));
-    try testing.expectEqual(@as(?bool, false), cache);
-    cache = true;
-    try testing.expectEqual(true, diagEnvOnCached(&cache, "MLX_SERVE_NO_SUCH_DIAG_SWITCH_PROBE"));
-}
-
 const VerifyRetentionResult = struct { logits: []mlx.mlx_array, build_ms: f64, eval_ms: f64 };
 
 fn expertReduceReference(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_array, scores: mlx.mlx_array) !mlx.mlx_array {
@@ -33668,7 +32919,7 @@ test "prefill expert reduction is bit-identical to unsort multiply and sum" {
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5EED_3A11);
     // The switch declines (8, 2816) for the whole process (cached env read): nothing to test then.
-    if (std.c.getenv("MLX_SERVE_MOE_PREFILL_REDUCE_2816_OFF") != null) return error.SkipZigTest;
+    if (std.c.getenv("LESTO_MOE_PREFILL_REDUCE_2816_OFF") != null) return error.SkipZigTest;
     // (top_k, hidden): the 35B, the 27B and Gemma 4 26B-A4B's geometries.
     for ([_][2]c_int{ .{ 10, 2560 }, .{ 8, 4096 }, .{ 8, 2816 } }) |kh| for ([_][2]c_int{ .{ 1, 33 }, .{ 1, 2048 }, .{ 2, 1024 }, .{ 1, 8192 } }) |shape| {
         const count = shape[0] * shape[1] * kh[0];
@@ -33690,9 +32941,9 @@ test "prefill expert reduction is bit-identical to unsort multiply and sum" {
     };
 }
 
-test "prefill expert reduction µbench (MLX_SERVE_MOE_WSUM_UBENCH=1)" {
+test "prefill expert reduction µbench (LESTO_MOE_WSUM_UBENCH=1)" {
     // Bar: chained marginal GPU ms per call, stock take+multiply+sum vs the fused kernel, at an 8192-token chunk.
-    if (!diagEnvOn("MLX_SERVE_MOE_WSUM_UBENCH") or mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!diagEnvOn("LESTO_MOE_WSUM_UBENCH") or mlx.noGpuBackend()) return error.SkipZigTest;
     const io_util = @import("io_util.zig");
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xBE7C);
@@ -33828,48 +33079,9 @@ fn bf16BitEqual(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !bool {
     return same;
 }
 
-test "hc prefill: unsupported configuration and coalesced chunk bounds decline" {
+test "hc prefill: maximum sequence includes the coalesced chunk tail" {
     const hp = @import("hc_prefill.zig");
-    const inject = mlx.mlx_array_new_data(&[_]u16{0}, &.{1}, 1, .bfloat16);
-    defer _ = mlx.mlx_array_free(inject);
-    try testing.expectEqual(hp.enabled(), hp.eligible(2, 4351, 4, 128, inject, .bfloat16));
-    try testing.expect(!hp.eligible(2, 4352, 4, 128, inject, .bfloat16));
-    for ([_][4]u32{ .{ 0, 17, 4, 2560 }, .{ 3, 17, 4, 2560 }, .{ 1, 16, 4, 2560 }, .{ 1, 8704, 4, 2560 }, .{ 1, 17, 0, 2560 }, .{ 1, 17, 9, 2560 }, .{ 1, 17, 4, 64 }, .{ 1, 17, 4, 4097 }, .{ 1, 17, 4, 129 } }) |shape| {
-        try testing.expect(!hp.eligible(@intCast(shape[0]), @intCast(shape[1]), shape[2], shape[3], inject, .bfloat16));
-    }
     try testing.expectEqual(@as(usize, @intCast(hp.max_seq)), @import("generate.zig").nextChunkEnd(0, 8703, 8192, true));
-}
-
-test "weightsHaveDenseAttnProj: decode-attn-quant applies only to a dense text attention projection" {
-    const allocator = std.testing.allocator;
-    const s = mlx.gpuStream();
-    const put = struct {
-        fn add(w: *Weights, name: []const u8, dtype: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
-            const shape = [_]c_int{ 64, 64 };
-            var arr = mlx.mlx_array_new();
-            mlx.check(mlx.mlx_zeros(&arr, &shape, 2, dtype, st)) catch |e| {
-                _ = mlx.mlx_array_free(arr); // a failed op frees its own output
-                return e;
-            };
-            try w.map.put(try w.allocator.dupe(u8, name), arr);
-        }
-    }.add;
-
-    var quantized = Weights.init(allocator);
-    defer quantized.deinit();
-    try put(&quantized, "model.layers.0.self_attn.q_proj.weight", .uint32, s);
-    try put(&quantized, "model.layers.0.self_attn.q_proj.scales", .bfloat16, s);
-    try put(&quantized, "vision_tower.layers.0.self_attn.q_proj.weight", .bfloat16, s);
-    try std.testing.expect(!weightsHaveDenseAttnProj(&quantized));
-
-    var dense = Weights.init(allocator);
-    defer dense.deinit();
-    try put(&dense, "model.layers.3.self_attn.o_proj.weight", .bfloat16, s);
-    try std.testing.expect(weightsHaveDenseAttnProj(&dense));
-
-    try std.testing.expect(attnProjRouted(&.{ .model_type = "unlisted" }, true));
-    try std.testing.expect(!attnProjRouted(&.{ .model_type = "unlisted" }, false));
-    try std.testing.expect(!attnProjRouted(&.{ .model_type = "gemma4" }, true));
 }
 
 // ── PLE: the GPU arm against the host gather (synthetic table, no model) ──
@@ -33975,7 +33187,7 @@ var qk_joined_layers: usize = 0;
 var qk_joined_env: ?bool = null;
 fn qkJoinedEnabled() bool {
     if (qk_joined_env) |v| return v;
-    const on = std.c.getenv("MLX_SERVE_QK_JOINED_OFF") == null;
+    const on = std.c.getenv("LESTO_QK_JOINED_OFF") == null;
     qk_joined_env = on;
     return on;
 }
@@ -33983,14 +33195,14 @@ var qk_joined_logged: bool = false;
 fn qkJoinedLogOnce() void {
     if (qk_joined_logged) return;
     qk_joined_logged = true;
-    log.info("[qk-joined] full-layer Q|K joined matmul engaged at decode (V aliases K; MLX_SERVE_QK_JOINED_OFF=1 restores separate Q and K)\n", .{});
+    log.info("[qk-joined] full-layer Q|K joined matmul engaged at decode (V aliases K; LESTO_QK_JOINED_OFF=1 restores separate Q and K)\n", .{});
 }
 
 // ── The head tail over the Latin-head kept rows ──
 var head_tail_env: ?bool = null;
 fn headTailEnabled() bool {
     if (head_tail_env) |v| return v;
-    const on = std.c.getenv("MLX_SERVE_HEAD_TAIL_OFF") == null;
+    const on = std.c.getenv("LESTO_HEAD_TAIL_OFF") == null;
     head_tail_env = on;
     return on;
 }
@@ -34284,7 +33496,7 @@ fn headTailArgmaxMap(s: mlx.mlx_stream, lg: mlx.mlx_array, idx: mlx.mlx_array, c
         defer _ = mlx.mlx_vector_string_free(in_vec);
         const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
         defer _ = mlx.mlx_vector_string_free(out_vec);
-        const kernel = mlx.mlx_fast_metal_kernel_new("mlxserve_head_tail_argmax_map", in_vec, out_vec, HEAD_TAIL_SOURCE, "", true, false);
+        const kernel = mlx.mlx_fast_metal_kernel_new("lesto_head_tail_argmax_map", in_vec, out_vec, HEAD_TAIL_SOURCE, "", true, false);
         if (kernel.ctx == null) return error.MetalKernelCompileFailed;
         head_tail_kernel = kernel;
     }
@@ -34674,7 +33886,7 @@ const moe_rows_layout_test_env = struct {
     extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 };
 
-test "moe-rows-layout switch: the switch is on by default where the device has a plan, MLX_SERVE_MOE_ROWS_LAYOUT=0 turns it off, no plan keeps the served layouts" {
+test "moe-rows-layout switch: the switch is on by default where the device has a plan, LESTO_MOE_ROWS_LAYOUT=0 turns it off, no plan keeps the served layouts" {
     // the pure decision
     try std.testing.expectEqual(MoeRowsLayoutSwitch.on_default, moeRowsLayoutDecide(null, true));
     try std.testing.expectEqual(MoeRowsLayoutSwitch.off_default, moeRowsLayoutDecide(null, false));
@@ -34696,14 +33908,14 @@ test "moe-rows-layout switch: the switch is on by default where the device has a
 
     // the log lines name the decision and the device
     var buf: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("[moe-rows-layout] switch on (default: gpu gen=16 phone=false has a table entry; MLX_SERVE_MOE_ROWS_LAYOUT=0 turns it off)", moeRowsLayoutSwitchLine(&buf, .on_default, m4));
+    try std.testing.expectEqualStrings("[moe-rows-layout] switch on (default: gpu gen=16 phone=false has a table entry; LESTO_MOE_ROWS_LAYOUT=0 turns it off)", moeRowsLayoutSwitchLine(&buf, .on_default, m4));
     try std.testing.expectEqualStrings("[moe-rows-layout] switch off (default: no table entry for gpu gen=17 phone=false): the served MoE rows layouts", moeRowsLayoutSwitchLine(&buf, .off_default, no_plan[0]));
-    try std.testing.expectEqualStrings("[moe-rows-layout] switch off (MLX_SERVE_MOE_ROWS_LAYOUT set and not 1): the served MoE rows layouts", moeRowsLayoutSwitchLine(&buf, .off_env, m4));
-    try std.testing.expectEqualStrings("[moe-rows-layout] switch on (MLX_SERVE_MOE_ROWS_LAYOUT=1, gpu gen=16 phone=false)", moeRowsLayoutSwitchLine(&buf, .on_env, m4));
+    try std.testing.expectEqualStrings("[moe-rows-layout] switch off (LESTO_MOE_ROWS_LAYOUT set and not 1): the served MoE rows layouts", moeRowsLayoutSwitchLine(&buf, .off_env, m4));
+    try std.testing.expectEqualStrings("[moe-rows-layout] switch on (LESTO_MOE_ROWS_LAYOUT=1, gpu gen=16 phone=false)", moeRowsLayoutSwitchLine(&buf, .on_env, m4));
 
     // end to end through the environment and the device seam: the layouts each case launches. The two layout overrides
     // are cleared for the cases and every variable is restored after; a failed set, unset or restore fails the test.
-    const names = [_][*:0]const u8{ "MLX_SERVE_MOE_ROWS_LAYOUT", "MLX_SERVE_MOE_ROWS_LAYOUT_GATEUP", "MLX_SERVE_MOE_ROWS_LAYOUT_DOWN", "MLX_SERVE_KERNEL_TABLE" };
+    const names = [_][*:0]const u8{ "LESTO_MOE_ROWS_LAYOUT", "LESTO_MOE_ROWS_LAYOUT_GATEUP", "LESTO_MOE_ROWS_LAYOUT_DOWN", "LESTO_KERNEL_TABLE" };
     var saved_env: [names.len]?[:0]u8 = @splat(null);
     defer for (saved_env) |v| if (v) |s| std.testing.allocator.free(s);
     for (names, 0..) |n, i| {
@@ -34722,13 +33934,13 @@ test "moe-rows-layout switch: the switch is on by default where the device has a
     }
     for (names[1..3]) |n| try std.testing.expectEqual(@as(c_int, 0), moe_rows_layout_test_env.unsetenv(n));
     // the cases test the built-in entry: a valid local table on the machine running the test must not decide them
-    try std.testing.expectEqual(@as(c_int, 0), moe_rows_layout_test_env.setenv("MLX_SERVE_KERNEL_TABLE", "off", 1));
+    try std.testing.expectEqual(@as(c_int, 0), moe_rows_layout_test_env.setenv("LESTO_KERNEL_TABLE", "off", 1));
     moe_rows_layout_override = null;
     moe_rows_layout_plan_override = null;
     const Case = struct { gen: DeviceGen, env: ?[*:0]const u8, on: bool };
     const cases = [_]Case{
         .{ .gen = m4, .env = null, .on = true }, // the M4 with no env: the picks
-        .{ .gen = m4, .env = "0", .on = false }, // MLX_SERVE_MOE_ROWS_LAYOUT=0: the served layouts
+        .{ .gen = m4, .env = "0", .on = false }, // LESTO_MOE_ROWS_LAYOUT=0: the served layouts
         .{ .gen = m4, .env = "1", .on = true },
         .{ .gen = .{ .gen = 15, .phone = false }, .env = null, .on = true }, // the M3 with no env: its down pick
         .{ .gen = .{ .gen = 15, .phone = false }, .env = "0", .on = false },
@@ -34739,12 +33951,12 @@ test "moe-rows-layout switch: the switch is on by default where the device has a
     for (cases) |c| {
         device_gen_override = c.gen;
         if (c.env) |v| {
-            try std.testing.expectEqual(@as(c_int, 0), moe_rows_layout_test_env.setenv("MLX_SERVE_MOE_ROWS_LAYOUT", v, 1));
-            const got = std.c.getenv("MLX_SERVE_MOE_ROWS_LAYOUT") orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(c_int, 0), moe_rows_layout_test_env.setenv("LESTO_MOE_ROWS_LAYOUT", v, 1));
+            const got = std.c.getenv("LESTO_MOE_ROWS_LAYOUT") orelse return error.TestUnexpectedResult;
             try std.testing.expectEqualStrings(std.mem.sliceTo(v, 0), std.mem.sliceTo(got, 0));
         } else {
-            try std.testing.expectEqual(@as(c_int, 0), moe_rows_layout_test_env.unsetenv("MLX_SERVE_MOE_ROWS_LAYOUT"));
-            try std.testing.expect(std.c.getenv("MLX_SERVE_MOE_ROWS_LAYOUT") == null);
+            try std.testing.expectEqual(@as(c_int, 0), moe_rows_layout_test_env.unsetenv("LESTO_MOE_ROWS_LAYOUT"));
+            try std.testing.expect(std.c.getenv("LESTO_MOE_ROWS_LAYOUT") == null);
         }
         moeRowsLayoutTestForget();
         try std.testing.expectEqual(c.on, moeRowsLayoutEnabled());
@@ -35221,7 +34433,7 @@ test "down-body: a plan that does not fit runs the served kernel whatever its bo
 
 // ── Task 4 tests: the local table's precedence ──
 
-const MOE_ROWS_LAYOUT_TEST_PATH = "~/.mlx-serve/tune/kernel-plans.json";
+const MOE_ROWS_LAYOUT_TEST_PATH = "~/.lesto/tune/kernel-plans.json";
 const MOE_ROWS_LAYOUT_TEST_G16 = DeviceGen{ .gen = 16, .phone = false };
 const MOE_ROWS_LAYOUT_TEST_G15 = DeviceGen{ .gen = 15, .phone = false };
 
@@ -35309,7 +34521,7 @@ test "moe-rows-layout tune: precedence matrix" {
         try std.testing.expectEqual(want_plan, d.plan);
         try std.testing.expectEqual(want_gsrc, d.gateup_src);
         try std.testing.expectEqual(want_dsrc, d.down_src);
-        // which switch value: a valid local table decides it only when MLX_SERVE_MOE_ROWS_LAYOUT is unset
+        // which switch value: a valid local table decides it only when LESTO_MOE_ROWS_LAYOUT is unset
         if (raw == null and local_valid != null) {
             try std.testing.expectEqual(if (base_has) MoeRowsLayoutSwitch.on_local else MoeRowsLayoutSwitch.off_local, d.sw);
         } else if (raw_other) {
@@ -35351,7 +34563,7 @@ test "moe-rows-layout tune: precedence matrix" {
         try std.testing.expectEqual(MoeRowsLayoutSource.builtin, d.gateup_src);
         try std.testing.expectEqual(MoeRowsLayoutSource.builtin, d.down_src);
         try std.testing.expectEqual(@as(usize, 2), d.n_lines);
-        try std.testing.expectEqualStrings("[moe-rows-layout] switch on (default: gpu gen=16 phone=false has a table entry; MLX_SERVE_MOE_ROWS_LAYOUT=0 turns it off)", d.line(0));
+        try std.testing.expectEqualStrings("[moe-rows-layout] switch on (default: gpu gen=16 phone=false has a table entry; LESTO_MOE_ROWS_LAYOUT=0 turns it off)", d.line(0));
         try std.testing.expectEqualStrings("[moe-rows-layout] MoE rows layouts on: gpu gen=16 phone=false gateup(table) sg=32 ax=1 down(table) sps=6 tpt=1 ax=1 body=0", d.line(1));
     }
     {
@@ -35359,23 +34571,23 @@ test "moe-rows-layout tune: precedence matrix" {
         try std.testing.expectEqual(MoeRowsLayoutSwitch.off_local, d.sw);
         try std.testing.expectEqual(MoeRowsLayoutPlan{ .gateup = null, .down = null }, d.plan);
         try std.testing.expectEqual(@as(usize, 1), d.n_lines);
-        try std.testing.expectEqualStrings("[moe-rows-layout] switch off (local table ~/.mlx-serve/tune/kernel-plans.json, tuned 2026-11-22: no confirmed gain on this Mac): the served MoE rows layouts", d.line(0));
+        try std.testing.expectEqualStrings("[moe-rows-layout] switch off (local table ~/.lesto/tune/kernel-plans.json, tuned 2026-11-22: no confirmed gain on this Mac): the served MoE rows layouts", d.line(0));
     }
     {
         const d = moeRowsLayoutDecideSources(moeRowsLayoutTestInputs(null, null, null, .unset, locals[2], MOE_ROWS_LAYOUT_TEST_G16));
         try std.testing.expectEqual(MoeRowsLayoutSwitch.on_local, d.sw);
-        try std.testing.expectEqualStrings("[moe-rows-layout] switch on (local table ~/.mlx-serve/tune/kernel-plans.json, tuned 2026-11-22)", d.line(0));
+        try std.testing.expectEqualStrings("[moe-rows-layout] switch on (local table ~/.lesto/tune/kernel-plans.json, tuned 2026-11-22)", d.line(0));
         try std.testing.expectEqualStrings("[moe-rows-layout] MoE rows layouts on: gpu gen=16 phone=false gateup(local) sg=32 ax=1 down(local) sps=6 tpt=1 ax=1 body=0", d.line(1));
     }
     {
         const d = moeRowsLayoutDecideSources(moeRowsLayoutTestInputs(null, null, null, .unset, locals[1], MOE_ROWS_LAYOUT_TEST_G16));
         try std.testing.expectEqual(@as(usize, 3), d.n_lines);
-        try std.testing.expectEqualStrings("[moe-rows-layout] local table ~/.mlx-serve/tune/kernel-plans.json refused (checksum_mismatch); using the built-in table or the served layouts", d.line(0));
-        try std.testing.expectEqualStrings("[moe-rows-layout] switch on (default: gpu gen=16 phone=false has a table entry; MLX_SERVE_MOE_ROWS_LAYOUT=0 turns it off)", d.line(1));
+        try std.testing.expectEqualStrings("[moe-rows-layout] local table ~/.lesto/tune/kernel-plans.json refused (checksum_mismatch); using the built-in table or the served layouts", d.line(0));
+        try std.testing.expectEqualStrings("[moe-rows-layout] switch on (default: gpu gen=16 phone=false has a table entry; LESTO_MOE_ROWS_LAYOUT=0 turns it off)", d.line(1));
     }
     for ([_]kernel_table.TableSwitch{ .off, .empty }) |tsw| {
         const d = moeRowsLayoutDecideSources(moeRowsLayoutTestInputs(null, null, null, tsw, locals[2], MOE_ROWS_LAYOUT_TEST_G16));
-        try std.testing.expectEqualStrings("[moe-rows-layout] local table skipped (MLX_SERVE_KERNEL_TABLE=off)", d.line(0));
+        try std.testing.expectEqualStrings("[moe-rows-layout] local table skipped (LESTO_KERNEL_TABLE=off)", d.line(0));
         try std.testing.expectEqual(MoeRowsLayoutSwitch.on_default, d.sw);
         try std.testing.expectEqual(MoeRowsLayoutSource.builtin, d.gateup_src);
     }
@@ -35423,14 +34635,14 @@ test "moe-rows-layout tune: the four existing switch lines are unchanged" {
     var buf: [256]u8 = undefined;
     const g16 = MOE_ROWS_LAYOUT_TEST_G16;
     const g15 = MOE_ROWS_LAYOUT_TEST_G15;
-    try std.testing.expectEqualStrings("[moe-rows-layout] switch on (default: gpu gen=16 phone=false has a table entry; MLX_SERVE_MOE_ROWS_LAYOUT=0 turns it off)", moeRowsLayoutSwitchLine(&buf, .on_default, g16));
-    try std.testing.expectEqualStrings("[moe-rows-layout] switch on (default: gpu gen=15 phone=false has a table entry; MLX_SERVE_MOE_ROWS_LAYOUT=0 turns it off)", moeRowsLayoutSwitchLine(&buf, .on_default, g15));
+    try std.testing.expectEqualStrings("[moe-rows-layout] switch on (default: gpu gen=16 phone=false has a table entry; LESTO_MOE_ROWS_LAYOUT=0 turns it off)", moeRowsLayoutSwitchLine(&buf, .on_default, g16));
+    try std.testing.expectEqualStrings("[moe-rows-layout] switch on (default: gpu gen=15 phone=false has a table entry; LESTO_MOE_ROWS_LAYOUT=0 turns it off)", moeRowsLayoutSwitchLine(&buf, .on_default, g15));
     try std.testing.expectEqualStrings("[moe-rows-layout] switch off (default: no table entry for gpu gen=16 phone=false): the served MoE rows layouts", moeRowsLayoutSwitchLine(&buf, .off_default, g16));
     try std.testing.expectEqualStrings("[moe-rows-layout] switch off (default: no table entry for gpu gen=15 phone=false): the served MoE rows layouts", moeRowsLayoutSwitchLine(&buf, .off_default, g15));
-    try std.testing.expectEqualStrings("[moe-rows-layout] switch on (MLX_SERVE_MOE_ROWS_LAYOUT=1, gpu gen=16 phone=false)", moeRowsLayoutSwitchLine(&buf, .on_env, g16));
-    try std.testing.expectEqualStrings("[moe-rows-layout] switch on (MLX_SERVE_MOE_ROWS_LAYOUT=1, gpu gen=15 phone=false)", moeRowsLayoutSwitchLine(&buf, .on_env, g15));
-    try std.testing.expectEqualStrings("[moe-rows-layout] switch off (MLX_SERVE_MOE_ROWS_LAYOUT set and not 1): the served MoE rows layouts", moeRowsLayoutSwitchLine(&buf, .off_env, g16));
-    try std.testing.expectEqualStrings("[moe-rows-layout] switch off (MLX_SERVE_MOE_ROWS_LAYOUT set and not 1): the served MoE rows layouts", moeRowsLayoutSwitchLine(&buf, .off_env, g15));
+    try std.testing.expectEqualStrings("[moe-rows-layout] switch on (LESTO_MOE_ROWS_LAYOUT=1, gpu gen=16 phone=false)", moeRowsLayoutSwitchLine(&buf, .on_env, g16));
+    try std.testing.expectEqualStrings("[moe-rows-layout] switch on (LESTO_MOE_ROWS_LAYOUT=1, gpu gen=15 phone=false)", moeRowsLayoutSwitchLine(&buf, .on_env, g15));
+    try std.testing.expectEqualStrings("[moe-rows-layout] switch off (LESTO_MOE_ROWS_LAYOUT set and not 1): the served MoE rows layouts", moeRowsLayoutSwitchLine(&buf, .off_env, g16));
+    try std.testing.expectEqualStrings("[moe-rows-layout] switch off (LESTO_MOE_ROWS_LAYOUT set and not 1): the served MoE rows layouts", moeRowsLayoutSwitchLine(&buf, .off_env, g15));
 }
 
 /// Makes `moeRowsLayoutResolved()` decide from `in` and returns the previous state to `moeRowsLayoutRestoreResolved`.
@@ -35550,8 +34762,8 @@ test "verify-seams: the switch reads the value 1 only and the row bound covers a
 }
 
 test "drafter-defaults: verify seams only on a drafter verify on the MoE target" {
-    if (std.c.getenv("MLX_SERVE_VERIFY_SEAMS") != null) {
-        std.debug.print("skipped: MLX_SERVE_VERIFY_SEAMS set\n", .{});
+    if (std.c.getenv("LESTO_VERIFY_SEAMS") != null) {
+        std.debug.print("skipped: LESTO_VERIFY_SEAMS set\n", .{});
         return error.SkipZigTest;
     }
     const saved = verify_seams_test_force;
@@ -35600,6 +34812,249 @@ test "drafter-defaults: only the drafter verify passes true" {
     // the one reader passes the ctx field
     // (whole expression pinned, so the result cannot be negated)
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, @embedFile("transformer.zig"), "\n        const tail_seams = !is_prefill or (batch == 1 and seq_len <= VERIFY_SEAMS_MAX_ROWS and verifySeams" ++ "On(ctx.drafter_verify_on_moe));\n"));
+}
+
+test "router split pin: only an exact 1 enables LESTO_ROUTER_SPLIT_PIN" {
+    try testing.expect(routerSplitPinValue("1"));
+    try testing.expect(!routerSplitPinValue(null));
+    for ([_][*:0]const u8{ "", "0", "11", "1 ", " 1", "true" }) |v| {
+        try testing.expect(!routerSplitPinValue(v));
+    }
+    const saved = router_split_pin_override;
+    defer router_split_pin_override = saved;
+    router_split_pin_override = null;
+    const env = routerSplitPinValue(std.c.getenv("LESTO_ROUTER_SPLIT_PIN"));
+    try testing.expectEqual(env, routerSplitPin());
+    router_split_pin_override = !env;
+    try testing.expectEqual(!env, routerSplitPin());
+    router_split_pin_override = null;
+    try testing.expectEqual(env, routerSplitPin());
+}
+
+// Gemma 4's router, using the same group-64 affine test quantizer as the head.
+const RouterSplitTest = struct {
+    const K = 2816;
+    const N = 128;
+    s: mlx.mlx_stream,
+    q: HeadShortlistBank,
+
+    fn init(rnd: std.Random) !RouterSplitTest {
+        const s = mlx.gpuStream();
+        errdefer _ = mlx.mlx_stream_free(s);
+        const w = try testRandWeightBf16(rnd, &.{ N, K }, s);
+        defer _ = mlx.mlx_array_free(w);
+        const q = try headShortlistTestQuant(w, 8, s);
+        errdefer headShortlistTestFree(q);
+        try mlx.evalFields(q);
+        return .{ .s = s, .q = q };
+    }
+
+    fn deinit(self: RouterSplitTest) void {
+        headShortlistTestFree(self.q);
+        _ = mlx.mlx_stream_free(self.s);
+    }
+
+    fn input(self: RouterSplitTest, rnd: std.Random, rows: c_int) !mlx.mlx_array {
+        return testRandUniformBf16(rnd, &.{ 1, rows, K }, -2.0, 2.0, self.s);
+    }
+
+    fn prefix(self: RouterSplitTest, a: mlx.mlx_array, rows: c_int) !mlx.mlx_array {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_slice(&out, a, &.{ 0, 0, 0 }, 3, &.{ 1, rows, mlx.getShape(a)[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        return out;
+    }
+
+    fn project(self: RouterSplitTest, x: mlx.mlx_array) !mlx.mlx_array {
+        const q = self.q;
+        return routerQmatmulBits(x, q.w, q.s, q.b, .{ .bits = q.bits, .group_size = q.gs }, self.s);
+    }
+
+    fn pinned(self: RouterSplitTest, all: mlx.mlx_array, rows: c_int) !mlx.mlx_array {
+        const x = try self.prefix(all, rows);
+        defer _ = mlx.mlx_array_free(x);
+        const before = mlx.mlx_lesto_qmm_split_k_pin_dispatches();
+        const y = try self.project(x);
+        errdefer _ = mlx.mlx_array_free(y);
+        // Evaluate after the thread's pin is cleared: the lazy op must have captured it.
+        try mlx.check(mlx.mlx_array_eval(y));
+        try testing.expectEqual(before + 1, mlx.mlx_lesto_qmm_split_k_pin_dispatches());
+        return y;
+    }
+
+    // A native call without touching the setter observes the thread's actual pin.
+    fn expectNativePin(self: RouterSplitTest, x: mlx.mlx_array, transpose: bool, expected: bool) !void {
+        const before = mlx.mlx_lesto_qmm_split_k_pin_dispatches();
+        var y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_quantized_matmul(&y, x, self.q.w, self.q.s, self.q.b, transpose, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", self.s));
+        try mlx.check(mlx.mlx_array_eval(y));
+        try testing.expectEqual(before + @intFromBool(expected), mlx.mlx_lesto_qmm_split_k_pin_dispatches());
+    }
+};
+
+test "router split pin: four partitions give bit-identical bf16 logits across prefill widths" {
+    const saved = router_split_pin_override;
+    defer router_split_pin_override = saved;
+    router_split_pin_override = true;
+    var prng = std.Random.DefaultPrng.init(0x4B17);
+    const rnd = prng.random();
+    var tally = bit_identity.Bf16Tally{};
+    while (tally.elements <= bit_identity.MIN_ELEMENTS) {
+        const t = try RouterSplitTest.init(rnd);
+        defer t.deinit();
+        const x = try t.input(rnd, 3000);
+        defer _ = mlx.mlx_array_free(x);
+        const ref = try t.pinned(x, 996);
+        defer _ = mlx.mlx_array_free(ref);
+        for ([_]c_int{ 64, 100, 353, 996, 1024, 1025, 1500, 2048, 2560, 3000 }) |rows| {
+            const y = try t.pinned(x, rows);
+            defer _ = mlx.mlx_array_free(y);
+            const common = @min(rows, 996);
+            const got = try t.prefix(y, common);
+            defer _ = mlx.mlx_array_free(got);
+            const want = try t.prefix(ref, common);
+            defer _ = mlx.mlx_array_free(want);
+            try tally.add(got, want, t.s);
+        }
+    }
+    try tally.expectIdentical("router split pin: prefill prefixes vs 996 rows");
+}
+
+test "router split pin: only wide routers bypass dequant+GEMM and the pin clears even on error" {
+    const saved = .{ router_split_pin_override, prefill_dq_gemm_override };
+    defer {
+        router_split_pin_override = saved[0];
+        prefill_dq_gemm_override = saved[1];
+    }
+    prefill_dq_gemm_override = true;
+    var prng = std.Random.DefaultPrng.init(0x4A11);
+    const t = try RouterSplitTest.init(prng.random());
+    defer t.deinit();
+    const probe = try t.input(prng.random(), 64);
+    defer _ = mlx.mlx_array_free(probe);
+    const scale = try testRandWeightBf16(prng.random(), &.{RouterSplitTest.K}, t.s);
+    defer _ = mlx.mlx_array_free(scale);
+    var xfm: Transformer = undefined;
+    xfm.s = t.s;
+    xfm.config = .{ .model_type = "gemma4", .quant_mode = .affine, .quant_bits = 8, .quant_group_size = 64 };
+    xfm.bits_cache = .{};
+    xfm.seam_router_normed = .{};
+    var mw: MoeMlpWeights = undefined;
+    mw.router_w = t.q.w;
+    mw.router_s = t.q.s;
+    mw.router_b = t.q.b;
+    for ([_]bool{ false, true }) |on| {
+        router_split_pin_override = on;
+        for ([_]c_int{ 1, 3, 8, 63, 64, 996, 2048 }) |rows| {
+            const x = try t.input(prng.random(), rows);
+            defer _ = mlx.mlx_array_free(x);
+            mw.router_scale = if (rows == 996) null else scale; // exercise both router branches
+            const pins = mlx.mlx_lesto_qmm_split_k_pin_dispatches();
+            const dq = prefill_dq_gemm_engaged;
+            const y = try xfm.moeRouterLogits(x, &mw);
+            defer _ = mlx.mlx_array_free(y);
+            try mlx.check(mlx.mlx_array_eval(y));
+            try testing.expectEqual(pins + @intFromBool(on and rows >= 64), mlx.mlx_lesto_qmm_split_k_pin_dispatches());
+            try testing.expectEqual(dq + @intFromBool(!on and rows == 2048), prefill_dq_gemm_engaged);
+            try testing.expect(!router_split_pin_active);
+            try t.expectNativePin(probe, true, false);
+
+            if (on and rows == 2048) {
+                // Identical geometry, but an ordinary projection still takes dequant+GEMM.
+                const other = try qmatmulBits(x, t.q.w, t.q.s, t.q.b, 8, 64, .affine, t.s);
+                defer _ = mlx.mlx_array_free(other);
+                try mlx.check(mlx.mlx_array_eval(other));
+                try testing.expectEqual(dq + 1, prefill_dq_gemm_engaged);
+                try testing.expectEqual(pins + 1, mlx.mlx_lesto_qmm_split_k_pin_dispatches());
+            }
+        }
+    }
+    router_split_pin_override = true;
+    {
+        mlx.fault.arm(1);
+        defer mlx.fault.disarm();
+        try testing.expectError(error.MlxError, t.project(probe));
+        try testing.expect(mlx.fault.didFire());
+    }
+    try testing.expect(!router_split_pin_active);
+    try t.expectNativePin(probe, true, false);
+}
+
+test "router split pin: MLX honors one or more aligned partitions only from 64 rows" {
+    var prng = std.Random.DefaultPrng.init(0x4A12);
+    const t = try RouterSplitTest.init(prng.random());
+    defer t.deinit();
+    const x = try t.input(prng.random(), 64);
+    defer _ = mlx.mlx_array_free(x);
+    const short = try t.prefix(x, 63);
+    defer _ = mlx.mlx_array_free(short);
+    defer _ = mlx.mlx_lesto_quantized_matmul_split_k_pin(0);
+    // 3 doesn't divide K, 8 divides K but cuts a group in half.
+    for ([_]c_int{ 1, 2, 4, 11, 0, 3, 8, std.math.maxInt(c_int) }) |pin| {
+        try mlx.check(mlx.mlx_lesto_quantized_matmul_split_k_pin(pin));
+        try t.expectNativePin(x, true, pin == 1 or pin == 2 or pin == 4 or pin == 11);
+        try t.expectNativePin(short, true, false);
+    }
+
+    // Two partitions fit both K=128 (untransposed) and K=2816 (batched),
+    // but neither product is eligible.
+    try mlx.check(mlx.mlx_lesto_quantized_matmul_split_k_pin(2));
+    const xn = try testRandUniformBf16(prng.random(), &.{ 1, 64, RouterSplitTest.N }, -2.0, 2.0, t.s);
+    defer _ = mlx.mlx_array_free(xn);
+    try t.expectNativePin(xn, false, false);
+
+    const wb = try testRandWeightBf16(prng.random(), &.{ 2, RouterSplitTest.N, RouterSplitTest.K }, t.s);
+    defer _ = mlx.mlx_array_free(wb);
+    const batched = RouterSplitTest{ .s = t.s, .q = try headShortlistTestQuant(wb, 8, t.s) };
+    defer headShortlistTestFree(batched.q);
+    const xb = try testRandUniformBf16(prng.random(), &.{ 2, 64, RouterSplitTest.K }, -2.0, 2.0, t.s);
+    defer _ = mlx.mlx_array_free(xb);
+    try batched.expectNativePin(xb, true, false);
+}
+
+test "router split pin ubench: stock vs pin4 at prefill widths" {
+    if (drafter_env.parseEnv(std.c.getenv("ROUTER_SPLIT_PIN_UBENCH")) != .on) return error.SkipZigTest;
+    const saved = .{ router_split_pin_override, prefill_dq_gemm_override };
+    defer {
+        router_split_pin_override = saved[0];
+        prefill_dq_gemm_override = saved[1];
+    }
+    prefill_dq_gemm_override = true;
+    var prng = std.Random.DefaultPrng.init(0x4B3C);
+    const t = try RouterSplitTest.init(prng.random());
+    defer t.deinit();
+    var sw = @import("io_util.zig").Stopwatch.init(testing.io);
+    const warmup = 6;
+    const rounds: usize = 51;
+    for ([_]c_int{ 64, 160, 352, 1024, 1100, 2048 }) |rows| {
+        const x = try t.input(prng.random(), rows);
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_array_eval(x));
+        try mlx.check(mlx.mlx_synchronize(t.s));
+        var times: [2][rounds]u64 = undefined;
+        for (0..warmup + rounds) |i| {
+            for (0..2) |arm| {
+                router_split_pin_override = arm == 1;
+                const pins = mlx.mlx_lesto_qmm_split_k_pin_dispatches();
+                const dq = prefill_dq_gemm_engaged;
+                sw.reset();
+                const y = try t.project(x);
+                defer _ = mlx.mlx_array_free(y);
+                try mlx.check(mlx.mlx_array_eval(y));
+                try mlx.check(mlx.mlx_synchronize(t.s));
+                const ns = sw.read();
+                if (i >= warmup) times[arm][i - warmup] = ns;
+                try testing.expectEqual(pins + @intFromBool(arm == 1), mlx.mlx_lesto_qmm_split_k_pin_dispatches());
+                try testing.expectEqual(dq + @intFromBool(arm == 0 and rows == 2048), prefill_dq_gemm_engaged);
+            }
+        }
+        for (&times, 0..) |*samples, arm| {
+            std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+            const us = @as(f64, @floatFromInt(samples[rounds / 2])) / 1000.0;
+            std.debug.print("[router-split-pin-ubench] rows={d} arm={s} median_us={d:.3} rounds={d}\n", .{ rows, if (arm == 0) "stock" else "pin4", us, rounds });
+        }
+    }
 }
 
 const router_rows_bit_identity = @import("bit_identity.zig");
@@ -35710,7 +35165,7 @@ test "verify-router-rows: unset follows the MoE verify default, on for exactly \
     const src = @embedFile("transformer.zig");
     // the reader resolves through verifyRouterRowsFrom with the MoE verify flag (whole lines pinned)
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n    return verifyRouterRowsFrom(env, row_exact_verify_moe);\n"));
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "drafter_env.parseEnv(std.c.getenv(\"MLX_SERVE_VERIFY_ROUTER_ROWS\"))"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "drafter_env.parseEnv(std.c.getenv(\"LESTO_VERIFY_ROUTER_ROWS\"))"));
     // whole lines with their indentation and newlines, which the escaped literals here cannot match (Codex round 2 on c19rel)
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n        if (!folded and verifyRouterRows() and !row_probe.on and !routerQmv8Off() and qp.mode == .affine and qp.bits == 8) batched: {\n"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "\n                if (rr == 0) k0 = kr else if (kr != k0) break :batched;\n"));

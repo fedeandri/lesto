@@ -8,17 +8,17 @@
 #   MODEL="${MY_TEST_MODEL:-$(find_model mlx-community/gemma-4-e4b-it-8bit mlx-community/gemma-4-e4b-it-4bit)}"
 #   model_fits "$MODEL" || { echo "SKIP: $(model_gb "$MODEL") GB > $(max_model_gb) GB"; exit 0; }
 #
-# Roots: MLX_SERVE_MODEL_ROOTS (colon-separated) replaces the defaults, which are
-# ~/.mlx-serve/models, ~/.lmstudio/models and models|models-dl|Models|gguf on
+# Roots: LESTO_MODEL_ROOTS (colon-separated) replaces the defaults, which are
+# ~/.lesto/models, ~/.lmstudio/models and models|models-dl|Models|gguf on
 # every mounted volume. Budget: MAX_MODEL_GB overrides the derived one.
 
 model_roots() {
-    if [[ -n "${MLX_SERVE_MODEL_ROOTS:-}" ]]; then
-        tr ':' '\n' <<< "$MLX_SERVE_MODEL_ROOTS"
+    if [[ -n "${LESTO_MODEL_ROOTS:-}" ]]; then
+        tr ':' '\n' <<< "$LESTO_MODEL_ROOTS"
         return
     fi
     local d s seen=()
-    for d in "$HOME/.mlx-serve/models" "$HOME/.lmstudio/models" /Volumes/*/models /Volumes/*/models-dl /Volumes/*/Models /Volumes/*/gguf; do
+    for d in "$HOME/.lesto/models" "$HOME/.lmstudio/models" /Volumes/*/models /Volumes/*/models-dl /Volumes/*/Models /Volumes/*/gguf; do
         [[ -d "$d" ]] || continue
         # a case-insensitive volume answers to both models/ and Models/
         for s in ${seen[@]+"${seen[@]}"}; do [[ "$d" -ef "$s" ]] && continue 2; done

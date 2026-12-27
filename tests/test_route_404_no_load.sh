@@ -15,7 +15,7 @@
 
 set -u
 
-MODEL=${1:-~/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}
+MODEL=${1:-~/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}
 PORT=${2:-8132}
 BASE="http://127.0.0.1:$PORT"
 PASS=0
@@ -34,7 +34,7 @@ ROOT=$(dirname "$(dirname "$MODEL")")
 ID="$(basename "$(dirname "$MODEL")")/$(basename "$MODEL")"
 
 ./zig-out/bin/lesto serve --port $PORT --host 127.0.0.1 --log-level info \
-    --model-dir "$ROOT" >/tmp/mlx-serve-route404.log 2>&1 &
+    --model-dir "$ROOT" >/tmp/lesto-route404.log 2>&1 &
 SERVER_PID=$!
 cleanup() { kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; }
 trap cleanup EXIT

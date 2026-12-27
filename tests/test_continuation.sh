@@ -19,7 +19,7 @@
 
 set -u
 
-MODEL=${1:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}
+MODEL=${1:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}
 PORT=${2:-8133}
 BASE="http://127.0.0.1:$PORT"
 PASS=0
@@ -36,7 +36,7 @@ fi
 command -v jq >/dev/null 2>&1 || { echo "FAIL: jq is required"; exit 1; }
 
 ./zig-out/bin/lesto serve --port $PORT --host 127.0.0.1 --log-level info \
-    --model "$MODEL" >/tmp/mlx-serve-continuation.log 2>&1 &
+    --model "$MODEL" >/tmp/lesto-continuation.log 2>&1 &
 SERVER_PID=$!
 cleanup() { kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; }
 trap cleanup EXIT
@@ -57,7 +57,7 @@ PARTIAL="The three primary colors are red, blue, and"
 
 echo "=== /v1/chat/completions: continue_final_message ==="
 BODY=$(curl -s -m 300 "$BASE/v1/chat/completions" -H "Content-Type: application/json" -d "{
-    \"model\": \"mlx-serve\",
+    \"model\": \"lesto\",
     \"messages\": [
         {\"role\": \"user\", \"content\": \"Name the three primary colors in one sentence.\"},
         {\"role\": \"assistant\", \"content\": \"$PARTIAL\"}
@@ -92,7 +92,7 @@ echo "=== /v1/chat/completions: WITHOUT the flag, the prompt is a full turn ==="
 # header. Structural, and true of every checkpoint.
 TOKENS_CONT=$(echo "$BODY" | jq -r '.usage.prompt_tokens // 0')
 TOKENS_PLAIN=$(curl -s -m 300 "$BASE/v1/chat/completions" -H "Content-Type: application/json" -d "{
-    \"model\": \"mlx-serve\",
+    \"model\": \"lesto\",
     \"messages\": [
         {\"role\": \"user\", \"content\": \"Name the three primary colors in one sentence.\"},
         {\"role\": \"assistant\", \"content\": \"$PARTIAL\"}

@@ -8,8 +8,8 @@
 set -u
 PORT=${1:-8093}
 BASE="http://127.0.0.1:$PORT"
-MODEL="${FIRST_TOKEN_TEST_MODEL:-$HOME/.mlx-serve/models/ddalcu/Qwen3.8-27B-MLX-Serve-4bit}"
-BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/lesto}"
+MODEL="${FIRST_TOKEN_TEST_MODEL:-$HOME/.lesto/models/ddalcu/Qwen3.8-27B-MLX-Serve-4bit}"
+BINARY="${LESTO_BINARY:-./zig-out/bin/lesto}"
 if [ ! -d "$MODEL" ]; then echo "SKIP test_first_token_early: $MODEL not found"; exit 0; fi
 
 LOG=$(mktemp)

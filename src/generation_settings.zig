@@ -1,4 +1,4 @@
-//! Generation defaults: per-field rules in `~/.mlx-serve/generation-settings.json` (global) and
+//! Generation defaults: per-field rules in `~/.lesto/generation-settings.json` (global) and
 //! under a model's `generation_defaults` in `model-settings.json`. A rule fills a field the client
 //! omitted; `"ignore_client": true` makes it replace the client's value.
 const std = @import("std");

@@ -1,6 +1,6 @@
-//! Lock-free, zero-when-off instrumentation core for mlx-serve.
+//! Lock-free, zero-when-off instrumentation core for lesto.
 //!
-//! Design contract (the whole point — mlx-serve's pitch is best-in-class
+//! Design contract (the whole point — lesto's pitch is best-in-class
 //! serving performance, so observability must never touch that):
 //!
 //!   * OFF  — a single `?*Metrics` null-check per REQUEST (never per token).
@@ -47,7 +47,7 @@ pub const Outcome = enum { success, cancelled, failed };
 // Metrics — the single global struct allocated when --metrics is on
 // ---------------------------------------------------------------------------
 
-/// All instrumented metrics for one mlx-serve instance.
+/// All instrumented metrics for one lesto instance.
 /// Zero-allocation after init; every field is a lock-free primitive.
 pub const Metrics = struct {
     // Latency histograms (observe in nanoseconds; rendered as seconds)
@@ -249,33 +249,33 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
 
     // --- Counters ---
     try writeCounter(w, "vllm:prompt_tokens_total", "Total prompt tokens processed", m.prompt_tokens_total.load());
-    try writeCounter(w, "mlx_serve:prefill_tokens_total", "Prompt tokens actually forwarded through prefill (excludes prefix-cache restores) - the correct numerator for prefill tok/s", m.prefill_tokens_total.load());
-    try writeCounter(w, "mlx_serve:prefix_cache_tokens_total", "Prompt tokens restored from the hot prefix cache instead of being computed", m.prefix_cache_tokens_total.load());
+    try writeCounter(w, "lesto:prefill_tokens_total", "Prompt tokens actually forwarded through prefill (excludes prefix-cache restores) - the correct numerator for prefill tok/s", m.prefill_tokens_total.load());
+    try writeCounter(w, "lesto:prefix_cache_tokens_total", "Prompt tokens restored from the hot prefix cache instead of being computed", m.prefix_cache_tokens_total.load());
     try writeCounter(w, "vllm:generation_tokens_total", "Total generated tokens", m.generation_tokens_total.load());
     try writeCounter(w, "vllm:request_success_total", "Completed requests", m.requests_success_total.load());
     try writeCounter(w, "vllm:request_cancelled_total", "Requests cancelled by client disconnect", m.requests_cancelled_total.load());
-    try writeCounter(w, "mlx_serve:request_failed_total", "Requests that ended in a generation error", m.requests_failed_total.load());
-    try writeCounter(w, "mlx_serve:request_rejected_total", "Requests refused before a slot existed (context overflow, memory preflight)", m.requests_rejected_total.load());
+    try writeCounter(w, "lesto:request_failed_total", "Requests that ended in a generation error", m.requests_failed_total.load());
+    try writeCounter(w, "lesto:request_rejected_total", "Requests refused before a slot existed (context overflow, memory preflight)", m.requests_rejected_total.load());
     try writeCounter(w, "vllm:prefix_cache_queries_total", "Prefix cache lookup count", m.prefix_cache_queries_total.load());
     try writeCounter(w, "vllm:prefix_cache_hits_total", "Prefix cache hit count", m.prefix_cache_hits_total.load());
 
     // --- Gauges ---
     try writeGauge(w, "vllm:num_requests_running", "Number of requests currently being processed", m.requests_running.load());
     try writeGauge(w, "vllm:num_requests_waiting", "Number of requests waiting in the queue", m.requests_waiting.load());
-    try writeGauge(w, "mlx_serve:gpu_utilization_pct", "GPU utilization percentage (IOKit AGXAccelerator)", m.gpu_utilization_pct.load());
-    try writeGauge(w, "mlx_serve:memory_mb", "Server physical memory footprint in megabytes (phys_footprint)", m.memory_mb.load());
-    try writeGauge(w, "mlx_serve:process_start_time_seconds", "Unix time the server process started; a change means a restart", m.process_start_time_seconds.load());
-    try writeGauge(w, "mlx_serve:generation_tokens_live", "Generation tokens completed plus generated-so-far by in-flight slots (real-time tok/s source)", m.generation_tokens_live.load());
-    try writeGauge(w, "mlx_serve:prefill_tokens_live", "Prompt tokens forwarded so far by the in-flight prefill (0 when idle; real-time prefill tok/s source)", m.prefill_tokens_live.load());
-    try writeGauge(w, "mlx_serve:prefill_tokens_expected", "Total tokens the in-flight prefill will forward, post-cache tail on the same scale as prefill_tokens_live (0 when idle; the bar's real target)", m.prefill_tokens_expected.load());
-    try writeGauge(w, "mlx_serve:requests_prefilling", "Requests currently in the prefill phase", m.requests_prefilling.load());
-    try writeGauge(w, "mlx_serve:mlx_active_bytes", "Bytes MLX's allocator currently has in use", m.mlx_active_bytes.load());
-    try writeGauge(w, "mlx_serve:mlx_cache_bytes", "Bytes parked in MLX's reclaimable buffer pool (held by the process, not in use)", m.mlx_cache_bytes.load());
-    try writeGauge(w, "mlx_serve:batched_group_size", "Slots in the last batched decode group (0 when the last tick batched nothing)", m.batched_group_size.load());
-    try w.print("# HELP mlx_serve:decode_serial_total Slot-ticks that decoded serial beside other live slots, by reason\n# TYPE mlx_serve:decode_serial_total counter\n", .{});
+    try writeGauge(w, "lesto:gpu_utilization_pct", "GPU utilization percentage (IOKit AGXAccelerator)", m.gpu_utilization_pct.load());
+    try writeGauge(w, "lesto:memory_mb", "Server physical memory footprint in megabytes (phys_footprint)", m.memory_mb.load());
+    try writeGauge(w, "lesto:process_start_time_seconds", "Unix time the server process started; a change means a restart", m.process_start_time_seconds.load());
+    try writeGauge(w, "lesto:generation_tokens_live", "Generation tokens completed plus generated-so-far by in-flight slots (real-time tok/s source)", m.generation_tokens_live.load());
+    try writeGauge(w, "lesto:prefill_tokens_live", "Prompt tokens forwarded so far by the in-flight prefill (0 when idle; real-time prefill tok/s source)", m.prefill_tokens_live.load());
+    try writeGauge(w, "lesto:prefill_tokens_expected", "Total tokens the in-flight prefill will forward, post-cache tail on the same scale as prefill_tokens_live (0 when idle; the bar's real target)", m.prefill_tokens_expected.load());
+    try writeGauge(w, "lesto:requests_prefilling", "Requests currently in the prefill phase", m.requests_prefilling.load());
+    try writeGauge(w, "lesto:mlx_active_bytes", "Bytes MLX's allocator currently has in use", m.mlx_active_bytes.load());
+    try writeGauge(w, "lesto:mlx_cache_bytes", "Bytes parked in MLX's reclaimable buffer pool (held by the process, not in use)", m.mlx_cache_bytes.load());
+    try writeGauge(w, "lesto:batched_group_size", "Slots in the last batched decode group (0 when the last tick batched nothing)", m.batched_group_size.load());
+    try w.print("# HELP lesto:decode_serial_total Slot-ticks that decoded serial beside other live slots, by reason\n# TYPE lesto:decode_serial_total counter\n", .{});
     for (SERIAL_REASONS, 0..) |name, i| {
         if (name.len == 0) continue;
-        try w.print("mlx_serve:decode_serial_total{{reason=\"{s}\"}} {d}\n", .{ name, m.decode_serial_total[i].load() });
+        try w.print("lesto:decode_serial_total{{reason=\"{s}\"}} {d}\n", .{ name, m.decode_serial_total[i].load() });
     }
 
     // --- Latency histograms (nanoseconds → seconds) ---
@@ -693,8 +693,8 @@ test "prefill throughput must exclude cache-restored tokens" {
     var buf: [16384]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try renderPrometheus(&m, &w);
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "mlx_serve:prefill_tokens_total 500") != null);
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "mlx_serve:prefix_cache_tokens_total 910") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "lesto:prefill_tokens_total 500") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "lesto:prefix_cache_tokens_total 910") != null);
 
     // The index panel polls /metrics.json and divides by `prefill_tokens_total`.
     var jbuf: [8192]u8 = undefined;
@@ -720,9 +720,9 @@ test "prefill progress is exposed live, not only at request completion" {
     var w = std.Io.Writer.fixed(&buf);
     try renderPrometheus(&m, &w);
     const out = w.buffered();
-    try testing.expect(std.mem.indexOf(u8, out, "# TYPE mlx_serve:prefill_tokens_live gauge") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "mlx_serve:prefill_tokens_live 16384") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "mlx_serve:prefill_tokens_expected 48000") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "# TYPE lesto:prefill_tokens_live gauge") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "lesto:prefill_tokens_live 16384") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "lesto:prefill_tokens_expected 48000") != null);
 
     var jbuf: [8192]u8 = undefined;
     var jw = std.Io.Writer.fixed(&jbuf);
@@ -743,7 +743,7 @@ test "prefill progress is exposed live, not only at request completion" {
     var b2: [16384]u8 = undefined;
     var w2 = std.Io.Writer.fixed(&b2);
     try renderPrometheus(&m, &w2);
-    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "mlx_serve:requests_prefilling 1") != null);
+    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "lesto:requests_prefilling 1") != null);
 
     var j2: [8192]u8 = undefined;
     var jw2 = std.Io.Writer.fixed(&j2);
@@ -773,8 +773,8 @@ test "renderPrometheus emits well-formed Prometheus text" {
     try testing.expect(std.mem.indexOf(u8, out, "# TYPE vllm:num_requests_running gauge") != null);
     try testing.expect(std.mem.indexOf(u8, out, "vllm:num_requests_running 3") != null);
     // Real-time live-token gauge present (drives the panel's low-latency tok/s)
-    try testing.expect(std.mem.indexOf(u8, out, "# TYPE mlx_serve:generation_tokens_live gauge") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "mlx_serve:generation_tokens_live 137") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "# TYPE lesto:generation_tokens_live gauge") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "lesto:generation_tokens_live 137") != null);
     // Histogram has _bucket{le="+Inf"}, _sum, _count lines
     try testing.expect(std.mem.indexOf(u8, out, "vllm:time_to_first_token_seconds_bucket{le=\"+Inf\"}") != null);
     try testing.expect(std.mem.indexOf(u8, out, "vllm:time_to_first_token_seconds_sum ") != null);
@@ -943,9 +943,9 @@ test "decode_serial_total carries one labelled series per serial reason, never o
     var w: std.Io.Writer = .fixed(&buf);
     try renderPrometheus(&m, &w);
     const out = buf[0..w.end];
-    try testing.expect(std.mem.indexOf(u8, out, "mlx_serve:decode_serial_total{reason=\"spec_active\"} 3\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "lesto:decode_serial_total{reason=\"spec_active\"} 3\n") != null);
     try testing.expect(std.mem.indexOf(u8, out, "reason=\"ok\"") == null);
-    try testing.expect(std.mem.indexOf(u8, out, "mlx_serve:batched_group_size 2\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "lesto:batched_group_size 2\n") != null);
 
     var jbuf: [64 * 1024]u8 = undefined;
     var jw: std.Io.Writer = .fixed(&jbuf);
@@ -1059,7 +1059,7 @@ test "process_start_time_seconds is exposed as a gauge in both feeds" {
     var pbuf: [64 * 1024]u8 = undefined;
     var pw: std.Io.Writer = .fixed(&pbuf);
     try renderPrometheus(&m, &pw);
-    try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "mlx_serve:process_start_time_seconds 1790000000") != null);
+    try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "lesto:process_start_time_seconds 1790000000") != null);
 }
 
 test "Metrics.recordRequest counts a failed request and leaves histograms and token counters alone" {
@@ -1095,8 +1095,8 @@ test "failed and rejected counters render under their Prometheus and JSON names"
     var w: std.Io.Writer = .fixed(&buf);
     try renderPrometheus(&m, &w);
     const out = buf[0..w.end];
-    try testing.expect(std.mem.indexOf(u8, out, "mlx_serve:request_failed_total 1\n") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "mlx_serve:request_rejected_total 2\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "lesto:request_failed_total 1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "lesto:request_rejected_total 2\n") != null);
 
     var jbuf: [64 * 1024]u8 = undefined;
     var jw: std.Io.Writer = .fixed(&jbuf);

@@ -13,7 +13,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-MODEL="${BATCH_FEAT_MODEL:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit}"
+MODEL="${BATCH_FEAT_MODEL:-$HOME/.lesto/models/mlx-community/gemma-4-e4b-it-4bit}"
 PORT="${1:-11513}"
 BASE="http://127.0.0.1:$PORT"
 BINARY="${BINARY:-./zig-out/bin/lesto}"
@@ -22,7 +22,7 @@ BINARY="${BINARY:-./zig-out/bin/lesto}"
 
 WORK=$(mktemp -d "$HOME/claude-tmp/batched-feat.XXXXXX" 2>/dev/null || mktemp -d)
 mkdir -p "$WORK/home"
-pkill -f "^([^ ]*/)?(lesto|mlx-serve) .*--port $PORT( |$)" 2>/dev/null; sleep 0.5
+pkill -f "^([^ ]*/)?lesto .*--port $PORT( |$)" 2>/dev/null; sleep 0.5
 HOME="$WORK/home" "$BINARY" --serve --host 127.0.0.1 --port "$PORT" --model "$MODEL" \
     --log-level debug --max-concurrent 8 --prefix-cache-entries 0 > "$WORK/server.log" 2>&1 &
 SERVER_PID=$!

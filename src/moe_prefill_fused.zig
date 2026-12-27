@@ -5,9 +5,9 @@
 //!      gathered copy of x), GeGLU in the epilogue (moe_prefill::fused_gate_up in kernels/moe_prefill_fused.metal),
 //!   3. down with MLX's own kernel body at 32-row tiles (moe_prefill::gather_qmm_rhs).
 //! Every output keeps MLX's K order and float accumulation, so the act and down bits equal the stock path's
-//! (MLX_SERVE_MOE_PREFILL_FUSED_CHECK=1 compares both in the engine). The kernels are built with MLX's custom-kernel
+//! (LESTO_MOE_PREFILL_FUSED_CHECK=1 compares both in the engine). The kernels are built with MLX's custom-kernel
 //! compiler (MathMode::Safe), not the offline metallib; the engine check covers that difference.
-//! MLX_SERVE_MOE_PREFILL_FUSED_OFF=1 restores the stock path.
+//! LESTO_MOE_PREFILL_FUSED_OFF=1 restores the stock path.
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
@@ -33,7 +33,7 @@ pub var check_calls: u32 = 0;
 
 pub fn off() bool {
     if (off_cache) |v| return v;
-    off_cache = std.c.getenv("MLX_SERVE_MOE_PREFILL_FUSED_OFF") != null;
+    off_cache = std.c.getenv("LESTO_MOE_PREFILL_FUSED_OFF") != null;
     return off_cache.?;
 }
 
@@ -44,7 +44,7 @@ pub fn disable() void {
 
 pub fn checkOn() bool {
     if (check_cache) |v| return v;
-    check_cache = std.c.getenv("MLX_SERVE_MOE_PREFILL_FUSED_CHECK") != null;
+    check_cache = std.c.getenv("LESTO_MOE_PREFILL_FUSED_CHECK") != null;
     return check_cache.?;
 }
 
@@ -249,7 +249,7 @@ pub fn gateUp(xf: mlx.mlx_array, rmap: mlx.mlx_array, idx: mlx.mlx_array, wg: ml
     const out = try apply(.gate_up, &.{ xf, rmap, wg, sg, bg, wu, su, bu, offs, table, d }, &.{ m, n }, .bfloat16, .{ @divExact(n, BN) * 32, gy * WN, WM }, .{ 32, WN, WM }, s);
     if (!engaged_logged and !warming) {
         engaged_logged = true;
-        log.info("[moe-prefill-fused] MoE prefill gate+up+GeGLU fused through the row map and down, both at {d}-row tiles: M={d} E={d} inter={d} hidden={d} (MLX_SERVE_MOE_PREFILL_FUSED_OFF=1 restores the stock gathers)\n", .{ BM, m, e, n, k });
+        log.info("[moe-prefill-fused] MoE prefill gate+up+GeGLU fused through the row map and down, both at {d}-row tiles: M={d} E={d} inter={d} hidden={d} (LESTO_MOE_PREFILL_FUSED_OFF=1 restores the stock gathers)\n", .{ BM, m, e, n, k });
     }
     return out;
 }
