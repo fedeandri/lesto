@@ -4,7 +4,7 @@ It is an independent project, developed and tested by one person. It is still be
 
 Lesto starts from [mlx-serve](https://github.com/ddalcu/mlx-serve) by David Dalcu, a much broader project. I removed every other model family, media type and platform, then tuned what was left for Gemma 4 text. If you need images or other models, use mlx-serve or [mlx-lm](https://github.com/ml-explore/mlx-lm).
 
-On an M4 Pro, one user at a time, Lesto 0.21.1 decoded Gemma 4 26B-A4B 22 to 30% faster than five other Mac engines at a 1k-token prompt, and 28 to 60% faster at 8k (measured 2026-11-06 with the earlier benchmark prompt).
+On an M4 Pro, one user at a time, Lesto 0.30.2 decoded Gemma 4 26B-A4B 12.7 to 34.5% faster than five other Mac engines at a 1k-token prompt, and 19.6 to 60.4% faster at 8k, without a drafter and all on the same standard 4-bit checkpoint (measured in December 2026; 0.33.0 has not been measured against them yet).
 
 - Runs offline, with no Python and no account, behind an HTTP API for chat, tool calls, JSON schemas and reasoning.
 - Apple silicon Macs, M1 or later; tested on M3 Pro and M4 Pro. Download a binary for macOS 14 or later, or build from source.
@@ -28,25 +28,26 @@ Lesto 0.33.0 with Gemma 4 26B-A4B, on 70 English and Italian conversations of th
 
 To run it yourself, and for the rules a published number follows: [docs/benchmark.md](docs/benchmark.md).
 
-### Against other engines, November 2026
+### Against other engines, December 2026
 
-The other engines have not been measured on the conversations above. The last comparison is older and uses another prompt, so its rows compare only with each other: 15 cold requests per prompt size for a 200-token reply, each engine with its default flags, Lesto with `--no-drafter`, and the standard 4-bit checkpoint unless the row says otherwise.
+The other engines have not been measured on the conversations above, nor against 0.33.0. This comparison uses another prompt, a reading task over Chapter I of Charles Darwin's *On the Origin of Species* (bench method 2), so its rows compare only with each other: 15 cold requests per prompt size for a 200-token reply, each engine with its default flags, one user at a time, and the standard 4-bit checkpoint unless the row says otherwise. The plain Lesto rows ran with `--no-drafter`.
 
-Lesto 0.21.1 and five other engines, the earlier prompt, measured on 2026-11-06 at each engine's latest release of that day:
+The other engines were measured on 2026-12-13 at their latest releases of that day. Lesto's rows come from its 0.30.2 release run of 2026-12-15, on the same machine, macOS and method:
 
 | Engine | Decode tok/s, 1k / 8k | First text s, 1k / 8k | 200-token reply s, 1k / 8k | First text on later turns s, 1k / 8k |
 |---|---:|---:|---:|---:|
-| Lesto 0.21.1, the previous version of the checkpoint below | 93.1 / 85.3 | 1.33 / 9.45 | 3.47 / 11.79 | 0.18 / 0.23 |
-| Lesto 0.21.1 | 87.8 / 80.7 | 1.33 / 9.54 | 3.60 / 12.01 | 0.18 / 0.23 |
-| mlx-serve 26.11.2 | 71.9 / 51.7 | 1.37 / 9.37 | 4.13 / 13.22 | 0.19 / 0.26 |
-| oMLX 0.7.4.dev1 | 69.1 / 50.4 | 1.57 / 10.51 | 4.45 / 14.46 | 0.36 / 0.53 |
-| vllm-mlx 0.6.0 | 68.7 / 51.1 | 1.40 / 10.40 | 4.29 / 14.29 | 1.52 / 10.89 |
-| mlx-vlm 0.7.12 | 68.4 / 50.7 | 1.40 / 10.43 | 4.31 / 14.35 | 1.53 / 10.90 |
-| mlx-lm 0.32.2 | 67.3 / 62.6 | 1.44 / 10.90 | 4.39 / 14.10 | 0.23 / 0.28 |
+| Lesto 0.30.2, the previous version of the checkpoint below + drafter | 116.3 / 99.0 | 1.22 / 7.96 | 2.93 / 9.94 | 0.18 / 0.22 |
+| Lesto 0.30.2, the previous version of the checkpoint below | 93.6 / 86.5 | 1.22 / 7.93 | 3.35 / 10.23 | 0.18 / 0.22 |
+| Lesto 0.30.2 | 88.5 / 81.8 | 1.22 / 8.01 | 3.47 / 10.44 | 0.18 / 0.22 |
+| mlx-serve 26.12.3 | 78.5 / 68.4 | 1.30 / 8.48 | 3.84 / 11.34 | 0.19 / 0.25 |
+| oMLX 0.8.5 | 70.0 / 51.6 | 1.51 / 9.51 | 4.36 / 13.37 | 0.39 / 0.65 |
+| vllm-mlx 0.6.0 | 68.4 / 51.3 | 1.35 / 9.36 | 4.26 / 13.25 | 1.48 / 9.71 |
+| mlx-vlm 0.8.4 | 68.2 / 51.0 | 1.35 / 9.36 | 4.27 / 13.26 | 1.48 / 9.72 |
+| mlx-lm 0.32.2 | 65.8 / 58.0 | 1.38 / 9.70 | 4.40 / 13.15 | 0.23 / 0.29 |
 
-In that comparison Lesto's lead is in decoding. It read a long prompt about as fast as mlx-serve: at 8k, mlx-serve showed first text 0.17 seconds sooner, and a whole 200-token reply took Lesto about 9% less time there. Several users at once were not measured.
+On the same standard checkpoint, Lesto's lead is in decoding. It read a long prompt a little faster than mlx-serve: at 8k, Lesto showed first text 0.47 seconds sooner, and a whole 200-token reply took Lesto about 8% less time there. Several users at once were not measured.
 
-On 2026-11-06 a second launch of the whole benchmark agreed with the first, and the gap between Lesto and each engine held in each of the 3 rounds, on both this standard checkpoint and the previous version of the one below without its Latin-script head, which the other engines do not use. To run it yourself: [docs/benchmark.md](docs/benchmark.md).
+A second launch of the whole benchmark on 2026-12-13, with Lesto 0.30.1, agreed with the first: at 1k Lesto decoded at least 5% faster than each other engine in each of the 3 rounds of both launches. To run it yourself: [docs/benchmark.md](docs/benchmark.md).
 
 ## Drafter
 
