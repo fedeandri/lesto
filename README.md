@@ -2,6 +2,8 @@ Lesto is a fast inference engine for Gemma 4 on Apple silicon Macs.
 
 It is an independent project, developed and tested by one person. It is still before version 1.0, so settings can change between releases, and support is best effort. I built it to learn how inference engines work, and because I build AI text and voice agents and wanted a local alternative to OpenAI models, fast enough to replace them in those agents. It is Gemma 4 only for now because most of the agents I build for my clients speak Italian, and of the models I tested, Gemma 4 speaks the best Italian natively. I may add other models later, if I find one worth testing.
 
+Project page: https://lestoengine.com/
+
 Lesto starts from [mlx-serve](https://github.com/ddalcu/mlx-serve) by David Dalcu, a much broader project. I removed every other model family, media type and platform, then tuned what was left for Gemma 4 text. If you need images or other models, use mlx-serve or [mlx-lm](https://github.com/ml-explore/mlx-lm).
 
 On an M4 Pro, one user at a time, Lesto 0.33.0 decoded Gemma 4 26B-A4B 12.9 to 30.9% faster than five other Mac engines at a 1k-token prompt, and 13.8 to 61.4% faster at 8k, without a drafter and all on the same standard 4-bit checkpoint (measured in December 2026).
